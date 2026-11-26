@@ -30,7 +30,7 @@ from pathlib import Path
 import nbformat as nbf
 import typer
 
-from name_that_llm import features, glm_member, lora, native_member, native_q8
+from name_that_llm import features, glm_member, lora, native_member, native_q8, native_wemm4
 from name_that_llm.config import PROJ_ROOT
 from name_that_llm.kaggle_glm_features import (
     BINARY_NOTEBOOK,
@@ -121,19 +121,33 @@ GLM_FEATURE_SETS = {
 # cost of scoring on 2x T4, both models: fitted on the train runs of 40 passages (1,512 s) and of
 # 2,699 passages (14,144 s); the fixed part is mostly loading the 25 segments
 GLM_FIXED_S, GLM_PER_PASSAGE_S = 1330, 4.75
+# lumibee's PB-115 train features (user-turn prefix): the 54 summary features of both models, cut at
+# 160 tokens, and 61 token-aligned ones on whole passages (spec.json lists them), for all 2,699
+# train.csv passages. Measured on his files: below the cut the token features equal the summary ones
+# exactly; above it (38% of passages) they differ (median 0.06-0.09 in the half-passage log-prob gaps).
+PB115_DATASET = "lumibee/ntl-prefixb-full-115"
 
 GLM_SETUP_CODE = """
+import importlib.util
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 GLM_COVER, GLM_WEIGHT, GLM_C = {cover}, {weight}, {C}
+GLM_MODE, GLM_W18 = {mode!r}, {w18}
 GLM_PREFIX = {prefix!r}
 GLM_MAX_TEXT_TOKENS = {max_tokens}
 GLM_SEGMENTS = {segments}
 GLM_TRAIN_FEATURES = {train_features!r}
+GLM_FEATURES = {features!r}  # 'stored': 54 features; 'pb115': lumibee's 54 + 61 token-aligned
+# PB-115's 61 token features were computed on whole passages; 100% of train.csv is <=274 words
+# (<=384 tokens), so 512 covers whole passages without wasting KV cache on extreme outliers
+GLM_SCORE_TOKENS = 512 if GLM_FEATURES == 'pb115' else GLM_MAX_TEXT_TOKENS
 GLM_FIXED_S, GLM_PER_PASSAGE_S, GLM_SAFETY = {fixed}, {per_passage}, 1.25
+if GLM_SCORE_TOKENS > GLM_MAX_TEXT_TOKENS:
+    GLM_PER_PASSAGE_S *= 1.25  # about 22% more tokens a passage (121 mean at the cut, 148 whole)
 DEADLINE_S = 8.5 * 3600  # after T_START: Kaggle stops a submission at 9 h
 GLM_CHECK_ROWS = 8  # interactive runs: train passages scored again, against their stored features
 RERUN = bool(os.environ.get('KAGGLE_IS_COMPETITION_RERUN'))
@@ -165,6 +179,30 @@ def glm_inputs():
     return sorted(flash), sorted(glm53), Path(bins[0]).parent, stored
 
 
+def pb115_inputs():
+    # lumibee's train features: both models' summaries and the token-aligned ones, with their spec
+    hits = [h for h in sorted(glob.glob('/kaggle/input/**/paired_token_features.parquet', recursive=True))
+            if os.path.exists(os.path.join(os.path.dirname(h), 'spec.json'))]
+    assert hits, 'attach lumibee/ntl-prefixb-full-115'
+    d = Path(hits[0]).parent
+    spec = json.load(open(d / 'spec.json'))
+    assert spec['format'] == 'ntl-prefixb-115-v1', spec['format']
+    feats = {tag: pd.read_csv(d / f'{tag}_features.csv', dtype={'id': str}).set_index('id') for tag in GLM_TAGS}
+    paired = pd.read_parquet(d / 'paired_token_features.parquet')
+    if 'id' in paired.columns:
+        paired = paired.set_index('id')
+    paired.index = paired.index.astype(str)
+    return feats, paired, list(spec['features_61'])
+
+
+def member_inputs(feats, paired, cols, ids):
+    # the member's inputs in ids order: 54 likelihood features, then (PB-115) the 61 token-aligned ones
+    x = likelihood_frame(feats['flash'], feats['glm53'], ids)
+    if GLM_FEATURES == 'pb115':
+        x = pd.concat([x, paired.reindex([str(i) for i in ids])[cols]], axis=1)
+    return x
+
+
 def run_glm(csv, flash_segs, glm53_segs, bin_dir):
     # both models over the passages in csv; each run stops at the deadline
     shutil.copyfile(bin_dir / 'ntl-segrun', GLM_BIN / 'ntl-segrun')
@@ -175,7 +213,7 @@ def run_glm(csv, flash_segs, glm53_segs, bin_dir):
         cmd = [sys.executable, str(GLM_WORK / 'run_pipeline.py'), '--bin', str(GLM_BIN),
                '--segs', json.dumps(segs), '--csv', str(csv), '--out', str(GLM_OUT), '--tag', tag,
                '--work', str(GLM_WORK / 'state'), '--seq-batch', '8', '--state-dtype', 'f32',
-               '--max-text-tokens', str(GLM_MAX_TEXT_TOKENS), '--prefix', GLM_PREFIX]
+               '--max-text-tokens', str(GLM_SCORE_TOKENS), '--prefix', GLM_PREFIX]
         t = time.time()
         # its own process group, so a timeout also stops ntl-segrun under it
         p = subprocess.Popen(cmd, env=env, start_new_session=True)
@@ -187,19 +225,41 @@ def run_glm(csv, flash_segs, glm53_segs, bin_dir):
             raise
         assert code == 0, f'{tag}: run_pipeline failed ({code}), see {GLM_OUT}/{tag}_run.log'
         print(f'{tag}: {time.time() - t:.0f} s', flush=True)
-    return {tag: pd.read_csv(GLM_OUT / f'{tag}_features.csv', dtype={'id': str}).set_index('id')
-            for tag in GLM_TAGS}
+    if GLM_SCORE_TOKENS == GLM_MAX_TEXT_TOKENS:
+        return {tag: pd.read_csv(GLM_OUT / f'{tag}_features.csv', dtype={'id': str}).set_index('id')
+                for tag in GLM_TAGS}
+    # scored at full length (PB-115's token features); the summary features are cut at
+    # GLM_MAX_TEXT_TOKENS like the train ones, with the pipeline's own function (n_chars: the whole text)
+    spec = importlib.util.spec_from_file_location('glm_ll_features', GLM_WORK / 'features.py')
+    glm_features = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(glm_features)
+    text_of = pd.read_csv(csv, dtype={'id': str}).set_index('id').text
+    out = {}
+    for tag in GLM_TAGS:
+        with np.load(GLM_OUT / f'{tag}_scores.npz', allow_pickle=True) as z:
+            ids, off, sc = z['ids'].astype(str), z['offsets'], z['scores']
+        rows = [glm_features.one(sc[off[i]:off[i + 1]][:GLM_MAX_TEXT_TOKENS], len(text_of[t]))
+                for i, t in enumerate(ids)]
+        out[tag] = pd.DataFrame(rows, index=pd.Index(ids, name='id'))
+        print(f'{tag}: {(off[1:] - off[:-1] > GLM_MAX_TEXT_TOKENS).sum()} of {len(ids)} passages longer than '
+              f'{GLM_MAX_TEXT_TOKENS} tokens (longest {(off[1:] - off[:-1]).max()})', flush=True)
+    return out
 
 
 def glm_stage(logp):
     # logp plus the member's log-probabilities on the passages scored (None: no time to score any)
     t0 = time.time()
     flash_segs, glm53_segs, bin_dir, stored = glm_inputs()
-    xtr = likelihood_frame(stored['flash'], stored['glm53'], train.id).to_numpy()
+    if GLM_FEATURES == 'pb115':
+        fit_feats, fit_paired, pb_cols = pb115_inputs()
+    else:
+        fit_feats, fit_paired, pb_cols = stored, None, None
+    xtr = member_inputs(fit_feats, fit_paired, pb_cols, train.id).to_numpy()
     ok = np.isfinite(xtr).all(axis=1)
     assert ok.mean() > 0.99, f'{(~ok).sum()} train passages have no stored likelihood features'
-    member = fit_member(xtr[ok], train.model.to_numpy()[ok], GLM_C)
-    assert list(member.classes_) == list(CLASSES)
+    member = fit_glm_head(xtr[ok], train.model.to_numpy()[ok], CLASSES, mode=GLM_MODE, C=GLM_C)
+    print(f'GLM member ({GLM_FEATURES}, {GLM_MODE}): {xtr.shape[1]} features, fitted on {ok.sum()} train passages',
+          flush=True)
 
     # the passages the blend most suspects of being GLM, as many as the cover and the time allow
     left = DEADLINE_S - (time.time() - T_START)
@@ -229,16 +289,34 @@ def glm_stage(logp):
         a = likelihood_frame(scored['flash'], scored['glm53'], check.id)
         b = likelihood_frame(stored['flash'], stored['glm53'], train.id.iloc[:len(check)])
         gap = (a.to_numpy() - b.to_numpy())
+        # the pb115 member takes 115 columns, so its agreement is printed by the PB-115 check below
+        same = ('' if GLM_FEATURES == 'pb115' else '; same member prediction for '
+                f'{(glm_head_predict(member, a.to_numpy()) == glm_head_predict(member, b.to_numpy())).sum()} of {len(check)}')
         print('check passages, largest gap to the stored features:',
               {c: float(np.abs(gap[:, j]).max()) for j, c in enumerate(a.columns) if c.endswith('lp_mean')},
-              f'all columns {np.nanmax(np.abs(gap)):.4f}; same member prediction for '
-              f'{(member.predict(a.to_numpy()) == member.predict(b.to_numpy())).sum()} of {len(check)}', flush=True)
+              f'all columns {np.nanmax(np.abs(gap)):.4f}{same}', flush=True)
         assert np.isfinite(gap).all() and np.abs(gap[:, list(a.columns).index('flash:lp_mean')]).max() < 0.05
 
-    x = likelihood_frame(scored['flash'], scored['glm53'], texts.id).to_numpy()
+    paired = None
+    if GLM_FEATURES == 'pb115':
+        sys.path.insert(0, str(GLM_WORK))  # token_features.py is written there with the pipeline
+        import token_features
+        paired = token_features.extract_paired_score_features(GLM_OUT / 'flash_scores.npz', GLM_OUT / 'glm53_scores.npz')
+        if len(check):
+            # the check passages against lumibee's stored PB-115 features (his own run: GLM-5.3 drifts more)
+            a = member_inputs(scored, paired, pb_cols, check.id)
+            b = member_inputs(fit_feats, fit_paired, pb_cols, train.id.iloc[:len(check)])
+            gap = np.abs(a.to_numpy() - b.to_numpy())
+            flash_cols = [j for j, c in enumerate(a.columns) if c.startswith('flash:')]
+            print(f'PB-115 check passages: largest gap, Flash columns {np.nanmax(gap[:, flash_cols]):.4f}, all '
+                  f'{np.nanmax(gap):.4f}; same member prediction for '
+                  f'{(glm_head_predict(member, a.to_numpy()) == glm_head_predict(member, b.to_numpy())).sum()} of {len(check)}', flush=True)
+            assert np.isfinite(a.to_numpy()).all()
+
+    x = member_inputs(scored, paired, pb_cols, texts.id).to_numpy()
     ok = np.isfinite(x).all(axis=1)
     out = logp.copy()
-    out[sel[ok]] += GLM_WEIGHT * member.predict_log_proba(x[ok])
+    out[sel[ok]] = log_softmax(out[sel[ok]] + glm_log_delta(member, x[ok], GLM_WEIGHT, GLM_W18))
     print(f'GLM stage: {ok.sum()} of {n} passages scored in {time.time() - t0:.0f} s', flush=True)
     return out
 
@@ -263,9 +341,10 @@ def log_softmax(z):
     return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
 
 
-logp = log_softmax(svm_scores * T_SVM)
+logp = W_SVM * log_softmax(svm_scores * T_SVM)
 for name, w_lora in LORA_WEIGHTS.items():
     logp = logp + w_lora * log_softmax(lora_logits[name])
+logp = log_softmax(logp)
 {centre}
 
 def write_submission(logp):
@@ -310,36 +389,34 @@ print(f'{{len(_size)}} prompt groups over {{len(test)}} test passages in {{time.
 """
 
 NATIVE_SETUP_CODE = """
-NATIVE_W = {weight}
-# one fold over 4,000 passages on 2x T4 (estimate; interactive runs log the measured speed)
-NATIVE_FOLD_S = {fold_s}
+# CHEN Han's experts: weight in the blend, worker, fold states, base model, calibration
+EXPERTS = {experts}
 NATIVE_CHECK_ROWS = 400  # interactive runs: train passages scored for the probe check and the timing
-NATIVE_MIN_AGREE = 0.35  # least agreement with the blend's decisions before the expert is trusted
+NATIVE_MIN_AGREE = 0.35  # least agreement with the blend's decisions before an expert is trusted
 NATIVE_WORK = Path('/kaggle/temp/native')
 NATIVE_WORK.mkdir(parents=True, exist_ok=True)
 """
 
 NATIVE_STAGE_CODE = """
-def native_inputs():
-    hits = sorted(glob.glob('/kaggle/input/**/ntl-native-q8-multidepth-fivefold-0679/manifest.json',
-                            recursive=True))
-    assert hits, 'attach {assets}'
+def native_inputs(spec):
+    hits = sorted(glob.glob(f"/kaggle/input/**/{{spec['asset_dir']}}/manifest.json", recursive=True))
+    assert hits, f"attach {assets} ({{spec['asset_dir']}})"
     assets = os.path.dirname(hits[0])
     for k in range(5):
         assert os.path.exists(f'{{assets}}/fold{{k}}/trainables.safetensors'), k
-        assert os.path.exists(f'{{assets}}/calibration/fold{{k}}.json'), k
-    bases = sorted(os.path.dirname(p) for p in glob.glob('/kaggle/input/**/model.safetensors.index.json',
-                                                        recursive=True)
-                   if 'qwen-3-embedding' in p.lower() and not p.startswith(assets))
-    assert bases, 'attach the Kaggle model {model}'
+        assert os.path.exists(spec['calibration'].format(assets=assets, k=k)), k
+    bases = sorted(os.path.dirname(p) for p in glob.glob(f"/kaggle/input/**/{{spec['base_file']}}", recursive=True)
+                   if spec['base_key'] in p.lower() and not p.startswith(assets))
+    assert bases, f"attach the Kaggle model {{spec['model']}}"
     return assets, bases[0]
 
 
-def native_stage(logp):
-    # logp plus NATIVE_W times the expert's calibrated log-probabilities (None: no time to run it)
+def native_stage(logp, name):
+    # logp plus the expert's weight times its calibrated log-probabilities (None: no time to run it)
     import native_q8
+    spec = EXPERTS[name]
     t0 = time.time()
-    assets, base = native_inputs()
+    assets, base = native_inputs(spec)
     # the GLM stage keeps the time it needs for its full cover
     reserve = GLM_SAFETY * (GLM_FIXED_S + GLM_PER_PASSAGE_S * max(1, round(GLM_COVER * len(test))))
     deadline = T_START + DEADLINE_S - reserve
@@ -356,45 +433,57 @@ def native_stage(logp):
         query = pd.concat([query, pd.DataFrame({{'id': [f'train:{{i}}' for i in check_ids], 'text': by_id.loc[check_ids].to_numpy()}})],
                           ignore_index=True)
         probes = z['plain']
-    n_fold_s = NATIVE_FOLD_S * len(query) / 4000
+    n_fold_s = spec['fold_s'] * len(query) / 4000
     left = deadline - time.time()
-    print(f'native stage: {{left / 3600:.2f}} h before the GLM reserve; {{len(query)}} passages, '
+    print(f'{{name}} stage: {{left / 3600:.2f}} h before the GLM reserve; {{len(query)}} passages, '
           f'about {{n_fold_s / 60:.0f}} min a fold', flush=True)
     if left < 600 + n_fold_s:
         return None
     csv = NATIVE_WORK / 'query.csv'
     query.to_csv(csv, index=False)
-    out = NATIVE_WORK / 'native.npz'
+    out = NATIVE_WORK / f'{{name}}.npz'
     if out.exists():
         out.unlink()
     if 'torch' in globals() and torch.cuda.is_available():
         gc.collect()
         torch.cuda.empty_cache()
-    cmd = [sys.executable, '-u', str(NATIVE_WORK / 'native_q8.py'), '--base', base, '--assets', assets,
-           '--query', str(csv), '--out', str(out), '--work', str(NATIVE_WORK / 'work'),
+    cmd = [sys.executable, '-u', str(NATIVE_WORK / spec['worker']), '--base', base, '--assets', assets,
+           '--query', str(csv), '--out', str(out), '--work', str(NATIVE_WORK / f'work_{{name}}'),
            '--deadline', str(deadline - n_fold_s)]
     env = dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', TOKENIZERS_PARALLELISM='false')
     p = subprocess.Popen(cmd, env=env, start_new_session=True)
+    def _stop_worker():
+        # SIGTERM first so multi-GPU workers (native_wemm4.py) kill child GPU groups and flush merged folds
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=15)
+        except Exception:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
     try:
         code = p.wait(timeout=max(60.0, deadline - time.time()))
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, 9)
-        p.wait()
+        _stop_worker()
         code = 'killed at the deadline'
     except BaseException:
-        os.killpg(p.pid, 9)
-        p.wait()
+        _stop_worker()
         raise
-    assert out.exists(), f'the native worker finished no fold ({{code}})'
+    assert out.exists(), f'the {{name}} worker finished no fold ({{code}})'
     z = np.load(out, allow_pickle=False)
     folds = z['folds'].tolist()
-    assert z['ids'].astype(str).tolist() == query.id.tolist(), 'native row order differs'
+    assert z['ids'].astype(str).tolist() == query.id.tolist(), f'{{name}} row order differs'
     labels = z['labels'].astype(str).tolist()
     order = [labels.index(c) for c in CLASSES]
     plain, cent = z['plain'][:, :, order], z['centered'][:, :, order]
     nt = len(test)
-    print(f'native worker ({{code}}): folds {{folds}} in {{time.time() - t0:.0f}} s, '
+    print(f'{{name}} worker ({{code}}): folds {{folds}} in {{time.time() - t0:.0f}} s, '
           f'{{int((~z["finite"]).sum())}} passages without finite features', flush=True)
+    if not RERUN and len(query) > nt:
+        print(f'{{name}}: {{(time.time() - t0) / len(query) * 4000 / max(len(folds), 1) / 60:.1f}} min a fold '
+              f'per 4,000 passages, measured (load included)', flush=True)
     if probes is not None and 0 in folds:
         got = plain[folds.index(0), nt:nt + len(probes)]
         want = probes[:, order]
@@ -402,54 +491,116 @@ def native_stage(logp):
         print(f'probe check: largest logit gap {{np.abs(got - want).max():.4f}}, same top label for '
               f'{{same}} of {{len(want)}}', flush=True)
         assert same >= len(want) - 1 and np.abs(got - want).max() < 0.5
-    states = [json.load(open(f'{{assets}}/calibration/fold{{k}}.json'))['models']['qwen8'] for k in folds]
+    states = []
+    for k in folds:
+        state = json.load(open(spec['calibration'].format(assets=assets, k=k)))
+        for key in spec['state_keys']:
+            state = state[key.format(k=k)]
+        states.append(state)
     lp = native_q8.calibrate(plain[:, :nt], cent[:, :nt], z['centered_bias'][:, order], GROUPS, states)
     agree = [float((lp[i].argmax(1) == logp.argmax(1)).mean()) for i in range(len(folds))]
-    print('native: agreement with the blend per fold', [round(a, 3) for a in agree], flush=True)
+    print(f'{{name}}: agreement with the blend per fold', [round(a, 3) for a in agree], flush=True)
     if min(agree) < NATIVE_MIN_AGREE and nt >= 100:
-        raise RuntimeError(f'native agreement {{min(agree):.3f}} below {{NATIVE_MIN_AGREE}}')
-    return logp + NATIVE_W * np.where(z['finite'][:nt, None], lp.mean(0), 0.0)
+        raise RuntimeError(f'{{name}} agreement {{min(agree):.3f}} below {{NATIVE_MIN_AGREE}}')
+    lp_mean = log_softmax(lp.mean(0) / spec.get('temp', 1.0))
+    return log_softmax(logp + spec['weight'] * np.where(z['finite'][:nt, None], lp_mean, 0.0))
 
 
 sys.path.insert(0, str(NATIVE_WORK))
-try:
-    logp_native = native_stage(logp)
-except Exception as e:
-    if not RERUN:
-        raise
-    logp_native = None
-    print(f'native stage failed; the blend goes on without it: {{e!r}}', flush=True)
-if logp_native is None:
-    print('native stage skipped: not enough time before the GLM reserve', flush=True)
-else:
-    before = submission.model.to_numpy()
-    logp = logp_native
-    submission = write_submission(logp)
-    print(f'the native expert changed {{(submission.model.to_numpy() != before).sum()}} predictions')
+for name in EXPERTS:
+    try:
+        logp_native = native_stage(logp, name)
+    except Exception as e:
+        if not RERUN:
+            raise
+        logp_native = None
+        print(f'{{name}} stage failed; the blend goes on without it: {{e!r}}', flush=True)
+    if logp_native is None:
+        print(f'{{name}} stage skipped or failed: not run', flush=True)
+    else:
+        before = submission.model.to_numpy()
+        logp = logp_native
+        submission = write_submission(logp)
+        print(f'the {{name}} expert changed {{(submission.model.to_numpy() != before).sum()}} predictions')
 """
 
 
+def experts(groups: dict) -> dict:
+    """CHEN Han's experts the notebook runs, in order, with their inputs (weight 0: not run)."""
+    specs = {
+        "q8": {
+            "weight": groups["native_w"],
+            "temp": groups.get("native_temp", 1.0),
+            "worker": "native_q8.py",
+            "asset_dir": "ntl-native-q8-multidepth-fivefold-0679",
+            "base_file": "model.safetensors.index.json",
+            "base_key": "qwen-3-embedding",
+            "model": NATIVE_MODEL,
+            "calibration": "{assets}/calibration/fold{k}.json",
+            "state_keys": ["models", "qwen8"],
+            "fold_s": NATIVE_FOLD_S,
+        },
+        "wemm4": {
+            "weight": groups.get("wemm_w", 0.0),
+            "temp": groups.get("wemm_temp", 1.0),
+            "worker": "native_wemm4.py",
+            "asset_dir": "ntl-native-wemm4-fivefold-0679",
+            "base_file": "model.safetensors",
+            "base_key": "wemm-embedding-4b",
+            "model": WEMM_MODEL,
+            "calibration": "{assets}/fold{k}/calibration.json",
+            "state_keys": ["fold{k}_four", "models", "wemm4"],
+            "fold_s": WEMM_FOLD_S,
+        },
+    }
+    return {k: v for k, v in specs.items() if v["weight"] > 0}
+
+
 def native_cells(groups: dict) -> list:
-    """The native Qwen3-Embedding-8B expert: settings, its worker, then the stage."""
+    """CHEN Han's native experts: settings, their workers, then one stage per expert."""
     md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
-    return [
+    run = experts(groups)
+    cells = [
         md(
-            "## Native Qwen3-Embedding-8B expert\n\n"
-            "CHEN Han's (concyclics) multi-depth Qwen3-Embedding-8B LoRA study, run as in the 0.716 "
-            "public notebook: the five fold states and their calibration from "
-            "lightningv08's `ntl-olmo2-native24-final-inference-assets`, the worker `native_q8.py` "
-            "copied unchanged. Its centred head reads each passage against its prompt group. The "
-            "worker runs in its own process before the GLM stage and stops in time to leave that "
-            f"stage its full cover; its log-probabilities are added at weight {groups['native_w']}."
+            "## CHEN Han's native experts\n\n"
+            "CHEN Han's (concyclics) multi-depth LoRA study: "
+            + (
+                f"the Qwen3-Embedding-8B expert at weight {run['q8']['weight']}"
+                if "q8" in run
+                else ""
+            )
+            + (" and " if len(run) == 2 else "")
+            + (
+                f"the WeMM-Embedding-4B expert at weight {run['wemm4']['weight']}"
+                if "wemm4" in run
+                else ""
+            )
+            + ". The five fold states and their calibration come from lightningv08's "
+            "`ntl-olmo2-native24-final-inference-assets`. `native_q8.py` is copied unchanged from the "
+            "0.716 public notebook; `native_wemm4.py` follows it and reproduces CHEN Han's own WeMM4 "
+            "inference code from his 0-679 notebook. Each centred head reads a passage against its "
+            "prompt group. Each worker runs in its own process before the GLM stage and stops in time "
+            "to leave that stage its full cover."
         ),
-        code(NATIVE_SETUP_CODE.format(weight=groups["native_w"], fold_s=NATIVE_FOLD_S).strip() + "\n"),
+        code(NATIVE_SETUP_CODE.format(experts=json.dumps(run, indent=1)).strip() + "\n"),
         code("%%writefile /kaggle/temp/native/native_q8.py\n" + inspect.getsource(native_q8)),
-        code(NATIVE_STAGE_CODE.format(assets=NATIVE_ASSETS, model=NATIVE_MODEL).strip() + "\n"),
     ]
+    if "wemm4" in run:
+        cells.append(
+            code(
+                "%%writefile /kaggle/temp/native/native_wemm4.py\n"
+                + inspect.getsource(native_wemm4)
+            )
+        )
+    cells.append(code(NATIVE_STAGE_CODE.format(assets=NATIVE_ASSETS).strip() + "\n"))
+    return cells
 
 
 # one fold over 4,000 passages, guessed from the public notebooks' total (35-55 min for five folds)
 NATIVE_FOLD_S = 900
+# WeMM-Embedding-4B, one passage at a time as CHEN Han ran it: a guess, the check run logs the speed
+WEMM_FOLD_S = 900
+WEMM_MODEL = "dangkhoa2016/tencent-wemm-embedding-4b/Transformers/default/1"
 
 
 def glm_cells(glm: dict) -> list:
@@ -460,10 +611,13 @@ def glm_cells(glm: dict) -> list:
         cover=glm["cover"],
         weight=glm["weight"],
         C=glm["C"],
+        mode=glm.get("mode", "18class"),
+        w18=glm.get("w18", 0.4),
         prefix=prefix,
         max_tokens=MAX_TEXT_TOKENS,
         segments=json.dumps(SEGMENTS),
         train_features=train_features,
+        features=glm.get("features", "stored"),
         fixed=GLM_FIXED_S,
         per_passage=GLM_PER_PASSAGE_S,
     )
@@ -485,11 +639,22 @@ def glm_cells(glm: dict) -> list:
                 if glm["prefix"] == "user-turn"
                 else ""
             )
+            + (
+                "\n\nThe member reads lumibee's PB-115 inputs (*0.724 | PB-115 Likelihood Unlocked GLM "
+                "Coverage*): the 54 likelihood features plus 61 token-aligned GLM-5.3-Flash vs GLM-5.3 "
+                "features (`token_features.py`, his code, from the per-token scores of the run). It is "
+                "fitted on his train features, `lumibee/ntl-prefixb-full-115`."
+                if glm.get("features") == "pb115"
+                else ""
+            )
         ),
         code(setup.strip() + "\n"),
         code(module_body(glm_member)),
     ]
-    for name in ("segio", "features", "run_pipeline"):
+    names = ("segio", "features", "run_pipeline") + (
+        ("token_features",) if glm.get("features") == "pb115" else ()
+    )
+    for name in names:
         cells.append(code(f"%%writefile /kaggle/temp/glm_ll/{name}.py\n" + pipeline_source(name)))
     cells.append(code(GLM_STAGE_CODE.strip() + "\n"))
     return cells
@@ -501,14 +666,21 @@ def build(
     glm: dict | None = None,
     groups: dict | None = None,
     balance: float = 0.3,
+    w_svm: float = 1.0,
+    lora_temps: dict[str, float] | None = None,
 ) -> nbf.NotebookNode:
     """The submission notebook; ``lora_weights`` ({checkpoint folder: weight}) adds LoRA members,
-    ``glm`` ({cover, weight, C, prefix}) the GLM-5.3 likelihood member after them, ``groups``
-    ({centre, assign, native_w}) the test prompt groups and the native expert before it; ``balance``
-    is the strength of the Sinkhorn class balancing at the end."""
+    ``lora_temps`` ({checkpoint folder: T}) divides each LoRA member's logits by T before
+    log-softmax, ``w_svm`` scales the SVM log-probabilities in the blend,
+    ``glm`` ({cover, weight, C, prefix, features, mode, w18}) adds the GLM-5.3 likelihood member,
+    ``groups`` ({centre, assign, native_w, wemm_w, native_temp, wemm_temp}) adds the test prompt
+    groups and native experts before it; ``balance`` is the Sinkhorn class balancing strength."""
     lora_weights = {k: w for k, w in (lora_weights or {}).items() if w > 0}
+    lora_temps = {k: float(t) for k, t in (lora_temps or {}).items() if k in lora_weights}
     use_lora = bool(lora_weights)
-    assert use_lora or not glm, "the GLM stage ranks passages by the LoRA blend"
+    assert use_lora or (glm and groups), (
+        "without LoRAs, the GLM stage ranks passages by the SVM and the experts"
+    )
     assert glm or not groups, "the prompt-group steps are built on the GLM notebook"
     md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
     cells = [
@@ -516,14 +688,17 @@ def build(
             "# Name That LLM: TF-IDF + stylometry LinearSVC with a style-matched Open Pool sample"
             + (f" + {len(lora_weights)} two-stage LoRA classifiers" if use_lora else "")
             + "\n\nGenerated by `name_that_llm/kaggle_notebook.py`; do not edit by hand.\n\n"
-            "* **Model:** character 1-5-grams + word 1-2-grams + 16 punctuation/style rates, then LinearSVC.\n"
+            "* **Model:** character 1-5-grams + word 1-2-grams + 28 punctuation/style features, then LinearSVC.\n"
             "* **Data:** `train.csv` plus 2,000 passages per model from the public "
             "[Open Pool](https://www.kaggle.com/datasets/crtproduction/name-that-llm-open-pool), "
             "sampled by its `match_weight` so typography and length match the real passages.\n"
             + (
                 "* **LoRA members:** checkpoints from the training notebooks, blended by adding "
-                "log-probabilities with weights "
-                + ", ".join(f"`{k}` {w}" for k, w in lora_weights.items())
+                "calibrated log-probabilities with weights "
+                + ", ".join(
+                    f"`{k}` {w}" + (f" (T={lora_temps[k]})" if k in lora_temps else "")
+                    for k, w in lora_weights.items()
+                )
                 + ".\n"
                 if use_lora
                 else ""
@@ -531,7 +706,7 @@ def build(
             + (
                 f"* **GLM-5.3 likelihood member:** the {glm['cover']:.0%} of test passages the "
                 "blend most suspects of being GLM, scored under the real GLM-5.3 and "
-                f"GLM-5.3-Flash; weight {glm['weight']}.\n"
+                f"GLM-5.3-Flash; mode `{glm.get('mode', '18class')}`, weight {glm['weight']}, C {glm['C']}.\n"
                 if glm
                 else ""
             )
@@ -542,6 +717,11 @@ def build(
                     f", CHEN Han's native Qwen3-Embedding-8B expert is added at weight "
                     f"{groups['native_w']}"
                     if groups["native_w"] > 0
+                    else ""
+                )
+                + (
+                    f", his WeMM-Embedding-4B expert at weight {groups['wemm_w']}"
+                    if groups.get("wemm_w", 0) > 0
                     else ""
                 )
                 + (", and a group's passages get different models" if groups["assign"] else "")
@@ -592,7 +772,8 @@ def build(
             "N_PER_LABEL, POOL_SEED, POOL_WEIGHT = 2000, 0, 1.0\n"
             "C, STYLE_WEIGHT = 0.5, 0.2\n"
             f"BALANCE_TEMPERATURE, BALANCE_STRENGTH = 1.0, {balance}\n"
-            f"USE_LORA, LORA_WEIGHTS, T_SVM = {use_lora}, {lora_weights!r}, {t_svm}\n"
+            f"USE_LORA, LORA_WEIGHTS, LORA_TEMPS = {use_lora}, {lora_weights!r}, {lora_temps!r}\n"
+            f"T_SVM, W_SVM = {t_svm}, {w_svm}\n"
             "print('competition data:', COMP)\nprint('open pool:', POOL)"
             + (LORA_SETUP_CODE if use_lora else "")
         ),
@@ -664,13 +845,14 @@ def build(
                 "    lora_model = LoRAClassifier(trunk, cfg['layers'], len(CLASSES), cfg['r'], "
                 "cfg['alpha'], 0.0, ckpt=False)\n"
                 "    logps = []\n"
+                "    t_lora = LORA_TEMPS.get(name, 1.0)\n"
                 "    for adapter in LORA_ADAPTERS[name]:\n"
                 "        assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)\n"
                 "        load_checkpoint(lora_model, adapter)\n"
                 "        z = predict_logits(lora_model, tok, test.text, bs=16, "
                 "max_len=cfg['max_len'], amp_dtype=amp)\n"
                 "        assert np.isfinite(z).all(), f'{adapter}: non-finite LoRA logits'\n"
-                "        logps.append(log_softmax(z))\n"
+                "        logps.append(log_softmax(z / t_lora))\n"
                 "    lora_logits[name] = np.mean(logps, axis=0)\n"
                 "    print(f'{name}: {len(logps)} adapter(s) in {time.time() - t0:.0f}s on {device} "
                 "from {base}; '\n"
@@ -691,18 +873,27 @@ def build(
                     "Every train.csv prompt has one passage from each model. The test passages are "
                     "grouped by TF-IDF similarity (`capped_agglo` from the 0.716 public notebook); "
                     f"the blend's log-probabilities lose {groups['centre']} of their group mean"
-                    + (", and within a group no two passages get the same model" if groups["assign"] else "")
+                    + (
+                        ", and within a group no two passages get the same model"
+                        if groups["assign"]
+                        else ""
+                    )
                     + "."
                 ),
                 code(module_body(native_member)),
-                code(GROUP_SETUP_CODE.format(centre=groups["centre"], assign=groups["assign"]).strip() + "\n"),
+                code(
+                    GROUP_SETUP_CODE.format(
+                        centre=groups["centre"], assign=groups["assign"]
+                    ).strip()
+                    + "\n"
+                ),
             ]
         glm_part = glm_cells(glm)
         cells += [
             md("## Blend, balance, write `submission.parquet`"),
             code(blend_code(groups).strip() + "\n"),
             *glm_part[:-1],
-            *(native_cells(groups) if groups and groups["native_w"] > 0 else []),
+            *(native_cells(groups) if groups and experts(groups) else []),
             glm_part[-1],
         ]
         return nbf.v4.new_notebook(
@@ -723,7 +914,7 @@ def build(
             "    z = z - z.max(axis=1, keepdims=True)\n"
             "    return z - np.log(np.exp(z).sum(axis=1, keepdims=True))\n\n\n"
             "if USE_LORA:\n"
-            "    logp = log_softmax(svm_scores * T_SVM)\n"
+            "    logp = W_SVM * log_softmax(svm_scores * T_SVM)\n"
             "    for name, w_lora in LORA_WEIGHTS.items():\n"
             "        logp = logp + w_lora * log_softmax(lora_logits[name])\n"
             "    proba = softmax(logp, 1.0)\n"
@@ -752,6 +943,11 @@ LORA_OPTION = typer.Option(
     help="A LoRA member as checkpoint-folder=weight, e.g. lora_out=0.5 (repeatable; "
     "none = SVM only).",
 )
+LORA_TEMP_OPTION = typer.Option(
+    [],
+    help="Optional temperature T per LoRA member as checkpoint-folder=T (divides logits by T "
+    "before log_softmax; repeatable; default 1.0).",
+)
 PUSH_DIR_OPT = typer.Option(
     None,
     help="A pulled copy of the Kaggle notebook (kaggle kernels pull <id> -p <dir> -m): its "
@@ -759,20 +955,25 @@ PUSH_DIR_OPT = typer.Option(
 )
 
 
-def add_glm_sources(meta: dict, prefix: str) -> dict:
+def add_glm_sources(meta: dict, glm: dict) -> dict:
     """The GLM stage's inputs added to a notebook's kernel-metadata.json (each once)."""
     user = meta["id"].split("/")[0]
-    _, kind, slug = GLM_FEATURE_SETS[prefix]
+    _, kind, slug = GLM_FEATURE_SETS[glm["prefix"]]
     extra = {"dataset_sources": [*SEGMENT_DATASETS], "kernel_sources": [BINARY_NOTEBOOK]}
     extra[kind].append(f"{user}/{slug}")
+    if glm.get("features") == "pb115":
+        extra["dataset_sources"].append(PB115_DATASET)
     for key, refs in extra.items():
         meta[key] = list(dict.fromkeys([*meta.get(key, []), *refs]))
     return meta
 
 
-def add_native_sources(meta: dict) -> dict:
-    """The native expert's fold states and its base model, added to kernel-metadata.json."""
-    for key, ref in (("dataset_sources", NATIVE_ASSETS), ("model_sources", NATIVE_MODEL)):
+def add_native_sources(meta: dict, groups: dict) -> dict:
+    """The experts' fold states and base models, added to kernel-metadata.json."""
+    refs = [("dataset_sources", NATIVE_ASSETS)] + [
+        ("model_sources", s["model"]) for s in experts(groups).values()
+    ]
+    for key, ref in refs:
         meta[key] = list(dict.fromkeys([*meta.get(key, []), ref]))
     return meta
 
@@ -781,12 +982,21 @@ def add_native_sources(meta: dict) -> dict:
 def main(
     path: Path = NOTEBOOK_PATH,
     lora: list[str] = LORA_OPTION,
-    t_svm: float = typer.Option(1.0, help="Temperature on the SVM scores in the blend."),
+    lora_temp: list[str] = LORA_TEMP_OPTION,
+    t_svm: float = typer.Option(1.0, help="Multiplier on SVM scores before log_softmax."),
+    w_svm: float = typer.Option(1.0, help="Weight of the SVM log-probabilities in the blend."),
     glm_cover: float = typer.Option(
         0.0, help="Share of test passages the GLM-5.3 stage scores (0: no GLM stage)."
     ),
     glm_weight: float = typer.Option(2.0, help="Weight of the GLM-5.3 member in the blend."),
     glm_c: float = typer.Option(0.05, help="Inverse regularisation of the GLM-5.3 member."),
+    glm_mode: str = typer.Option(
+        "18class",
+        help=f"GLM likelihood head mode: {', '.join(glm_member.GLM_MODES)}.",
+    ),
+    glm_w18: float = typer.Option(
+        0.4, help="Weight of the 18-class LR component when --glm-mode hybrid."
+    ),
     glm_prefix: str = typer.Option(
         "max", help=f"Prompt prefix of the GLM models: {' or '.join(GLM_FEATURE_SETS)}."
     ),
@@ -794,34 +1004,76 @@ def main(
         False, help="Group the test passages by prompt (TF-IDF) for the steps below."
     ),
     centre_f: float = typer.Option(0.5, help="Share of its group mean taken off the blend."),
-    assign: bool = typer.Option(True, help="Within a group, give every passage a different model."),
+    assign: bool = typer.Option(
+        True, help="Within a group, give every passage a different model."
+    ),
     native_w: float = typer.Option(
         2.0, help="Weight of the native Qwen3-Embedding-8B expert (0: not run)."
+    ),
+    native_temp: float = typer.Option(
+        1.0, help="Temperature divisor on the native Qwen3-Embedding-8B expert log-probs."
+    ),
+    wemm_w: float = typer.Option(
+        0.0, help="Weight of CHEN Han's WeMM-Embedding-4B expert (0: not run)."
+    ),
+    wemm_temp: float = typer.Option(
+        1.0, help="Temperature divisor on CHEN Han's WeMM-Embedding-4B expert log-probs."
+    ),
+    glm_features: str = typer.Option(
+        "stored",
+        help="GLM member inputs: 'stored' (54 likelihood features, train from GLM_TRAIN_FEATURES) "
+        "or 'pb115' (lumibee's 54 + 61 token-aligned features, train from lumibee/ntl-prefixb-full-115).",
     ),
     balance: float = typer.Option(0.3, help="Strength of the Sinkhorn class balancing (0: none)."),
     push_dir: Path = PUSH_DIR_OPT,
 ):
     weights = {k: float(w) for k, w in (s.split("=", 1) for s in lora)}
+    temps = {k: float(t) for k, t in (s.split("=", 1) for s in lora_temp)}
     assert glm_prefix in GLM_FEATURE_SETS, glm_prefix
+    assert glm_features in ("stored", "pb115"), glm_features
+    assert glm_mode in glm_member.GLM_MODES, glm_mode
+    assert glm_features == "stored" or glm_prefix == "user-turn", (
+        "the PB-115 train features use the user-turn prefix"
+    )
     glm = (
-        {"cover": glm_cover, "weight": glm_weight, "C": glm_c, "prefix": glm_prefix}
+        {
+            "cover": glm_cover,
+            "weight": glm_weight,
+            "C": glm_c,
+            "mode": glm_mode,
+            "w18": glm_w18,
+            "prefix": glm_prefix,
+            "features": glm_features,
+        }
         if glm_cover > 0
         else None
     )
     group_steps = (
-        {"centre": centre_f, "assign": assign, "native_w": native_w} if groups else None
+        {
+            "centre": centre_f,
+            "assign": assign,
+            "native_w": native_w,
+            "native_temp": native_temp,
+            "wemm_w": wemm_w,
+            "wemm_temp": wemm_temp,
+        }
+        if groups
+        else None
     )
-    nb = build(weights, t_svm, glm, group_steps, balance)
+    nb = build(weights, t_svm, glm, group_steps, balance, w_svm=w_svm, lora_temps=temps)
     nbf.write(nb, path)
-    print(f"wrote {path} (lora={weights}, t_svm={t_svm}, glm={glm}, groups={group_steps}, balance={balance})")
+    print(
+        f"wrote {path} (lora={weights}, lora_temps={temps}, t_svm={t_svm}, w_svm={w_svm}, "
+        f"glm={glm}, groups={group_steps}, balance={balance})"
+    )
     if push_dir is not None:
         meta_path = push_dir / "kernel-metadata.json"
         assert meta_path.exists(), f"no {meta_path}: pull the notebook first (-m for metadata)"
         meta = json.loads(meta_path.read_text())
         if glm:
-            meta = add_glm_sources(meta, glm["prefix"])
-        if group_steps and group_steps["native_w"] > 0:
-            meta = add_native_sources(meta)
+            meta = add_glm_sources(meta, glm)
+        if group_steps and experts(group_steps):
+            meta = add_native_sources(meta, group_steps)
         nbf.write(nb, push_dir / meta["code_file"])
         meta_path.write_text(json.dumps(meta, indent=2))
         print(f"wrote {push_dir / meta['code_file']} and {meta_path}")
