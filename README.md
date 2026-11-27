@@ -2,7 +2,7 @@
 
 My solution for the Kaggle code competition [Name That LLM](https://www.kaggle.com/competitions/name-that-llm). The task is to tell which of 18 LLMs wrote a passage of text, scored by balanced accuracy.
 
-**Best public LB: 0.704**. That submission blends five temperature-calibrated members — a TF-IDF + stylometry LinearSVC (28 punctuation/style features), two 5-fold LoRA classifiers (Qwen3-14B and Mistral-7B; 4B and 8B dropped as redundant), and CHEN Han's 5-fold Qwen3-Embedding-8B and WeMM-Embedding-4B experts (WeMM4 parallelized across both T4s) — with a 3-way Bayesian RBF-SVC GLM-5.3 likelihood head trained on lumibee's 115 token-aligned user-turn features (`PB-115`, top 30% GLM-mass passages, 512-token cap, no Sinkhorn). Using TF-IDF prompt groups on the blend itself (centring within a group, or assigning one model per passage) gains out-of-fold but lost on the public leaderboard, so both stay off.
+**Best public LB: 0.705**. That submission replaces Mistral-7B with a 5-fold bidirectional `ModernBERT-large` encoder trained on Open Pool v17 + Mark Barney 1k (`0.6157` OOF, ~2.5 min inference), blended with temperature-calibrated TF-IDF + stylometry LinearSVC (28 punctuation/style features), 5-fold Qwen3-14B LoRA, and CHEN Han's 5-fold Qwen3-Embedding-8B and WeMM-Embedding-4B experts (WeMM4 parallelized across both T4s), followed by a `hybrid_rbf_svc` PB-115 GLM-5.3 likelihood head (`1.25×3way_rbf_svc + 0.35×18c_lr`, top 30% GLM-mass passages, 512-token cap, no Sinkhorn). Using TF-IDF prompt groups on the blend itself (centring within a group, or assigning one model per passage) gains out-of-fold but lost on the public leaderboard, so both stay off.
 
 ## Approach
 
@@ -45,7 +45,8 @@ All cross-validation is `GroupKFold(5)` by `prompt_id`. Every model answered eve
 | the same without centring the blend within each group (OOF 0.7217) | 0.690 |
 | the same re-weighted on a test-like validation: LoRA weights ×0.3, Sinkhorn 0.15, GLM weight 3 | 0.689 |
 | the same with the 8B LoRA on its own base (since v8 it had loaded Qwen3-Embedding-8B) | 0.687 |
-| **Tier 1: calibrated 5m (`SVM + 14B + Mistral-7B + Q8 + 2-GPU WeMM4`, drop 4B/8B) + 3-way RBF-SVC on `PB-115` (`C=1.0`, cov 30%, w 1.5, no Sinkhorn; OOF 0.7491, plain 0.7305, mean `testlike` 0.7378)** | **0.704** |
+| Tier 1: calibrated 5m (`SVM + 14B + Mistral-7B + Q8 + 2-GPU WeMM4`, drop 4B/8B) + 3-way RBF-SVC on `PB-115` (`C=1.0`, cov 30%, w 1.5, no Sinkhorn; OOF 0.7491, plain 0.7305, mean `testlike` 0.7378) | 0.704 |
+| **Phase 1+2 (V18): drop Mistral-7B + 5-fold `ModernBERT-large` v17 (`w=0.14`, `T=1.08`, 0.6157 OOF, ~40 min faster) + `PB-115` `hybrid_rbf_svc` (full OOF 0.7517, mean drifted `testlike` 0.7418)** | **0.705** |
 
 The GLM-5.3 features computed at test time drift from the stored train features: its sparse attention depends on which passages share a batch. Simulated on the out-of-fold blend, the drift costs at most about 0.002 ([reports/glm_drift_sim.csv](reports/glm_drift_sim.csv)), so the member is left as it is.
 

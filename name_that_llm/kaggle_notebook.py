@@ -452,6 +452,7 @@ GROUP_EMBED_CODE = """
 if GROUP_EMBED and ON_KAGGLE and 'torch' in globals() and torch.cuda.is_available():
     try:
         import subprocess
+        import sys
         from pathlib import Path
         qgroup_work = Path('/kaggle/temp/qgroup')
         qgroup_work.mkdir(parents=True, exist_ok=True)
