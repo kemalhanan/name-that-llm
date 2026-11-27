@@ -137,6 +137,18 @@ VARIANTS = {
         "ddp": True,
         "split": True,
     },
+    # Phase 2B: orthogonal Qwen2.5-7B causal backbone (Apache 2.0, ungated on Kaggle) trained on
+    # Open Pool v17 in 2-GPU DDP (~8-9 h, 1 single Kaggle T4 x2 session, ~18 min test inference)
+    "qwen25-7b-full": {
+        "name": "Qwen2.5-7B",
+        "source": "qwen-lm/qwen2.5/Transformers/7b/1",
+        "base": {"model_type": "qwen2", "hidden_size": 3584, "num_hidden_layers": 28},
+        "pool_seed": 17,
+        "n_per_label": 9000,
+        "out": "lora_out_qwen25_7b_full",
+        "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_qwen25_7b_full.ipynb",
+        "ddp": True,
+    },
 }
 
 # Starts one training process per GPU (what torchrun does, without its launcher, which needs
