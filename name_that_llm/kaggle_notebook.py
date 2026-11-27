@@ -34,6 +34,7 @@ from name_that_llm import (
     features,
     glm_member,
     lora,
+    modernbert,
     native_member,
     native_q8,
     native_wemm4,
@@ -354,6 +355,8 @@ def log_softmax(z):
 logp = W_SVM * log_softmax(svm_scores * T_SVM)
 for name, w_lora in LORA_WEIGHTS.items():
     logp = logp + w_lora * log_softmax(lora_logits[name])
+if MBERT_WEIGHT > 0:
+    logp = logp + MBERT_WEIGHT * mbert_logp
 logp = log_softmax(logp)
 {centre}
 
@@ -388,6 +391,52 @@ def blend_code(groups: dict | None) -> str:
 
 NATIVE_ASSETS = "lightningv08/ntl-olmo2-native24-final-inference-assets"
 NATIVE_MODEL = "qwen-lm/qwen-3-embedding/Transformers/8b/1"
+MODERNBERT_MODEL = "answer-ai/modernbert/Transformers/large/2"
+MODERNBERT_KERNEL = "muhammadkemalhanan/name-that-llm-modernbert-large-5-fold-v17"
+
+MODERNBERT_STAGE_CODE = """
+if MBERT_WEIGHT > 0:
+    t0 = time.time()
+    if ON_KAGGLE:
+        m_hits = sorted(glob.glob(f'/kaggle/input/**/{MBERT_DIR}/fold0/model.safetensors', recursive=True))
+        assert m_hits, f'attach {MODERNBERT_KERNEL} ({MBERT_DIR}/fold0/model.safetensors)'
+        m_root = os.path.dirname(os.path.dirname(m_hits[0]))
+        m_bases = [
+            os.path.dirname(p) for p in sorted(glob.glob('/kaggle/input/**/config.json', recursive=True))
+            if json.load(open(p)).get('model_type') == 'modernbert'
+            and json.load(open(p)).get('num_hidden_layers') == 28
+        ]
+        assert m_bases, 'attach answer-ai/modernbert/Transformers/large/2'
+        m_base = m_bases[0]
+    else:
+        m_root = f'../data/interim/{MBERT_DIR}'
+        m_base = os.environ.get('NTL_MBERT_BASE', '../data/interim/tiny_modernbert')
+    m_meta = json.load(open(f'{m_root}/meta.json'))
+    assert m_meta['labels'] == list(CLASSES), 'ModernBERT label order differs from SVM'
+    m_cfg = m_meta['cfg']
+    m_dev = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
+    m_amp = torch.float16 if m_dev.type == 'cuda' else torch.float32
+    m_tok = load_tokenizer(m_base)
+    m_enc = load_encoder(m_base, grad_ckpt=False)
+    m_model = ModernBertMultiDepthClassifier(m_enc, tuple(m_cfg['depths']), len(CLASSES), drop=0.0).to(m_dev)
+    m_logps = []
+    for k in range(5):
+        f_dir = f'{m_root}/fold{k}'
+        assert os.path.exists(f'{f_dir}/model.safetensors'), f_dir
+        load_checkpoint(m_model, f_dir, m_dev)
+        z = predict_logits(m_model, m_tok, test.text, batch_size=32, max_len=m_cfg['max_len'], device=m_dev, amp_dtype=m_amp)
+        assert np.isfinite(z).all(), f'non-finite ModernBERT logits on fold {k}'
+        z = z / MBERT_TEMP
+        z = z - z.max(axis=1, keepdims=True)
+        m_logps.append(z - np.log(np.exp(z).sum(axis=1, keepdims=True)))
+    mbert_logp = np.mean(m_logps, axis=0)
+    print(f'ModernBERT-large: 5 folds in {time.time() - t0:.0f} s on {m_dev}; '
+          f"OOF BA {m_meta.get('oof_balanced_accuracy', float('nan')):.4f}", flush=True)
+    del m_model, m_enc
+    gc.collect()
+    if m_dev.type == 'cuda':
+        torch.cuda.empty_cache()
+"""
 
 GROUP_SETUP_CODE = """
 GROUP_CENTRE, GROUP_ASSIGN = {centre}, {assign}
@@ -722,6 +771,7 @@ def build(
     balance: float = 0.3,
     w_svm: float = 1.0,
     lora_temps: dict[str, float] | None = None,
+    modernbert_cfg: dict | None = None,
 ) -> nbf.NotebookNode:
     """The submission notebook; ``lora_weights`` ({checkpoint folder: weight}) adds LoRA members,
     ``lora_temps`` ({checkpoint folder: T}) divides each LoRA member's logits by T before
@@ -827,6 +877,10 @@ def build(
             "C, STYLE_WEIGHT = 0.5, 0.2\n"
             f"BALANCE_TEMPERATURE, BALANCE_STRENGTH = 1.0, {balance}\n"
             f"USE_LORA, LORA_WEIGHTS, LORA_TEMPS = {use_lora}, {lora_weights!r}, {lora_temps!r}\n"
+            f"MBERT_WEIGHT = {float((modernbert_cfg or {}).get('weight', 0.0))}\n"
+            f"MBERT_TEMP = {float((modernbert_cfg or {}).get('temp', 1.0797))}\n"
+            f"MBERT_DIR = {(modernbert_cfg or {}).get('dir', 'modernbert_out')!r}\n"
+            f"MODERNBERT_KERNEL = {MODERNBERT_KERNEL!r}\n"
             f"T_SVM, W_SVM = {t_svm}, {w_svm}\n"
             "print('competition data:', COMP)\nprint('open pool:', POOL)"
             + (LORA_SETUP_CODE if use_lora else "")
@@ -918,6 +972,14 @@ def build(
                 "    if device.type == 'cuda':\n"
                 "        torch.cuda.empty_cache()"
             ),
+        ]
+    if modernbert_cfg and float(modernbert_cfg.get("weight", 0.0)) > 0:
+        cells += [
+            md(
+                "## ModernBERT-large 5-fold classifier (copied from `name_that_llm/modernbert.py`)"
+            ),
+            code(module_body(modernbert)),
+            code(MODERNBERT_STAGE_CODE.strip() + "\n"),
         ]
     if glm:
         if groups:
@@ -1096,6 +1158,15 @@ def main(
     wemm_temp: float = typer.Option(
         1.0, help="Temperature divisor on CHEN Han's WeMM-Embedding-4B expert log-probs."
     ),
+    modernbert_w: float = typer.Option(
+        0.0, help="Weight of the 5-fold ModernBERT-large v17 classifier (0: not run)."
+    ),
+    modernbert_temp: float = typer.Option(
+        1.0797, help="Temperature divisor on ModernBERT-large logits before log_softmax."
+    ),
+    modernbert_dir: str = typer.Option(
+        "modernbert_out", help="Output folder name inside the attached ModernBERT-large kernel."
+    ),
     glm_features: str = typer.Option(
         "stored",
         help="GLM member inputs: 'stored' (54 likelihood features, train from GLM_TRAIN_FEATURES) "
@@ -1140,11 +1211,25 @@ def main(
         if groups
         else None
     )
-    nb = build(weights, t_svm, glm, group_steps, balance, w_svm=w_svm, lora_temps=temps)
+    mbert_cfg = (
+        {"weight": modernbert_w, "temp": modernbert_temp, "dir": modernbert_dir}
+        if modernbert_w > 0
+        else None
+    )
+    nb = build(
+        weights,
+        t_svm,
+        glm,
+        group_steps,
+        balance,
+        w_svm=w_svm,
+        lora_temps=temps,
+        modernbert_cfg=mbert_cfg,
+    )
     nbf.write(nb, path)
     print(
         f"wrote {path} (lora={weights}, lora_temps={temps}, t_svm={t_svm}, w_svm={w_svm}, "
-        f"glm={glm}, groups={group_steps}, balance={balance})"
+        f"modernbert={mbert_cfg}, glm={glm}, groups={group_steps}, balance={balance})"
     )
     if push_dir is not None:
         meta_path = push_dir / "kernel-metadata.json"
@@ -1154,6 +1239,20 @@ def main(
             meta = add_glm_sources(meta, glm)
         if group_steps and experts(group_steps):
             meta = add_native_sources(meta, group_steps)
+        if mbert_cfg:
+            meta["kernel_sources"] = list(
+                dict.fromkeys([*meta.get("kernel_sources", []), MODERNBERT_KERNEL])
+            )
+            meta["model_sources"] = list(
+                dict.fromkeys([*meta.get("model_sources", []), MODERNBERT_MODEL])
+            )
+        if "lora_out_mistral7b" not in weights:
+            meta["dataset_sources"] = [
+                s for s in meta.get("dataset_sources", []) if "mistral7b" not in s.lower()
+            ]
+            meta["model_sources"] = [
+                s for s in meta.get("model_sources", []) if "mistral" not in s.lower()
+            ]
         nbf.write(nb, push_dir / meta["code_file"])
         meta_path.write_text(json.dumps(meta, indent=2))
         print(f"wrote {push_dir / meta['code_file']} and {meta_path}")

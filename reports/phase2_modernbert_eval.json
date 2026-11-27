@@ -1,0 +1,62 @@
+{
+  "experiment": "Phase 2 (5-fold ModernBERT-large v17 + Mark Barney 1k) & Phase 3 (Gemini-Flash 3-way specialist)",
+  "modernbert_18c_standalone": {
+    "kaggle_kernel": "muhammadkemalhanan/name-that-llm-modernbert-large-5-fold-v17",
+    "oof_balanced_accuracy": 0.6157,
+    "oof_nll": 1.1117,
+    "fold_bas": [0.5907, 0.6148, 0.6352, 0.6130, 0.6248],
+    "temperature_T": 1.0797,
+    "runtime_inference_min": 2.5
+  },
+  "gemini_flash_3way_standalone": {
+    "kaggle_kernel": "muhammadkemalhanan/name-that-llm-gemini-flash-3-way-specialist-5-fold",
+    "oof_3way_ba": 0.6311,
+    "oof_nll": 0.8608,
+    "temperature_T": 1.5942
+  },
+  "drifted_4structure_testlike_vs_v16": {
+    "v16_baseline": {
+      "mean_drifted": 0.7382,
+      "sparse": 0.7264,
+      "bestfit": 0.7362,
+      "flat": 0.7411,
+      "full": 0.7491,
+      "public_lb": 0.704
+    },
+    "phase1_hybrid_only": {
+      "mean_drifted": 0.7389,
+      "delta_vs_v16": 0.0007,
+      "sparse": 0.7292,
+      "bestfit": 0.7381,
+      "flat": 0.7416,
+      "full": 0.7469
+    },
+    "winner_dropM7_mb18_w014_hybrid": {
+      "weights": {
+        "svm": 0.1176,
+        "qwen3_14b": 0.3275,
+        "q8": 0.4203,
+        "wemm4": 0.2254,
+        "modernbert18": 0.14,
+        "mistral7b": 0.0
+      },
+      "glm_mode": "hybrid_rbf_svc",
+      "mean_drifted": 0.7418,
+      "delta_vs_v16": 0.0036,
+      "sparse": 0.7318,
+      "bestfit": 0.7394,
+      "flat": 0.7442,
+      "full": 0.7517,
+      "verdict": "KEPT: beats V16 on all 4 drifted testlike structures (+0.0036 mean, +0.0054 sparse, 0.7517 full) while saving ~40 min runtime by replacing Mistral-7B."
+    },
+    "dropM7_mb18_w014_plus_gf3way_w025": {
+      "mean_drifted": 0.7412,
+      "delta_vs_v16": 0.0030,
+      "sparse": 0.7287,
+      "bestfit": 0.7394,
+      "flat": 0.7448,
+      "full": 0.7520,
+      "verdict": "SKIPPED: redundant once 18-class ModernBERT-large v17 (same backbone & Mark Barney 1k data) is in the blend."
+    }
+  }
+}
