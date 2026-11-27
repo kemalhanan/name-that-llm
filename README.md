@@ -2,12 +2,12 @@
 
 My solution for the Kaggle code competition [Name That LLM](https://www.kaggle.com/competitions/name-that-llm). The task is to tell which of 18 LLMs wrote a passage of text, scored by balanced accuracy.
 
-**Best public LB: 0.690**. That submission blends a TF-IDF LinearSVC with four LoRA classifiers (Qwen3 4B, 8B and 14B, and Mistral-7B), each trained 5-fold, and adds a member built on GLM-5.3 likelihoods for the passages the blend most suspects of being GLM, scored with the passage framed as the assistant's reply to a user turn. It also adds CHEN Han's Qwen3-Embedding-8B expert, which reads each passage against the others in its TF-IDF prompt group. Using those groups on the blend itself (centring it within a group, or giving a group's passages different models) gains out-of-fold but lost on the public leaderboard.
+**Best public LB: 0.704**. That submission blends five temperature-calibrated members — a TF-IDF + stylometry LinearSVC (28 punctuation/style features), two 5-fold LoRA classifiers (Qwen3-14B and Mistral-7B; 4B and 8B dropped as redundant), and CHEN Han's 5-fold Qwen3-Embedding-8B and WeMM-Embedding-4B experts (WeMM4 parallelized across both T4s) — with a 3-way Bayesian RBF-SVC GLM-5.3 likelihood head trained on lumibee's 115 token-aligned user-turn features (`PB-115`, top 30% GLM-mass passages, 512-token cap, no Sinkhorn). Using TF-IDF prompt groups on the blend itself (centring within a group, or assigning one model per passage) gains out-of-fold but lost on the public leaderboard, so both stay off.
 
 ## Approach
 
 1. **TF-IDF + stylometry SVM** ([features.py](name_that_llm/features.py), [modeling/train.py](name_that_llm/modeling/train.py))
-   - Character 1-5-grams and word 1-2-grams, plus 16 punctuation and style rates per 100 words. A LinearSVC classifies them.
+   - Character 1-5-grams and word 1-2-grams, plus 28 punctuation and style rates/indicators per 100 words (separating spaced vs unspaced em-dashes and curly vs straight apostrophes and double quotes). A LinearSVC classifies them.
    - Punctuation and quote style separate model families almost on their own, so the text keeps its punctuation and unicode.
    - Trained on `train.csv` plus a class-balanced, style-matched sample of the community [Open Pool](https://www.kaggle.com/datasets/crtproduction/name-that-llm-open-pool) ([dataset.py](name_that_llm/dataset.py)).
 2. **LoRA classifiers on Qwen3 and Mistral-7B** ([lora.py](name_that_llm/lora.py), [lora_ddp.py](name_that_llm/lora_ddp.py))
@@ -16,11 +16,13 @@ My solution for the Kaggle code competition [Name That LLM](https://www.kaggle.c
    - Training has two stages: 1 epoch on a large Open Pool sample (186k passages for the 4B, 152k for the 8B, 193k for the 14B, 136k for the Mistral-7B), then 2 epochs on `train.csv`.
    - The Qwen3 4B and 8B run in fp16 with DDP on Kaggle's two T4 GPUs; the Mistral-7B ran in bf16 on one Colab A100.
    - The 14B's 24-layer trunk is 16.2 GiB in fp16, more than one T4 holds. It is split instead: embeddings and layers 0-9 on the first GPU, layers 10-23 on the second, in a single process. Its run began on a Colab A100 and finished on Kaggle.
-   - Each model has 6 adapters: one fitted on all of `train.csv` plus one per prompt-grouped fold. At test time their log-probabilities are averaged.
-3. **Blend** ([modeling/lora_blend.py](name_that_llm/modeling/lora_blend.py), [modeling/postprocess.py](name_that_llm/modeling/postprocess.py))
-   - The models' log-probabilities are added: `log_softmax(2·svm) + 0.25·log_softmax(4B) + 0.5·log_softmax(8B) + 0.5·log_softmax(Mistral-7B) + 1.0·log_softmax(14B)`.
-   - Sinkhorn class balancing at strength 0.3 then evens out how often each label is predicted.
-   - Weights are picked on out-of-fold predictions.
+   - Each model has 6 adapters: one fitted on all of `train.csv` plus one per prompt-grouped fold. At test time their temperature-scaled log-probabilities are averaged.
+3. **Native embedding experts** ([native_q8.py](name_that_llm/native_q8.py), [native_wemm4.py](name_that_llm/native_wemm4.py), [native_member.py](name_that_llm/native_member.py))
+   - CHEN Han's (concyclics) 5-fold multi-depth Qwen3-Embedding-8B and WeMM-Embedding-4B (Qwen3.5 linear-attention hybrid) experts, from `lightningv08/ntl-olmo2-native24-final-inference-assets`.
+   - `native_wemm4.py` splits folds `[0, 1, 2]` on `cuda:0` and `[3, 4]` on `cuda:1` in parallel (~10.1 min/fold effective per 4k passages on 2× T4, 24/24 probe match).
+4. **Calibrated blend & PB-115 GLM-5.3 likelihood stage** ([modeling/calibrated_blend.py](name_that_llm/modeling/calibrated_blend.py), [glm_member.py](name_that_llm/glm_member.py), [modeling/postprocess.py](name_that_llm/modeling/postprocess.py))
+   - Each base member is temperature-scaled and combined via nested-CV NLL-optimal log-linear weights (`svm 0.1176 @ T_svm=3.45`, `Mistral-7B 0.1022 @ T=1.9873`, `Qwen3-14B 0.3275 @ T=1.6615`, `Q8 0.4203 @ T=1.0259`, `WeMM4 0.2254 @ T=1.0411`; dropping 4B and 8B improves OOF and frees GPU time).
+   - On the top 30% of passages by GLM probability mass, `ntl-segrun` scores full passages (capped at 512 tokens) under GLM-5.3 and GLM-5.3-Flash with the user-turn prefix, extracts lumibee's 115 token-aligned features (`token_features.py`, trained on `lumibee/ntl-prefixb-full-115`), and adds a 3-way Bayesian RBF-SVC LLR (`C=1.0`, weight `1.5`, preserving relative odds among the 16 non-GLM classes).
 
 All cross-validation is `GroupKFold(5)` by `prompt_id`. Every model answered every prompt, so a random split would leak topic between folds.
 
@@ -40,13 +42,14 @@ All cross-validation is `GroupKFold(5)` by `prompt_id`. Every model answered eve
 | the same, with the passage scored after a user-turn prefix (OOF 0.6916) | 0.662 |
 | + TF-IDF prompt groups, CHEN Han's Qwen3-Embedding-8B expert and one model per passage within each group (OOF 0.8495) | 0.663 |
 | the same without one model per passage within each group (OOF 0.7391) | 0.684 |
-| **the same without centring the blend within each group (OOF 0.7217)** | **0.690** |
+| the same without centring the blend within each group (OOF 0.7217) | 0.690 |
 | the same re-weighted on a test-like validation: LoRA weights ×0.3, Sinkhorn 0.15, GLM weight 3 | 0.689 |
 | the same with the 8B LoRA on its own base (since v8 it had loaded Qwen3-Embedding-8B) | 0.687 |
+| **Tier 1: calibrated 5m (`SVM + 14B + Mistral-7B + Q8 + 2-GPU WeMM4`, drop 4B/8B) + 3-way RBF-SVC on `PB-115` (`C=1.0`, cov 30%, w 1.5, no Sinkhorn; OOF 0.7491, plain 0.7305, mean `testlike` 0.7378)** | **0.704** |
 
 The GLM-5.3 features computed at test time drift from the stored train features: its sparse attention depends on which passages share a batch. Simulated on the out-of-fold blend, the drift costs at most about 0.002 ([reports/glm_drift_sim.csv](reports/glm_drift_sim.csv)), so the member is left as it is.
 
-The final blend scores 0.6831 balanced accuracy out-of-fold, 0.6531 without the GLM member (0.6361 without the 14B as well, 0.6305 without the Mistral-7B too). The best single model is the 5-fold 14B LoRA at 0.630; the 8B scores 0.615, the 4B 0.597 and the Mistral-7B 0.595. Per-run metrics are in [reports/](reports/).
+The Tier 1 5-member calibrated blend (`SVM + 14B + Mistral-7B + Q8 + WeMM4`) scores **0.7491** out-of-fold with TF-IDF groups (**0.7305** plain without groups; **0.7378** mean across 4 `testlike` structures) and **0.704** public LB. Without the GLM stage, the calibrated 5-member base scores 0.6783 plain / 0.6987 with TF-IDF groups (vs 0.6746 without WeMM4 and 0.6531 for SVM + the 4 older LoRAs alone). Per-run metrics are in [reports/](reports/).
 
 ## Reproducing
 
@@ -114,6 +117,22 @@ uv run python -m name_that_llm.kaggle_notebook --lora lora_out_4b_full=0.25 --lo
 ```bash
 uv run python -m name_that_llm.modeling.glm_blend data/interim/glm_ll_prefixb --tag glm_prefixb
 uv run python -m name_that_llm.kaggle_notebook --lora lora_out_4b_full=0.25 --lora lora_out_8b_full=0.5 --lora lora_out_mistral7b_full=0.5 --lora lora_out_14b_full=1.0 --t-svm 2.0 --glm-cover 0.2 --glm-prefix user-turn --path notebooks/kaggle_submission_lora_4bfull_8bfull_mistral7bfull_14bfull_glm_userturn.ipynb --push-dir <pulled notebook dir>
+```
+
+- **Tier 1 calibrated 5-member + PB-115 submission (public LB 0.704):** drops redundant 4B/8B LoRAs, applies nested-CV per-member temperature calibration ([modeling/calibrated_blend.py](name_that_llm/modeling/calibrated_blend.py)), adds CHEN Han's 5-fold `WeMM-Embedding-4B` parallelized across both T4s ([native_wemm4.py](name_that_llm/native_wemm4.py)), and scores full passages (capped at 512 tokens) under lumibee's 115 token-aligned features (`lumibee/ntl-prefixb-full-115`) with a 3-way Bayesian RBF-SVC head (`--glm-mode 3way_rbf_svc`, `C=1.0`, cover 30%, weight 1.5, no Sinkhorn):
+
+```bash
+uv run python -m name_that_llm.modeling.calibrated_blend
+uv run python -m name_that_llm.kaggle_notebook \
+  --path notebooks/kaggle_submission_tier1_cal_14b_mistral_q8_wemm4_pb115.ipynb \
+  --lora lora_out_14b_full=0.3275 --lora lora_out_mistral7b_full=0.1022 \
+  --lora-temp lora_out_14b_full=1.6615 --lora-temp lora_out_mistral7b_full=1.9873 \
+  --t-svm 3.45 --w-svm 0.1176 \
+  --groups --centre-f 0.0 --no-assign \
+  --native-w 0.4203 --native-temp 1.0259 --wemm-w 0.2254 --wemm-temp 1.0411 \
+  --glm-cover 0.3 --glm-weight 1.5 --glm-c 1.0 --glm-mode 3way_rbf_svc \
+  --glm-prefix user-turn --glm-features pb115 --balance 0.0 \
+  --push-dir <pulled notebook dir>
 ```
 
 Each training run writes held-out logits. Compare and blend them with:
