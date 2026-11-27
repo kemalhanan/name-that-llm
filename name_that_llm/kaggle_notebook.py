@@ -30,7 +30,15 @@ from pathlib import Path
 import nbformat as nbf
 import typer
 
-from name_that_llm import features, glm_member, lora, native_member, native_q8, native_wemm4
+from name_that_llm import (
+    features,
+    glm_member,
+    lora,
+    native_member,
+    native_q8,
+    native_wemm4,
+    qwen_groups,
+)
 from name_that_llm.config import PROJ_ROOT
 from name_that_llm.kaggle_glm_features import (
     BINARY_NOTEBOOK,
@@ -135,7 +143,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-GLM_COVER, GLM_WEIGHT, GLM_C = {cover}, {weight}, {C}
+GLM_COVER, GLM_WEIGHT, GLM_C, GLM_C18 = {cover}, {weight}, {C}, {C18}
 GLM_MODE, GLM_W18 = {mode!r}, {w18}
 GLM_PREFIX = {prefix!r}
 GLM_MAX_TEXT_TOKENS = {max_tokens}
@@ -257,7 +265,9 @@ def glm_stage(logp):
     xtr = member_inputs(fit_feats, fit_paired, pb_cols, train.id).to_numpy()
     ok = np.isfinite(xtr).all(axis=1)
     assert ok.mean() > 0.99, f'{(~ok).sum()} train passages have no stored likelihood features'
-    member = fit_glm_head(xtr[ok], train.model.to_numpy()[ok], CLASSES, mode=GLM_MODE, C=GLM_C)
+    member = fit_glm_head(
+        xtr[ok], train.model.to_numpy()[ok], CLASSES, mode=GLM_MODE, C=GLM_C, C18=GLM_C18
+    )
     print(f'GLM member ({GLM_FEATURES}, {GLM_MODE}): {xtr.shape[1]} features, fitted on {ok.sum()} train passages',
           flush=True)
 
@@ -381,11 +391,54 @@ NATIVE_MODEL = "qwen-lm/qwen-3-embedding/Transformers/8b/1"
 
 GROUP_SETUP_CODE = """
 GROUP_CENTRE, GROUP_ASSIGN = {centre}, {assign}
+GROUP_EMBED, GROUP_SIM = {group_embed}, {group_sim}
 t0 = time.time()
 GROUPS = prompt_groups(test.text.fillna('').astype(str).to_numpy())
 _size = np.bincount(GROUPS)
-print(f'{{len(_size)}} prompt groups over {{len(test)}} test passages in {{time.time() - t0:.0f}} s; '
+print(f'{{len(_size)}} TF-IDF prompt groups over {{len(test)}} test passages in {{time.time() - t0:.0f}} s; '
       f'passages in groups of 2..18: {{eligible(GROUPS).mean():.3f}}; group sizes {{np.bincount(_size).tolist()}}')
+"""
+
+GROUP_EMBED_CODE = """
+if GROUP_EMBED and ON_KAGGLE and 'torch' in globals() and torch.cuda.is_available():
+    try:
+        import subprocess
+        from pathlib import Path
+        qgroup_work = Path('/kaggle/temp/qgroup')
+        qgroup_work.mkdir(parents=True, exist_ok=True)
+        emb_path = qgroup_work / 'group_emb.npy'
+        if emb_path.exists():
+            emb_path.unlink()
+        hits = sorted(glob.glob('/kaggle/input/**/ntl-native-q8-multidepth-fivefold-0679/manifest.json', recursive=True))
+        assert hits, 'attach lightningv08/ntl-olmo2-native24-final-inference-assets (q8)'
+        q_assets = os.path.dirname(hits[0])
+        q_bases = sorted(
+            os.path.dirname(p)
+            for p in glob.glob('/kaggle/input/**/model.safetensors.index.json', recursive=True)
+            if 'qwen-3-embedding' in p.lower() and not p.startswith(q_assets)
+        )
+        assert q_bases, 'attach qwen-lm/qwen-3-embedding/Transformers/8b/1'
+        t_q = time.time()
+        gcmd = [
+            sys.executable, '-u', '/kaggle/temp/qgroup/qwen_groups.py',
+            '--base', q_bases[0], '--assets', q_assets,
+            '--query', f'{COMP}/test.csv', '--out', str(emb_path), '--work', str(qgroup_work),
+        ]
+        env = dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', TOKENIZERS_PARALLELISM='false')
+        gcode = subprocess.run(gcmd, env=env).returncode
+        E_q = np.load(emb_path).astype(np.float32)
+        assert gcode == 0 and E_q.shape[0] == len(test) and np.isfinite(E_q).all()
+        G_q = np.unique(capped_agglo(E_q @ E_q.T, GROUP_MAX, GROUP_SIM), return_inverse=True)[1]
+        assert np.bincount(G_q).max() <= GROUP_MAX
+        print(f'qwen dense groups ({GROUP_SIM}): {len(np.unique(G_q))} clusters in {time.time() - t_q:.0f} s; '
+              f'eligible {eligible(G_q).mean():.3f} (vs TF-IDF {eligible(GROUPS).mean():.3f}); '
+              f'sizes {np.bincount(np.bincount(G_q)).tolist()}', flush=True)
+        GROUPS = G_q
+        del E_q
+        gc.collect()
+        torch.cuda.empty_cache()
+    except Exception as _e:
+        print(f'qwen dense groups skipped, keeping TF-IDF groups: {_e!r}', flush=True)
 """
 
 NATIVE_SETUP_CODE = """
@@ -611,6 +664,7 @@ def glm_cells(glm: dict) -> list:
         cover=glm["cover"],
         weight=glm["weight"],
         C=glm["C"],
+        C18=glm.get("C18", 0.02),
         mode=glm.get("mode", "18class"),
         w18=glm.get("w18", 0.4),
         prefix=prefix,
@@ -883,11 +937,23 @@ def build(
                 code(module_body(native_member)),
                 code(
                     GROUP_SETUP_CODE.format(
-                        centre=groups["centre"], assign=groups["assign"]
+                        centre=groups["centre"],
+                        assign=groups["assign"],
+                        group_embed=bool(groups.get("group_embed", False)),
+                        group_sim=float(groups.get("group_sim", 0.70)),
                     ).strip()
                     + "\n"
                 ),
             ]
+            if groups.get("group_embed", False):
+                cells += [
+                    code("import os\nos.makedirs('/kaggle/temp/qgroup', exist_ok=True)\n"),
+                    code(
+                        "%%writefile /kaggle/temp/qgroup/qwen_groups.py\n"
+                        + inspect.getsource(qwen_groups)
+                    ),
+                    code(GROUP_EMBED_CODE.strip() + "\n"),
+                ]
         glm_part = glm_cells(glm)
         cells += [
             md("## Blend, balance, write `submission.parquet`"),
@@ -990,18 +1056,29 @@ def main(
     ),
     glm_weight: float = typer.Option(2.0, help="Weight of the GLM-5.3 member in the blend."),
     glm_c: float = typer.Option(0.05, help="Inverse regularisation of the GLM-5.3 member."),
+    glm_c18: float = typer.Option(
+        0.02, help="Inverse regularisation of the 18-class LR component in hybrid modes."
+    ),
     glm_mode: str = typer.Option(
         "18class",
         help=f"GLM likelihood head mode: {', '.join(glm_member.GLM_MODES)}.",
     ),
     glm_w18: float = typer.Option(
-        0.4, help="Weight of the 18-class LR component when --glm-mode hybrid."
+        0.4, help="Weight of the 18-class LR component when --glm-mode hybrid or hybrid_rbf_svc."
     ),
     glm_prefix: str = typer.Option(
         "max", help=f"Prompt prefix of the GLM models: {' or '.join(GLM_FEATURE_SETS)}."
     ),
     groups: bool = typer.Option(
         False, help="Group the test passages by prompt (TF-IDF) for the steps below."
+    ),
+    group_embed: bool = typer.Option(
+        False,
+        help="Refine test prompt groups using dense Qwen3-Embedding-8B cosine similarity "
+        "(falls back to TF-IDF on failure).",
+    ),
+    group_sim: float = typer.Option(
+        0.70, help="Cosine similarity threshold for dense Qwen3-Embedding-8B prompt grouping."
     ),
     centre_f: float = typer.Option(0.5, help="Share of its group mean taken off the blend."),
     assign: bool = typer.Option(
@@ -1040,6 +1117,7 @@ def main(
             "cover": glm_cover,
             "weight": glm_weight,
             "C": glm_c,
+            "C18": glm_c18,
             "mode": glm_mode,
             "w18": glm_w18,
             "prefix": glm_prefix,
@@ -1052,6 +1130,8 @@ def main(
         {
             "centre": centre_f,
             "assign": assign,
+            "group_embed": group_embed,
+            "group_sim": group_sim,
             "native_w": native_w,
             "native_temp": native_temp,
             "wemm_w": wemm_w,

@@ -4,11 +4,12 @@
 ``kaggle_notebook.py`` copies this file's body into the submission notebook, so both fit and apply
 the member the same way.
 
-Supports four head modes on the likelihood features (``glm_ll/``, 54f or PB-115 115f):
+Supports five head modes on the likelihood features (``glm_ll/``, 54f or PB-115 115f):
   * ``18class``: 18-class multinomial logistic regression
   * ``3way_rbf_svc``: calibrated 3-way RBF-SVC (non-GLM / glm-5.3 / glm-5.3-flash) Bayesian LLR
   * ``3way_lr``: 3-way logistic regression Bayesian LLR
   * ``hybrid``: 3-way logistic regression Bayesian LLR + small 18-class logistic regression
+  * ``hybrid_rbf_svc``: calibrated 3-way RBF-SVC Bayesian LLR + small 18-class logistic regression
 
 Only the passages the blend most suspects of being GLM are scored (the likelihood run is slow);
 the member's log-probability update is added to theirs.
@@ -24,7 +25,7 @@ from sklearn.svm import SVC
 
 GLM_TAGS = ("flash", "glm53")
 GLM_LABELS = ("glm-5.3", "glm-5.3-flash")
-GLM_MODES = ("18class", "3way_rbf_svc", "3way_lr", "hybrid")
+GLM_MODES = ("18class", "3way_rbf_svc", "3way_lr", "hybrid", "hybrid_rbf_svc")
 DIFF_FEATURES = ("lp_mean", "lp_q50", "ent_mean", "top1", "logrank_mean", "fdg")
 
 
@@ -66,12 +67,12 @@ def fit_glm_head(
     y3[y == GLM_LABELS[1]] = 2
     prior = np.bincount(y3, minlength=3) / len(y3)
     log_prior = np.log(np.maximum(prior, 1e-12))
-    if mode == "3way_rbf_svc":
+    if mode in ("3way_rbf_svc", "hybrid_rbf_svc"):
         clf3 = make_pipeline(
             StandardScaler(),
             CalibratedClassifierCV(SVC(kernel="rbf", C=C, gamma="scale"), cv=5, ensemble=False),
         ).fit(x, y3)
-        return {
+        head = {
             "mode": mode,
             "classes": classes,
             "g0": g0,
@@ -80,6 +81,11 @@ def fit_glm_head(
             "log_prior": log_prior,
             "clf3": clf3,
         }
+        if mode == "hybrid_rbf_svc":
+            m18 = fit_member(x, y, C18)
+            assert list(m18.classes_) == classes
+            head["model18"] = m18
+        return head
     if mode in ("3way_lr", "hybrid"):
         clf3 = make_pipeline(StandardScaler(), LogisticRegression(C=C, max_iter=2000)).fit(x, y3)
         head = {
@@ -111,7 +117,7 @@ def glm_log_delta(head: dict, x: np.ndarray, weight: float = 1.0, w18: float = 0
     delta[:, head["g0"]] = llr[:, 1]
     delta[:, head["g1"]] = llr[:, 2]
     out = weight * delta
-    if mode == "hybrid":
+    if mode in ("hybrid", "hybrid_rbf_svc"):
         out = out + w18 * head["model18"].predict_log_proba(x)
     return out
 
