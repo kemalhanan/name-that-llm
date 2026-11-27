@@ -171,6 +171,7 @@ def train_epochs(
     max_steps: int = 0,
     log_every: int = 100,
     tag: str = "train",
+    class_weight: torch.Tensor | None = None,
 ):
     """Run DDP fp16 training with length-bucketed batches and gradient accumulation."""
     lengths = np.array([len(x) for x in ids], dtype=np.int32)
@@ -182,7 +183,7 @@ def train_epochs(
     opt, sched = make_optimizer_and_scheduler(model, backbone_lr, head_lr, wd, total_steps)
     use_amp = device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    criterion = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    criterion = nn.CrossEntropyLoss(weight=class_weight, label_smoothing=label_smoothing)
 
     model.train()
     step = 0
@@ -263,9 +264,14 @@ def run(cfg_path: str):
         dist.barrier()
 
     train = pd.read_csv(cfg["train_path"])
-    labels = sorted(train["model"].unique().tolist())
+    subset = cfg.get("subset_labels")
+    labels = sorted(subset) if subset else sorted(train["model"].unique().tolist())
     label_to_idx = {m: i for i, m in enumerate(labels)}
-    y_train = train["model"].map(label_to_idx).to_numpy(dtype=np.int64)
+    # Assign folds on FULL train.csv so prompt-grouped splits align 100% with 18-class models
+    gkf = GroupKFold(n_splits=5)
+    full_splits = list(gkf.split(train, train["model"], train["prompt_id"]))
+    in_subset = train["model"].isin(label_to_idx).to_numpy()
+    y_train = train["model"].map(label_to_idx).fillna(-1).to_numpy(dtype=np.int64)
     tok = load_tokenizer(cfg["base"])
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 0
     max_len = int(cfg["max_len"])
@@ -281,6 +287,15 @@ def run(cfg_path: str):
             )
         ids1 = tokenize_texts(tok, df1["text"].tolist(), max_len)
         y1 = df1["model"].map(label_to_idx).to_numpy(dtype=np.int64)
+        cw1 = None
+        if subset:
+            cnt = np.bincount(y1, minlength=len(labels)).astype(np.float64)
+            w = np.clip(cnt.mean() / np.maximum(cnt, 1.0), 0.5, 2.5)
+            cw1 = torch.tensor(w, dtype=torch.float32, device=device)
+            log(
+                f"Stage 1 class counts: {dict(zip(labels, cnt.astype(int).tolist()))}, "
+                f"weights={np.round(w, 3).tolist()}"
+            )
         enc = load_encoder(cfg["base"], grad_ckpt=bool(cfg.get("grad_ckpt", True)))
         model = ModernBertMultiDepthClassifier(
             enc, depths, len(labels), drop=float(cfg.get("drop", 0.1))
@@ -309,9 +324,10 @@ def run(cfg_path: str):
             max_steps=max_steps,
             log_every=20 if cfg["mode"] == "timing" else 200,
             tag="stage1",
+            class_weight=cw1,
         )
         if cfg["mode"] == "timing":
-            full_steps = (225000 // int(cfg["s1_bs"])) * int(cfg["s1_epochs"])
+            full_steps = (len(df1) // int(cfg["s1_bs"])) * int(cfg["s1_epochs"])
             est_h = (dt / max(1, steps)) * full_steps / 3600.0
             log(
                 f"TIMING SUMMARY: {dt / max(1, steps):.3f} s/step -> est Stage 1 (~{full_steps} steps): {est_h:.2f} h"
@@ -331,20 +347,22 @@ def run(cfg_path: str):
 
     # ---------------- Stage 2: 5-Fold GroupKFold(5) by prompt_id ----------------
     ids_tr = tokenize_texts(tok, train["text"].tolist(), max_len)
-    gkf = GroupKFold(n_splits=5)
-    splits = list(gkf.split(train, y_train, train["prompt_id"]))
     oof_logits = np.zeros((len(train), len(labels)), dtype=np.float32)
     fold_ids = np.full(len(train), -1, dtype=np.int32)
     fold_bas = []
 
-    for f, (tr_idx, va_idx) in enumerate(splits):
+    for f, (tr_idx_all, va_idx_all) in enumerate(full_splits):
         f_dir = out_dir / f"fold{f}"
         holdout_npz = f_dir / "holdout.npz"
-        fold_ids[va_idx] = f
+        fold_ids[va_idx_all] = f
+        tr_idx = tr_idx_all[in_subset[tr_idx_all]]
+        va_sub = in_subset[va_idx_all]
         if holdout_npz.exists() and (f_dir / "model.safetensors").exists():
             z = np.load(holdout_npz)
-            oof_logits[va_idx] = z["logits"]
-            ba = balanced_accuracy_score(y_train[va_idx], z["logits"].argmax(1))
+            oof_logits[va_idx_all] = z["logits"]
+            ba = balanced_accuracy_score(
+                y_train[va_idx_all][va_sub], z["logits"][va_sub].argmax(1)
+            )
             fold_bas.append(float(ba))
             log(f"[fold {f}] restored existing holdout BA={ba:.4f}")
             continue
@@ -381,7 +399,7 @@ def run(cfg_path: str):
             tag=f"fold{f}",
         )
         if rank == 0:
-            va_texts = train["text"].iloc[va_idx].tolist()
+            va_texts = train["text"].iloc[va_idx_all].tolist()
             va_logits = predict_logits(
                 model,
                 tok,
@@ -391,15 +409,17 @@ def run(cfg_path: str):
                 device=device,
                 amp_dtype=torch.float16 if use_cuda else torch.float32,
             )
-            ba = float(balanced_accuracy_score(y_train[va_idx], va_logits.argmax(1)))
+            ba = float(
+                balanced_accuracy_score(y_train[va_idx_all][va_sub], va_logits[va_sub].argmax(1))
+            )
             fold_bas.append(ba)
-            oof_logits[va_idx] = va_logits
+            oof_logits[va_idx_all] = va_logits
             save_checkpoint(
                 model,
                 f_dir,
                 {"labels": labels, "cfg": cfg, "fold": f, "holdout_balanced_accuracy": ba},
             )
-            np.savez(holdout_npz, idx=va_idx, logits=va_logits)
+            np.savez(holdout_npz, idx=va_idx_all, logits=va_logits)
             log(f"[fold {f}] done in {dt / 60:.1f} min | holdout BA={ba:.4f}")
         del model, enc
         gc.collect()
@@ -409,11 +429,13 @@ def run(cfg_path: str):
             dist.barrier()
 
     if rank == 0:
-        oof_ba = float(balanced_accuracy_score(y_train, oof_logits.argmax(1)))
-        z = oof_logits.astype(np.float64)
+        oof_ba = float(
+            balanced_accuracy_score(y_train[in_subset], oof_logits[in_subset].argmax(1))
+        )
+        z = oof_logits[in_subset].astype(np.float64)
         z = z - z.max(axis=1, keepdims=True)
         lp = z - np.log(np.exp(z).sum(axis=1, keepdims=True))
-        oof_nll = float(-lp[np.arange(len(y_train)), y_train].mean())
+        oof_nll = float(-lp[np.arange(int(in_subset.sum())), y_train[in_subset]].mean())
         oof_df = pd.DataFrame(oof_logits, columns=labels)
         oof_df.insert(0, "fold", fold_ids)
         oof_df.insert(0, "model", train["model"].to_numpy())

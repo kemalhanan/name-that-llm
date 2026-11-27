@@ -34,8 +34,39 @@ PUSH_DIR_OPT = typer.Option(
 )
 
 
+SPECIALISTS = {
+    "all18": {
+        "labels": None,
+        "out_name": "modernbert_out",
+        "title": "Name That LLM ModernBERT-large 5-Fold v17",
+        "kernel_id": "muhammadkemalhanan/name-that-llm-modernbert-large-5-fold-v17",
+        "mb_repeat": 2,
+        "s1_epochs": 2,
+        "s2_epochs": 3,
+        "s2_bs": 32,
+    },
+    "gemini-flash": {
+        "labels": ["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"],
+        "out_name": "modernbert_gemini_flash_out",
+        "title": "Name That LLM Gemini-Flash 3-Way Specialist 5-Fold",
+        "kernel_id": "muhammadkemalhanan/name-that-llm-gemini-flash-3-way-specialist-5-fold",
+        "mb_repeat": 3,
+        "s1_epochs": 3,
+        "s2_epochs": 4,
+        "s2_bs": 16,
+    },
+}
+
+
 def build_notebook(
-    mode: str = "full", n_per_label: int = 14000, s1_epochs: int = 2, s2_epochs: int = 3
+    mode: str = "full",
+    n_per_label: int = 14000,
+    s1_epochs: int = 2,
+    s2_epochs: int = 3,
+    subset_labels: list[str] | None = None,
+    out_name: str = "modernbert_out",
+    mb_repeat: int = 2,
+    s2_bs: int = 32,
 ) -> nbf.NotebookNode:
     md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
     launch = DDP_LAUNCH_CODE.replace("lora_ddp.py", "modernbert_ddp.py").replace(
@@ -78,19 +109,20 @@ def build_notebook(
             "    ]\n"
             "    assert bases, f'attach answer-ai/modernbert/Transformers/large/2; found {attached}'\n"
             "    BASE = bases[0]\n"
-            "    OUT = '/kaggle/working/modernbert_out'\n"
+            f"    OUT = '/kaggle/working/{out_name}'\n"
             "else:\n"
             "    TRAIN_PATH = '../data/raw/train.csv'\n"
             "    POOL_PATH = '../data/external/open_pool/ntl_open_pool.parquet'\n"
             "    MARKBARNEY_PATH = '../data/external/markbarney_1k/passages.csv'\n"
             "    BASE = os.environ.get('NTL_MBERT_BASE', '../data/interim/tiny_modernbert')\n"
-            "    OUT = '../data/interim/modernbert_smoke'\n\n"
+            f"    OUT = '../data/interim/{out_name}_smoke'\n\n"
             "CFG = {\n"
             "    'mode': MODE,\n"
             "    'train_path': TRAIN_PATH,\n"
             "    'pool_path': POOL_PATH,\n"
             "    'markbarney_path': MARKBARNEY_PATH,\n"
-            "    'markbarney_repeat': 2,\n"
+            f"    'markbarney_repeat': {mb_repeat},\n"
+            f"    'subset_labels': {subset_labels!r},\n"
             "    'base': BASE,\n"
             "    'out': OUT,\n"
             f"    'n_per_label': {n_per_label},\n"
@@ -105,10 +137,10 @@ def build_notebook(
             "    's1_lr': 5e-5,\n"
             "    's1_head_lr': 3e-4,\n"
             f"    's2_epochs': {s2_epochs},\n"
-            "    's2_bs': 32,\n"
+            f"    's2_bs': {s2_bs},\n"
             "    's2_lr': 2e-5,\n"
             "    's2_head_lr': 2e-4,\n"
-            "    'micro_bs': 16,\n"
+            f"    'micro_bs': {min(16, s2_bs // 2)},\n"
             "    'eval_bs': 32,\n"
             "    'wd': 0.01,\n"
             "    'label_smoothing': 0.05,\n"
@@ -147,31 +179,41 @@ def build_notebook(
 @app.command()
 def main(
     path: Path = NOTEBOOK_PATH,
+    task: str = typer.Option("all18", help=f"Task preset: {', '.join(SPECIALISTS)}."),
     mode: str = typer.Option("full", help="'timing' or 'full'."),
     n_per_label: int = typer.Option(14000, help="Max Open Pool rows per class for Stage 1."),
-    s1_epochs: int = typer.Option(2, help="Stage 1 epochs."),
-    s2_epochs: int = typer.Option(3, help="Stage 2 epochs per fold."),
+    s1_epochs: int = typer.Option(0, help="Stage 1 epochs (0 = task default)."),
+    s2_epochs: int = typer.Option(0, help="Stage 2 epochs per fold (0 = task default)."),
     push_dir: Path = PUSH_DIR_OPT,
-    kernel_id: str = typer.Option(
-        "muhammadkemalhanan/name-that-llm-modernbert-large-5fold-v17",
-        help="Kaggle kernel slug when --push-dir is set.",
-    ),
+    kernel_id: str = typer.Option("", help="Kaggle kernel slug when --push-dir is set."),
 ):
+    assert task in SPECIALISTS, f"unknown task {task}; choose from {list(SPECIALISTS)}"
+    spec = SPECIALISTS[task]
+    s1 = s1_epochs or spec["s1_epochs"]
+    s2 = s2_epochs or spec["s2_epochs"]
+    kid = kernel_id or spec["kernel_id"]
     nb = build_notebook(
-        mode=mode, n_per_label=n_per_label, s1_epochs=s1_epochs, s2_epochs=s2_epochs
+        mode=mode,
+        n_per_label=n_per_label,
+        s1_epochs=s1,
+        s2_epochs=s2,
+        subset_labels=spec["labels"],
+        out_name=spec["out_name"],
+        mb_repeat=spec["mb_repeat"],
+        s2_bs=spec["s2_bs"],
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     nbf.write(nb, path)
     print(
-        f"wrote {path} (mode={mode}, n_per_label={n_per_label}, s1={s1_epochs}ep, s2={s2_epochs}ep)"
+        f"wrote {path} (task={task}, mode={mode}, n_per_label={n_per_label}, s1={s1}ep, s2={s2}ep)"
     )
     if push_dir is not None:
         push_dir.mkdir(parents=True, exist_ok=True)
-        code_file = "kaggle_modernbert_train_5fold.ipynb"
+        code_file = path.name
         nbf.write(nb, push_dir / code_file)
         meta = {
-            "id": kernel_id,
-            "title": "Name That LLM ModernBERT-large 5-Fold v17",
+            "id": kid,
+            "title": spec["title"],
             "code_file": code_file,
             "language": "python",
             "kernel_type": "notebook",
