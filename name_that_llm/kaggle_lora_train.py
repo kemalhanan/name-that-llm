@@ -161,7 +161,8 @@ import threading
 
 n_proc = torch.cuda.device_count() or 2  # 2 CPU processes for the local smoke test
 env = dict(os.environ, MASTER_ADDR='127.0.0.1', MASTER_PORT='29517', WORLD_SIZE=str(n_proc),
-           USE_LIBUV='0', PYTHONUNBUFFERED='1', TOKENIZERS_PARALLELISM='false')
+           USE_LIBUV='0', PYTHONUNBUFFERED='1', TOKENIZERS_PARALLELISM='false',
+           PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True')
 procs, logs = [], [open(f'rank{r}.log', 'w') for r in range(1, n_proc)]
 for r in range(n_proc):
     out = subprocess.PIPE if r == 0 else logs[r - 1]
@@ -379,6 +380,8 @@ def build_ddp(
                 "    # one process over both GPUs; save every 20 min, stop after 11 h\n"
                 "    split=True, save_every_min=20, stop_after_min=660,\n"
                 if split
+                else "    save_every_min=20, eval_bs=8,\n"
+                if need_saved
                 else ""
             )
             + ")\n"
@@ -394,7 +397,7 @@ def build_ddp(
                 "paths['base_dir'])"
             )
         ),
-        *([code(f"NEED_SAVED = {need_saved}\n" + RESTORE_CODE)] if split else []),
+        *([code(f"NEED_SAVED = {need_saved}\n" + RESTORE_CODE)] if (split or need_saved) else []),
         md("## Training code (copied from `name_that_llm/lora.py` and `lora_ddp.py`)"),
         code("%%writefile lora.py\n" + inspect.getsource(lora)),
         code("%%writefile lora_ddp.py\n" + inspect.getsource(lora_ddp)),

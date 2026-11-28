@@ -456,7 +456,9 @@ def train_all(comm, C: dict):
         )
     log0("stage 1:", s1)
     if use_cuda:
-        peaks = [torch.cuda.max_memory_allocated(i) / 2**30 for i in range(torch.cuda.device_count())]
+        peaks = [
+            torch.cuda.max_memory_allocated(i) / 2**30 for i in range(torch.cuda.device_count())
+        ]
         log0("peak GPU memory " + ", ".join(f"{p:.1f} GiB" for p in peaks if p > 0.01))
     if comm.xla and rank == 0:
         try:
@@ -525,11 +527,14 @@ def train_all(comm, C: dict):
             log_every=100,
         )
         if rank == 0:
+            if device.type == "cuda":
+                gc.collect()
+                torch.cuda.empty_cache()
             z = predict_logits(
                 model,
                 tok,
                 train.text.iloc[hold_idx],
-                bs=2 * C["bs"],
+                bs=C.get("eval_bs", 2 * C["bs"]),
                 max_len=C["max_len"],
                 amp_dtype=amp,
                 static=comm.xla,
