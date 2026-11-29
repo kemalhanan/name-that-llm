@@ -31,6 +31,7 @@ import nbformat as nbf
 import typer
 
 from name_that_llm import (
+    docsvc_member,
     features,
     glm_member,
     lora,
@@ -353,6 +354,8 @@ def log_softmax(z):
 
 
 logp = W_SVM * log_softmax(svm_scores * T_SVM)
+if DOCSVC_WEIGHT > 0 and docsvc_logp is not None:
+    logp = logp + DOCSVC_WEIGHT * docsvc_logp
 for name, w_lora in LORA_WEIGHTS.items():
     logp = logp + w_lora * log_softmax(lora_logits[name])
 if MBERT_WEIGHT > 0:
@@ -393,6 +396,29 @@ NATIVE_ASSETS = "lightningv08/ntl-olmo2-native24-final-inference-assets"
 NATIVE_MODEL = "qwen-lm/qwen-3-embedding/Transformers/8b/1"
 MODERNBERT_MODEL = "answer-ai/modernbert/Transformers/large/2"
 MODERNBERT_KERNEL = "muhammadkemalhanan/name-that-llm-modernbert-large-5-fold-v17"
+
+DOCSVC_STAGE_CODE = """
+docsvc_logp = None
+if DOCSVC_WEIGHT > 0:
+    try:
+        t0 = time.time()
+        d_hits = sorted(glob.glob('/kaggle/input/**/document-svc-07nov/readout.npz', recursive=True))
+        assert d_hits, 'attach lightningv08/ntl-olmo2-native24-final-inference-assets (document-svc-07nov)'
+        d_root = os.path.dirname(d_hits[0])
+        d_scores = score_docsvc(d_root, test.text.fillna('').tolist(), CLASSES)
+        assert np.isfinite(d_scores).all(), 'non-finite DocSVC scores'
+        z = d_scores * DOCSVC_ALPHA
+        z = z - z.max(axis=1, keepdims=True)
+        docsvc_logp = z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+        if not os.environ.get('KAGGLE_IS_COMPETITION_RERUN'):
+            p_scores = score_docsvc(d_root, train.text.iloc[:48].fillna('').tolist(), CLASSES)
+            p_acc = float(np.mean(CLASSES[p_scores.argmax(1)] == train.model.iloc[:48].to_numpy()))
+            print(f'DocSVC-07nov probe (48 train rows): in-sample acc={p_acc:.3f}', flush=True)
+        print(f'DocSVC-07nov: scored {len(test)} rows in {time.time() - t0:.1f} s (w={DOCSVC_WEIGHT})', flush=True)
+    except Exception as _e:
+        print(f'DocSVC-07nov skipped: {_e!r}', flush=True)
+        docsvc_logp = None
+"""
 
 MODERNBERT_STAGE_CODE = """
 if MBERT_WEIGHT > 0:
@@ -773,6 +799,7 @@ def build(
     w_svm: float = 1.0,
     lora_temps: dict[str, float] | None = None,
     modernbert_cfg: dict | None = None,
+    docsvc_cfg: dict | None = None,
 ) -> nbf.NotebookNode:
     """The submission notebook; ``lora_weights`` ({checkpoint folder: weight}) adds LoRA members,
     ``lora_temps`` ({checkpoint folder: T}) divides each LoRA member's logits by T before
@@ -882,6 +909,8 @@ def build(
             f"MBERT_TEMP = {float((modernbert_cfg or {}).get('temp', 1.0797))}\n"
             f"MBERT_DIR = {(modernbert_cfg or {}).get('dir', 'modernbert_out')!r}\n"
             f"MODERNBERT_KERNEL = {MODERNBERT_KERNEL!r}\n"
+            f"DOCSVC_WEIGHT = {float((docsvc_cfg or {}).get('weight', 0.0))}\n"
+            f"DOCSVC_ALPHA = {float((docsvc_cfg or {}).get('alpha', 2.8707))}\n"
             f"T_SVM, W_SVM = {t_svm}, {w_svm}\n"
             "print('competition data:', COMP)\nprint('open pool:', POOL)"
             + (LORA_SETUP_CODE if use_lora else "")
@@ -923,6 +952,12 @@ def build(
             "gc.collect()"
         ),
     ]
+    if docsvc_cfg and float(docsvc_cfg.get("weight", 0.0)) > 0:
+        cells += [
+            md("## Prefit 236k 4-view DocSVC (copied from `name_that_llm/docsvc_member.py`)"),
+            code(module_body(docsvc_member)),
+            code(DOCSVC_STAGE_CODE.strip() + "\n"),
+        ]
     if use_lora:
         cells += [
             md("## LoRA classifier (copied from `name_that_llm/lora.py`)"),
@@ -1168,6 +1203,12 @@ def main(
     modernbert_dir: str = typer.Option(
         "modernbert_out", help="Output folder name inside the attached ModernBERT-large kernel."
     ),
+    docsvc_w: float = typer.Option(
+        0.0, help="Weight of the prefit 236k 4-view document-svc-07nov member (0: not run)."
+    ),
+    docsvc_alpha: float = typer.Option(
+        2.8707, help="Multiplier on document-svc-07nov decision scores before log_softmax."
+    ),
     glm_features: str = typer.Option(
         "stored",
         help="GLM member inputs: 'stored' (54 likelihood features, train from GLM_TRAIN_FEATURES) "
@@ -1217,6 +1258,7 @@ def main(
         if modernbert_w > 0
         else None
     )
+    docsvc_cfg = {"weight": docsvc_w, "alpha": docsvc_alpha} if docsvc_w > 0 else None
     nb = build(
         weights,
         t_svm,
@@ -1226,11 +1268,12 @@ def main(
         w_svm=w_svm,
         lora_temps=temps,
         modernbert_cfg=mbert_cfg,
+        docsvc_cfg=docsvc_cfg,
     )
     nbf.write(nb, path)
     print(
         f"wrote {path} (lora={weights}, lora_temps={temps}, t_svm={t_svm}, w_svm={w_svm}, "
-        f"modernbert={mbert_cfg}, glm={glm}, groups={group_steps}, balance={balance})"
+        f"modernbert={mbert_cfg}, docsvc={docsvc_cfg}, glm={glm}, groups={group_steps}, balance={balance})"
     )
     if push_dir is not None:
         meta_path = push_dir / "kernel-metadata.json"

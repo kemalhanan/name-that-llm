@@ -1,0 +1,49 @@
+{
+  "experiment": "Phase 2B: 5-fold Qwen2.5-7B LoRA on Open Pool v17 added to V18 (0.705 Public LB)",
+  "qwen25_7b_standalone": {
+    "kaggle_kernel": "muhammadkemalhanan/name-that-llm-lora-qwen2-5-7b-2-gpu-5-fold-s2",
+    "oof_balanced_accuracy": 0.6172,
+    "oof_nll": 1.2021,
+    "fold_bas": [0.5963, 0.5963, 0.6389, 0.6315, 0.6229],
+    "temperature_T": 1.8517,
+    "nested_cv_w_eff": 0.0817
+  },
+  "drifted_4structure_testlike_vs_v18": {
+    "v18_baseline_0705_lb": {
+      "mean_clean": 0.7418,
+      "mean_drifted": 0.7418,
+      "sparse": 0.7318,
+      "bestfit": 0.7394,
+      "flat": 0.7442,
+      "full": 0.7517
+    },
+    "v18_plus_q25_w008": {
+      "mean_clean": 0.7394,
+      "mean_drifted": 0.7391,
+      "delta_drifted": -0.0027,
+      "sparse": 0.7289,
+      "bestfit": 0.7363,
+      "flat": 0.7431,
+      "full": 0.7480
+    },
+    "v18_plus_q25_w014": {
+      "mean_clean": 0.7390,
+      "mean_drifted": 0.7391,
+      "delta_drifted": -0.0026,
+      "sparse": 0.7302,
+      "bestfit": 0.7353,
+      "flat": 0.7421,
+      "full": 0.7491
+    },
+    "nested_cv_opt_6m": {
+      "mean_clean": 0.7381,
+      "mean_drifted": 0.7378,
+      "delta_drifted": -0.0040,
+      "sparse": 0.7277,
+      "bestfit": 0.7356,
+      "flat": 0.7428,
+      "full": 0.7450
+    }
+  },
+  "verdict": "REJECTED: Qwen2.5-7B (0.6172 OOF) lowers plain base NLL (-0.0037) but hurts 4-structure clean/drifted testlike at every weight (-0.0026 to -0.0065) because a correlated ~0.62 truncated causal LoRA dilutes sharper Q8 (0.683) + WeMM4 (0.642) + Qwen3-14B (0.630) + ModernBERT-large (0.616)."
+}

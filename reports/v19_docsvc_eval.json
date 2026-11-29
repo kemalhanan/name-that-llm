@@ -1,0 +1,45 @@
+{
+  "experiment": "V19: Add prefit 236k 4-view DocSVC-07nov + dense Qwen3-Embedding-8B prompt grouping (sim=0.70) to V18 (0.705 Public LB)",
+  "docsvc_07nov_standalone": {
+    "source": "lightningv08/ntl-olmo2-native24-final-inference-assets/document-svc-07nov",
+    "external_only_ba": 0.4953,
+    "nested_cv_alpha": 2.8707,
+    "runtime_cpu_s": 10
+  },
+  "drifted_4structure_testlike_vs_v18": {
+    "v18_0705_lb": {
+      "mean_clean": 0.7418,
+      "mean_drifted": 0.7418,
+      "sparse": 0.7318,
+      "bestfit": 0.7394,
+      "flat": 0.7442,
+      "full": 0.7517
+    },
+    "v18_plus_docsvc_w008": {
+      "mean_clean": 0.7430,
+      "delta_clean": 0.0012,
+      "mean_drifted": 0.7424,
+      "delta_drifted": 0.0007,
+      "sparse": 0.7318,
+      "bestfit": 0.7418,
+      "flat": 0.7467,
+      "full": 0.7495
+    },
+    "v18_plus_docsvc_w012": {
+      "mean_clean": 0.7431,
+      "delta_clean": 0.0013,
+      "mean_drifted": 0.7426,
+      "delta_drifted": 0.0009,
+      "sparse": 0.7327,
+      "bestfit": 0.7433,
+      "flat": 0.7473,
+      "full": 0.7472
+    }
+  },
+  "selected_v19_config": {
+    "docsvc_w": 0.10,
+    "docsvc_alpha": 2.8707,
+    "group_embed": true,
+    "group_sim": 0.70
+  }
+}
