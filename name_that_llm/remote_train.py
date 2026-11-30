@@ -55,6 +55,7 @@ app = typer.Typer()
 
 COMPETITION = "name-that-llm"
 POOL_DATASET = "crtproduction/name-that-llm-open-pool"
+MARKBARNEY_DATASET = "markbarney/ntl-matched-passages-five-models-1k"
 REMOTE_DIR = PROJ_ROOT / "data" / "remote"  # downloads, cfg.json and logs
 MODELS_DIR = REMOTE_DIR / "out"  # under data/, which git ignores
 
@@ -78,16 +79,38 @@ def train_cfg(
     """The training notebook's CFG (kaggle_lora_train.build_ddp); keep the two in step."""
     v = VARIANTS[variant]
     cfg = dict(
-        keep=24, layers=[2, 4, 6, 8, 12, 16, 20, 24], r=16, alpha=32, dropout=0.05,
-        max_len=384, bs=8,  # global batch, split across the GPUs
-        stage1={"epochs": 1, "lr_lora": 1e-4, "lr_head": 1e-3},
-        stage2={"epochs": 2, "lr_lora": 5e-5, "lr_head": 5e-4},
-        n_per_label=v["n_per_label"], pool_seed=v["pool_seed"], folds=5, seed=0,
-        timing_steps=60, base=v["base"], mode=mode, smoke=smoke,
-        save_every_min=save_every_min, **paths,
-    )  # fmt: skip
+        keep=v.get("keep", 24),
+        layers=v.get("layers", [2, 4, 6, 8, 12, 16, 20, 24]),
+        r=v.get("r", 16),
+        alpha=v.get("alpha", 32),
+        dropout=v.get("dropout", 0.05),
+        max_len=v.get("max_len", 384),
+        bs=v.get("bs", 8),  # global batch, split across the GPUs
+        stage1=v.get("stage1", {"epochs": 1, "lr_lora": 1e-4, "lr_head": 1e-3}),
+        stage2=v.get("stage2", {"epochs": 2, "lr_lora": 5e-5, "lr_head": 5e-4}),
+        n_per_label=v["n_per_label"],
+        pool_seed=v["pool_seed"],
+        folds=5,
+        seed=0,
+        timing_steps=60,
+        base=v["base"],
+        mode=mode,
+        smoke=smoke,
+        save_every_min=save_every_min,
+        **paths,
+    )
+    for opt_k in (
+        "micro_bs",
+        "eval_bs",
+        "label_smoothing",
+        "clean_pool",
+        "markbarney_repeat",
+        "fit_centered_head",
+    ):
+        if opt_k in v:
+            cfg[opt_k] = v[opt_k]
     if smoke:
-        cfg.update(keep=2, layers=[1, 2], max_len=64, bs=4, n_per_label=10)
+        cfg.update(keep=2, layers=[1, 2], max_len=64, bs=4, micro_bs=2, n_per_label=10)
     return cfg
 
 
@@ -95,9 +118,15 @@ def launch(cfg_path: Path, n_proc: int, log_dir: Path) -> None:
     """One lora_ddp process per GPU, as the notebook starts them; rank 0 prints here, the others
     log to rank<N>.log. Stops every process as soon as one fails."""
     env = dict(
-        os.environ, MASTER_ADDR="127.0.0.1", MASTER_PORT="29517", WORLD_SIZE=str(n_proc),
-        USE_LIBUV="0", PYTHONUNBUFFERED="1", TOKENIZERS_PARALLELISM="false",
-    )  # fmt: skip
+        os.environ,
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT="29517",
+        WORLD_SIZE=str(n_proc),
+        USE_LIBUV="0",
+        PYTHONUNBUFFERED="1",
+        TOKENIZERS_PARALLELISM="false",
+        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+    )
     cmd = [sys.executable, "-m", "name_that_llm.lora_ddp", str(cfg_path)]
     logs = [open(log_dir / f"rank{r}.log", "w") for r in range(1, n_proc)]  # noqa: SIM115
     procs = []
@@ -148,7 +177,7 @@ def download_model(source: str) -> str:
 
     try:
         return kagglehub.model_download(source)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         cache = Path(os.environ.get("KAGGLEHUB_CACHE", Path.home() / ".cache" / "kagglehub"))
         for d in sorted((cache / "models" / source).glob("*"), reverse=True):
             index = d / "model.safetensors.index.json"
@@ -176,6 +205,8 @@ def fetch(variant: str, root: Path = REMOTE_DIR):
         "pool": kagglehub.dataset_download(POOL_DATASET),
         "model": download_model(v["source"]),
     }
+    if v.get("markbarney"):
+        found["markbarney"] = kagglehub.dataset_download(MARKBARNEY_DATASET)
     find_base(found["model"], v["base"])  # fail now, not after the pool sample is drawn
     (root / "inputs.json").write_text(json.dumps(found, indent=1))
     print(json.dumps(found, indent=1))
@@ -209,13 +240,20 @@ def run(
             "pool": str(PROJ_ROOT / "data/external/open_pool/ntl_open_pool.parquet"),
             "base_dir": base,
         }
-        n_proc = 2
+        mb_local = PROJ_ROOT / "data/external/markbarney_1k/passages.csv"
+        if v.get("markbarney") and mb_local.exists():
+            paths["markbarney_path"] = str(mb_local)
+        n_proc = gpus or 2
     else:
         found = json.loads((root / "inputs.json").read_text())
         pools = glob.glob(f"{found['pool']}/**/ntl_open_pool.parquet", recursive=True)
         assert pools, f"no ntl_open_pool.parquet under {found['pool']}"
         base = find_base(found["model"], v["base"])
         paths = {"comp": found["comp"], "pool": pools[0], "base_dir": base}
+        if found.get("markbarney"):
+            mbs = glob.glob(f"{found['markbarney']}/**/passages.csv", recursive=True)
+            if mbs:
+                paths["markbarney_path"] = mbs[0]
         n_proc = gpus or torch.cuda.device_count()
         assert n_proc >= 1, "no GPU visible; pass --smoke for the CPU test"
     if out.exists() and any(out.iterdir()) and not resume:
@@ -237,8 +275,17 @@ def run(
         print("timing run: the scores below come from 10 stage-2 steps per fold and only show "
               "that every step runs")  # fmt: skip
     for fold in meta["folds"]:
-        print(f"fold {fold['fold']}: {fold['balanced_accuracy']:.4f} ({fold['n']} passages)")
+        c_str = (
+            f" | centered {fold['centered_balanced_accuracy']:.4f}"
+            if "centered_balanced_accuracy" in fold
+            else ""
+        )
+        print(
+            f"fold {fold['fold']}: {fold['balanced_accuracy']:.4f}{c_str} ({fold['n']} passages)"
+        )
     print(f"out-of-fold: {meta['oof_balanced_accuracy']:.4f}")
+    if "oof_centered_balanced_accuracy" in meta:
+        print(f"out-of-fold (centered): {meta['oof_centered_balanced_accuracy']:.4f}")
     print(f"outputs in {out}: {sorted(os.listdir(out))}")
     print(f"done in {(time.time() - t0) / 60:.1f} min")
 
@@ -248,8 +295,8 @@ def dataset_ref(variant: str, user: str) -> str:
 
 
 def kaggle_cli(*args: str) -> subprocess.CompletedProcess:
-    """The Kaggle CLI (``uv run --with kaggle``: it is not a project dependency)."""
-    cmd = ["uv", "run", "--with", "kaggle", "kaggle", *args]
+    """The Kaggle CLI (``uv run --with six --with kaggle``: not a project dependency)."""
+    cmd = ["uv", "run", "--with", "six", "--with", "kaggle", "kaggle", *args]
     return subprocess.run(cmd, check=False, cwd=PROJ_ROOT, capture_output=True, text=True)
 
 
@@ -500,8 +547,9 @@ def colab_cells(variant: str) -> list:
             "2. **Secrets** (key icon on the left): add `KAGGLE_API_TOKEN` (a token from "
             "kaggle.com/settings → API Tokens; or the legacy `KAGGLE_USERNAME` and `KAGGLE_KEY`) and "
             "give this notebook access. You must have joined the competition on Kaggle.\n"
-            "3. Run the timing run first (`MODE = 'timing'`, ~10 min), check its s/step, then "
-            "set `MODE = 'full'` and run all again.\n\n"
+            "3. Click **Runtime → Run all** (`MODE = 'full'` trains all 5 folds and auto-backs up "
+            "every 20 min & every fold; optionally set `MODE = 'timing'` first for a ~10 min "
+            "speed check).\n\n"
             "Nothing is written to Google Drive. The full run backs itself up to a private "
             "Kaggle dataset (stage 1 every 20 minutes, each fold as it finishes) and, when "
             "started again after a disconnect, restores that backup and continues from it. "
@@ -509,13 +557,14 @@ def colab_cells(variant: str) -> list:
         ),
         code(
             f"VARIANT = {variant!r}\n"
-            "MODE = 'timing'  # 'timing' (~10 min speed check) or 'full'"
+            "MODE = 'full'  # 'full' (auto-resumes & backs up to Kaggle) or 'timing' (~10 min check)"
         ),
         md("## Setup"),
         code(
             "import os\n"
             "import subprocess\n\n"
             "from google.colab import userdata\n\n"
+            "os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'\n"
             "print(subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total', "
             "'--format=csv'],\n"
             "                     capture_output=True, text=True).stdout)\n"
@@ -528,9 +577,9 @@ def colab_cells(variant: str) -> list:
         ),
         code(
             "%cd /content\n"
-            f"!test -d ntl || git clone https://github.com/{REPO}.git ntl\n"
+            f"!test -d ntl || git clone -b glm-likelihood-features https://github.com/{REPO}.git ntl\n"
             "%cd /content/ntl\n"
-            "!git pull -q\n"
+            "!git fetch origin glm-likelihood-features -q && git checkout glm-likelihood-features -q && git pull -q\n"
             "!pip install -q uv\n"
             "!uv sync -q --group lora"
         ),

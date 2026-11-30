@@ -143,7 +143,7 @@ class LoRAClassifier(nn.Module):
         self.norms = nn.ModuleList([nn.LayerNorm(H) for _ in self.layers]).to(dev)
         self.head = nn.Linear(H * len(self.layers), n_classes).to(dev)
 
-    def forward(self, input_ids, attention_mask):
+    def extract_features(self, input_ids, attention_mask):
         hs = self.trunk(
             input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True
         ).hidden_states
@@ -151,7 +151,7 @@ class LoRAClassifier(nn.Module):
         m[:, 0] = 0  # the first token is an attention sink; leave it out of the mean
         den = m.sum(1).clamp(min=1)
         with no_autocast(input_ids.device.type):
-            z = torch.cat(
+            return torch.cat(
                 # .to: a split trunk returns its later hidden states on the second device
                 [
                     nm((hs[l].to(m.device).float() * m).sum(1) / den)
@@ -159,7 +159,9 @@ class LoRAClassifier(nn.Module):
                 ],
                 -1,
             )
-            return self.head(z)
+
+    def forward(self, input_ids, attention_mask):
+        return self.head(self.extract_features(input_ids, attention_mask))
 
     def trainable_state(self) -> dict:
         """Only what training changes: LoRA matrices, LayerNorms and the head."""
@@ -323,11 +325,82 @@ def predict_logits(
     return out
 
 
+@torch.no_grad()
+def predict_features(
+    model, tok, texts, *, bs: int, max_len: int, amp_dtype
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(logits_f32, features_f16)`` in a single forward pass."""
+    device = model.head.weight.device
+    ids = tokenize(tok, texts, max_len)
+    logits = np.zeros((len(ids), model.head.out_features), np.float32)
+    feats = np.zeros((len(ids), model.head.in_features), np.float16)
+    model.eval()
+    for idx in batches(ids, bs, shuffle=False):
+        input_ids, mask = collate(tok, ids, idx, device)
+        with torch.autocast(
+            device_type=device.type, dtype=amp_dtype, enabled=device.type == "cuda"
+        ):
+            z = model.extract_features(input_ids, mask)
+            out = model.head(z)
+        logits[idx] = out.float().cpu().numpy()
+        feats[idx] = z.half().cpu().numpy()
+    return logits, feats
+
+
+def fit_centered_head(
+    feats: np.ndarray,
+    y: np.ndarray,
+    groups,
+    n_classes: int,
+    device,
+    *,
+    wd: float = 2.0,
+    steps: int = 160,
+    lr: float = 3e-2,
+    label_smoothing: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit an L2-regularized linear head on prompt-group-centered features ``f - mean_g(f)``.
+
+    Because the head is linear, scoring any new group partition ``G`` is exact using only the
+    18-dim raw projections ``f @ W.T``: ``(f @ W.T) - mean_G(f @ W.T) + b``.
+    """
+    x = np.asarray(feats, dtype=np.float32).copy()
+    _, inv, cnt = np.unique(np.asarray(groups), return_inverse=True, return_counts=True)
+    means = np.zeros((len(cnt), x.shape[1]), dtype=np.float32)
+    np.add.at(means, inv, x)
+    means /= cnt[:, None]
+    x -= means[inv]
+    xt = torch.from_numpy(x).to(device)
+    yt = torch.as_tensor(y, dtype=torch.long, device=device)
+    head = nn.Linear(x.shape[1], n_classes).to(device)
+    nn.init.zeros_(head.weight)
+    nn.init.zeros_(head.bias)
+    opt = torch.optim.AdamW(
+        [
+            {"params": [head.weight], "weight_decay": wd},
+            {"params": [head.bias], "weight_decay": 0.0},
+        ],
+        lr=lr,
+    )
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+    for _ in range(steps):
+        opt.zero_grad(set_to_none=True)
+        loss = nn.functional.cross_entropy(head(xt), yt, label_smoothing=label_smoothing)
+        loss.backward()
+        opt.step()
+        sched.step()
+    w = head.weight.detach().float().cpu().numpy()
+    b = head.bias.detach().float().cpu().numpy()
+    del xt, yt, head, opt
+    return w, b
+
+
 def load_tokenizer(base_dir: str):
     tok = AutoTokenizer.from_pretrained(base_dir)
     tok.padding_side = "right"
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    assert tok.eos_token_id is not None, f"no eos_token_id in {base_dir}"
     return tok
 
 

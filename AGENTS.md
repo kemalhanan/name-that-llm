@@ -38,6 +38,7 @@ notebooks/                  GENERATED Kaggle notebooks (+ 1.0-eda.ipynb)
 reports/                    metrics JSON/CSV per run, figures
 references/                 design notes and plans, one per step
 gui/                        static browser GUI explaining the blend (build_data.py -> data.js)
+gui3d/                      three.js explorer of the V18 model; chapters in gui3d/js/chapters/
 scripts/colab/              Colab runtime helpers (no longer used)
 data/, models/*.joblib      not tracked: raw data, Open Pool, interim logits, trained models
 ```
@@ -63,7 +64,10 @@ make format                  # ruff check --fix && ruff format
     random model (`data/interim/tiny_*`).
   - **Modelling changes:** run the matching `modeling/*` script and compare its out-of-fold number
     with the one in `reports/`.
-- The GUI preview is the `gui` entry in `.claude/launch.json` (http.server on port 8765).
+- The GUI preview is the `gui` entry in `.claude/launch.json` (http.server on port 8765); the 3D
+  explorer is the `gui3d` entry (port 8766). Open it with `?debug` to reload chapter modules fresh
+  and read `window.__ntl3d.errors` after a change. `?debug` does not cover `main.js` or `kit.js`:
+  http.server lets the browser cache them, so hard-reload (Ctrl+Shift+R) after editing either.
 
 Data the scripts expect (none of it is tracked):
 
@@ -143,9 +147,8 @@ Rules for these files:
 
 ## Compute and storage (user preferences)
 
-- **Training runs on Kaggle GPU T4 x2 only.** Using the weekly GPU quota freely is fine. Do not use Colab
-  or create Colab runtimes. `remote_train.py` and `scripts/colab/` remain only as a record.
-- **Never use Google Drive.** Back up run state and outputs to **private Kaggle datasets**.
+- **Training runs on Google Colab (A100/L4) onward** (`remote_train.py`, `notebooks/colab_lora_train_*.ipynb`, `scripts/colab/`). Submission notebooks still run offline on Kaggle GPU T4 ×2.
+- **Never use Google Drive.** Back up run state and outputs to **private Kaggle datasets** (`remote_train.py unattended` handles auto-backup and resume automatically).
 - Push notebooks with the Kaggle CLI, for example `uvx --with six kaggle kernels push -p <dir>`.
 - **Ask before submitting to the competition.** Daily submissions are limited, and each one is a
   public-board data point the user wants to choose.

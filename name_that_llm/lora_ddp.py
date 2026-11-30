@@ -60,9 +60,11 @@ try:  # flat files on Kaggle
         LoRAClassifier,
         batches,
         collate,
+        fit_centered_head,
         load_checkpoint,
         load_tokenizer,
         load_trunk,
+        predict_features,
         predict_logits,
         save_checkpoint,
         static_len,
@@ -73,9 +75,11 @@ except ImportError:  # inside this package
         LoRAClassifier,
         batches,
         collate,
+        fit_centered_head,
         load_checkpoint,
         load_tokenizer,
         load_trunk,
+        predict_features,
         predict_logits,
         save_checkpoint,
         static_len,
@@ -130,9 +134,13 @@ class Comm:
             self.amp = torch.bfloat16  # the trunk's dtype; no autocast on XLA
             return
         use_cuda = torch.cuda.is_available()
-        # a GPU waits at most 30 min for another one (rank 0 alone scores each held-out fold)
-        dist.init_process_group("nccl" if use_cuda else "gloo", timeout=timedelta(minutes=30))
-        self.rank, self.world = dist.get_rank(), dist.get_world_size()
+        world_env = int(os.environ.get("WORLD_SIZE", "1"))
+        if world_env > 1:
+            # a GPU waits at most 30 min for another one (rank 0 alone scores each held-out fold)
+            dist.init_process_group("nccl" if use_cuda else "gloo", timeout=timedelta(minutes=30))
+            self.rank, self.world = dist.get_rank(), dist.get_world_size()
+        else:
+            self.rank, self.world = 0, 1
         if use_cuda:
             torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", self.rank)))
             self.device = torch.device("cuda", torch.cuda.current_device())
@@ -144,11 +152,11 @@ class Comm:
     def barrier(self, tag: str):
         if self.xla:
             self.xm.rendezvous(tag)
-        else:
+        elif self.world > 1:
             dist.barrier()
 
     def close(self):
-        if not self.xla:
+        if not self.xla and self.world > 1:
             dist.destroy_process_group()
 
 
@@ -172,6 +180,8 @@ def train_stage_ddp(
     log_every: int = 50,
     resume: str | None = None,
     save_every_s: float = 0,
+    micro_bs: int | None = None,
+    label_smoothing: float = 0.0,
 ):
     """``lora.train_stage`` on several processes: same schedule, global batch ``bs``.
 
@@ -261,14 +271,18 @@ def train_stage_ddp(
                 step += 1
                 continue
             mine = idx[rank::world]
-            length = static_len(ids, idx, max_len) if xla else None
-            input_ids, mask = collate(tok, ids, mine, device, length)
-            target = torch.as_tensor(y[mine]).to(device)
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                logits = fwd(input_ids, mask)
-            loss = nn.functional.cross_entropy(logits.float(), target, weight=class_w)
+            mbs = micro_bs if (micro_bs and not xla and micro_bs < len(mine)) else len(mine)
+            chunks = [mine[i : i + mbs] for i in range(0, len(mine), mbs)]
             opt.zero_grad(set_to_none=True)
             if xla:
+                length = static_len(ids, idx, max_len)
+                input_ids, mask = collate(tok, ids, mine, device, length)
+                target = torch.as_tensor(y[mine]).to(device)
+                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                    logits = fwd(input_ids, mask)
+                loss = nn.functional.cross_entropy(
+                    logits.float(), target, weight=class_w, label_smoothing=label_smoothing
+                )
                 loss.backward()
                 comm.xm.reduce_gradients(opt)
                 torch.nn.utils.clip_grad_norm_(lora + rest, 1.0)
@@ -277,17 +291,42 @@ def train_stage_ddp(
                 run_loss = run_loss + loss.detach()
                 run_n += 1
             else:
-                ok = torch.tensor(float(torch.isfinite(loss)), device=device)
-                dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+                batch_ok = True
+                batch_loss = 0.0
+                for ci, sub in enumerate(chunks):
+                    input_ids, mask = collate(tok, ids, sub, device, None)
+                    target = torch.as_tensor(y[sub]).to(device)
+                    no_sync = world > 1 and ci < len(chunks) - 1 and hasattr(fwd, "no_sync")
+                    ctx = fwd.no_sync() if no_sync else torch.enable_grad()
+                    with ctx:
+                        with torch.autocast(
+                            device_type=device.type, dtype=amp_dtype, enabled=use_amp
+                        ):
+                            logits = fwd(input_ids, mask)
+                        sub_loss = nn.functional.cross_entropy(
+                            logits.float(),
+                            target,
+                            weight=class_w,
+                            label_smoothing=label_smoothing,
+                        )
+                        if not torch.isfinite(sub_loss):
+                            batch_ok = False
+                            break
+                        weight_c = len(sub) / len(mine)
+                        scaler.scale(sub_loss * weight_c).backward()
+                        batch_loss += sub_loss.item() * weight_c
+                ok = torch.tensor(float(batch_ok), device=device)
+                if world > 1:
+                    dist.all_reduce(ok, op=dist.ReduceOp.MIN)
                 if ok.item() < 1:
+                    opt.zero_grad(set_to_none=True)
                     skipped += 1  # fp16 overflow on some GPU; every GPU drops this batch
                 else:
-                    scaler.scale(loss).backward()  # DDP averages the gradients here
                     scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(lora + rest, 1.0)
                     scaler.step(opt)
                     scaler.update()
-                    run_loss += loss.item()
+                    run_loss += batch_loss
                     run_n += 1
             sched.step()
             step += 1
@@ -345,7 +384,7 @@ def build_model(comm, C: dict, n_classes: int):
         device2 = torch.device("cuda", 1 - comm.device.index) if split else None
         trunk = load_trunk(C["base_dir"], C["keep"], dtype, comm.device, device2=device2)
         model = LoRAClassifier(trunk, C["layers"], n_classes, C["r"], C["alpha"], C["dropout"])
-        if split:  # nothing to average with one process, and DDP wants one device per module
+        if comm.world == 1:  # nothing to average with one process (and split uses two devices)
             return model, model
         return model, DDP(model, device_ids=[comm.device.index] if on_gpu else None)
     # XLA: build on the CPU (CPU RNG, so the same init everywhere), a few ranks at a time
@@ -403,14 +442,48 @@ def train_all(comm, C: dict):
     log0(f"{world} processes on {device.type}, dtype {amp}, mode {C['mode']}")
 
     train = pd.read_csv(f"{C['comp']}/train.csv")
-    pool = pd.read_parquet(C["pool"], columns=["text", "model", "match_weight"])
-    pool_sample = sample_pool(pool, C["n_per_label"], C["pool_seed"])
+    labels = sorted(train.model.unique())
+    label_set = set(labels)
+    if C.get("clean_pool"):
+        pool = pd.read_parquet(C["pool"])
+        n_raw = len(pool)
+        pool = pool[pool["model"].isin(label_set)].copy()
+        for flag in (
+            "flag_near_train_prompt",
+            "flag_train_prompt_regen",
+            "flag_gemini37_routing_risk",
+        ):
+            if flag in pool.columns:
+                pool = pool[~pool[flag].fillna(False).astype(bool)]
+        if "gen_reasoning" in pool.columns:
+            is_kimi = pool["model"] == "kimi-k3"
+            kimi_hi = is_kimi & (pool["gen_reasoning"].astype(str).str.lower() == "high")
+            if int(kimi_hi.sum()) >= 1000:
+                pool = pool[~is_kimi | kimi_hi]
+                log0(f"filtered kimi-k3 to gen_reasoning=='high' ({int(kimi_hi.sum())} rows)")
+        pool_sample = sample_pool(
+            pool[["text", "model", "match_weight"]], C["n_per_label"], C["pool_seed"]
+        )
+        log0(f"clean Open Pool: {n_raw:,} raw -> {len(pool_sample):,} sampled rows")
+    else:
+        pool = pd.read_parquet(C["pool"], columns=["text", "model", "match_weight"])
+        pool_sample = sample_pool(pool, C["n_per_label"], C["pool_seed"])
     del pool
+    mb_path = C.get("markbarney_path")
+    if mb_path and os.path.exists(mb_path):
+        mb = pd.read_csv(mb_path)
+        mb = mb[mb["model"].isin(label_set) & mb["text"].notna()][["text", "model"]].copy()
+        if C.get("smoke"):
+            mb = mb.head(20)
+        mb_rep = int(C.get("markbarney_repeat", 2))
+        pool_sample = pd.concat(
+            [pool_sample[["text", "model"]], *([mb] * mb_rep)], ignore_index=True
+        )
+        log0(f"+ Mark Barney 1k: +{len(mb):,} rows (x{mb_rep}) -> {len(pool_sample):,} total")
     if C.get("smoke"):
         train = train.groupby("model").head(12).reset_index(drop=True)
-    labels = sorted(train.model.unique())
     l2i = {m: i for i, m in enumerate(labels)}
-    assert len(labels) == 18 and set(pool_sample.model) <= set(labels)
+    assert len(labels) == 18 and set(pool_sample.model) <= label_set
     y_train = train.model.map(l2i).to_numpy()
     y_pool = pool_sample.model.map(l2i).to_numpy()
     folds = list(GroupKFold(n_splits=C["folds"]).split(train, y_train, train.prompt_id))
@@ -423,7 +496,14 @@ def train_all(comm, C: dict):
         f"{model.n_lora} LoRA layers, {n_train / 1e6:.1f}M trainable, loaded in "
         f"{time.time() - T0:.0f}s"
     )
-    common = {"bs": C["bs"], "max_len": C["max_len"], "n_classes": len(labels), "amp_dtype": amp}
+    common = {
+        "bs": C["bs"],
+        "micro_bs": C.get("micro_bs"),
+        "label_smoothing": float(C.get("label_smoothing", 0.0)),
+        "max_len": C["max_len"],
+        "n_classes": len(labels),
+        "amp_dtype": amp,
+    }
     out = C["out"]
 
     if use_cuda:
@@ -469,9 +549,11 @@ def train_all(comm, C: dict):
         per_step = s1.get("steady_s_per_step", s1["seconds"] / s1["steps"])
         log0(f"steady {per_step:.2f}s/step (after the first steps and compiles)")
         bs = C["bs"]
-        steps = {"stage 1": -(-len(pool_sample) // bs)}
-        steps["stage 2, 5 folds"] = sum(2 * -(-len(f) // bs) for f, _ in folds)
-        steps["stage 2 on all"] = 2 * -(-len(train) // bs)
+        s1_ep = float(C["stage1"]["epochs"])
+        s2_ep = float(C["stage2"]["epochs"])
+        steps = {"stage 1": math.ceil(s1_ep * -(-len(pool_sample) // bs))}
+        steps["stage 2, 5 folds"] = sum(math.ceil(s2_ep * -(-len(f) // bs)) for f, _ in folds)
+        steps["stage 2 on all"] = math.ceil(s2_ep * -(-len(train) // bs))
         for k, v in steps.items():
             log0(f"{k}: {v} steps, ~{v * per_step / 60:.0f} min")
         log0(
@@ -489,7 +571,10 @@ def train_all(comm, C: dict):
             os.remove(s1_resume)  # stage1/ now holds the finished stage
 
     s2_steps = 10 if timing else None
+    fit_cent = bool(C.get("fit_centered_head")) and not timing and not comm.xla
     oof = np.zeros((len(train), len(labels)), np.float32)
+    oof_c_raw = np.zeros((len(train), len(labels)), np.float32) if fit_cent else None
+    c_biases = np.zeros((len(folds), len(labels)), np.float32) if fit_cent else None
     fold_of = np.full(len(train), -1)
     for k, (fit_idx, hold_idx) in enumerate(folds):
         if timing:
@@ -500,15 +585,19 @@ def train_all(comm, C: dict):
                 with np.load(done_k) as d:
                     assert np.array_equal(d["idx"], hold_idx), f"fold {k} is not the saved one"
                     oof[hold_idx], fold_of[hold_idx] = d["z"], k
+                    if fit_cent and "c_raw" in d:
+                        oof_c_raw[hold_idx] = d["c_raw"]
+                        c_biases[k] = d["c_bias"]
                 with open(f"{out}/fold{k}/meta.json") as f:
                     m = json.load(f)
                 bacc = m["holdout_balanced_accuracy"]
-                meta["folds"].append(
-                    dict(fold=k, balanced_accuracy=bacc, n=len(hold_idx), **m["stage2"])
-                )
+                f_entry = dict(fold=k, balanced_accuracy=bacc, n=len(hold_idx), **m["stage2"])
+                if "holdout_centered_balanced_accuracy" in m:
+                    f_entry["centered_balanced_accuracy"] = m["holdout_centered_balanced_accuracy"]
+                meta["folds"].append(f_entry)
                 log0(f"fold {k}: loaded, balanced accuracy {bacc:.4f}")
             continue
-        fold_steps = 2 * -(-len(fit_idx) // C["bs"])
+        fold_steps = math.ceil(float(C["stage2"]["epochs"]) * -(-len(fit_idx) // C["bs"]))
         # a fold cannot be saved half-way: start it only if it fits in the time left
         if resumable and not timing and out_of_time(1.15 * fold_steps * RATE if RATE else 3600):
             raise Paused(f"no time left for fold {k}")
@@ -530,18 +619,74 @@ def train_all(comm, C: dict):
             if device.type == "cuda":
                 gc.collect()
                 torch.cuda.empty_cache()
-            z = predict_logits(
-                model,
-                tok,
-                train.text.iloc[hold_idx],
-                bs=C.get("eval_bs", 2 * C["bs"]),
-                max_len=C["max_len"],
-                amp_dtype=amp,
-                static=comm.xla,
-            )
+            eval_bs = C.get("eval_bs", 2 * C["bs"])
+            c_raw, c_bias, c_bacc = None, None, None
+            if fit_cent:
+                from safetensors.torch import save_file
+
+                z, va_f = predict_features(
+                    model,
+                    tok,
+                    train.text.iloc[hold_idx],
+                    bs=eval_bs,
+                    max_len=C["max_len"],
+                    amp_dtype=amp,
+                )
+                _, tr_f = predict_features(
+                    model,
+                    tok,
+                    train.text.iloc[fit_idx],
+                    bs=eval_bs,
+                    max_len=C["max_len"],
+                    amp_dtype=amp,
+                )
+                w_c, b_c = fit_centered_head(
+                    tr_f,
+                    y_train[fit_idx],
+                    train.prompt_id.iloc[fit_idx].to_numpy(),
+                    len(labels),
+                    device,
+                    label_smoothing=float(C.get("label_smoothing", 0.05)),
+                )
+                c_raw = (va_f.astype(np.float32) @ w_c.T).astype(np.float32)
+                c_bias = b_c.astype(np.float32)
+                oof_c_raw[hold_idx] = c_raw
+                c_biases[k] = c_bias
+                _, inv_v, cnt_v = np.unique(
+                    train.prompt_id.iloc[hold_idx].to_numpy(),
+                    return_inverse=True,
+                    return_counts=True,
+                )
+                m_v = np.zeros((len(cnt_v), len(labels)), dtype=np.float32)
+                np.add.at(m_v, inv_v, c_raw)
+                m_v /= cnt_v[:, None]
+                c_bacc = float(
+                    balanced_accuracy_score(
+                        y_train[hold_idx], (c_raw - m_v[inv_v] + c_bias).argmax(1)
+                    )
+                )
+                os.makedirs(f"{out}/fold{k}", exist_ok=True)
+                save_file(
+                    {"weight": torch.from_numpy(w_c), "bias": torch.from_numpy(b_c)},
+                    f"{out}/fold{k}/centered_head.safetensors",
+                )
+                del va_f, tr_f
+            else:
+                z = predict_logits(
+                    model,
+                    tok,
+                    train.text.iloc[hold_idx],
+                    bs=eval_bs,
+                    max_len=C["max_len"],
+                    amp_dtype=amp,
+                    static=comm.xla,
+                )
             oof[hold_idx], fold_of[hold_idx] = z, k
             bacc = balanced_accuracy_score(y_train[hold_idx], z.argmax(1))
-            meta["folds"].append(dict(fold=k, balanced_accuracy=bacc, n=len(hold_idx), **s2))
+            f_entry = dict(fold=k, balanced_accuracy=bacc, n=len(hold_idx), **s2)
+            if c_bacc is not None:
+                f_entry["centered_balanced_accuracy"] = c_bacc
+            meta["folds"].append(f_entry)
             save_checkpoint(
                 model,
                 f"{out}/fold{k}",
@@ -550,20 +695,30 @@ def train_all(comm, C: dict):
                     "cfg": C,
                     "fold": k,
                     "holdout_balanced_accuracy": bacc,
+                    **(
+                        {"holdout_centered_balanced_accuracy": c_bacc}
+                        if c_bacc is not None
+                        else {}
+                    ),
                     "stage2": s2,
                 },
             )
             if resumable:  # written last: its presence means the fold is complete
+                npz_payload = {"idx": hold_idx, "z": z}
+                if c_raw is not None:
+                    npz_payload["c_raw"] = c_raw
+                    npz_payload["c_bias"] = c_bias
                 with open(done_k + ".tmp", "wb") as f:
-                    np.savez(f, idx=hold_idx, z=z)
+                    np.savez(f, **npz_payload)
                 os.replace(done_k + ".tmp", done_k)
+            c_msg = f", centered {c_bacc:.4f}" if c_bacc is not None else ""
             log0(
-                f"fold {k}: balanced accuracy {bacc:.4f} ({len(hold_idx)} passages) "
+                f"fold {k}: balanced accuracy {bacc:.4f}{c_msg} ({len(hold_idx)} passages) "
                 f"after {(time.time() - T0) / 60:.0f} min"
             )
         comm.barrier(f"fold{k}")
 
-    all_steps = 2 * -(-len(train) // C["bs"])
+    all_steps = math.ceil(float(C["stage2"]["epochs"]) * -(-len(train) // C["bs"]))
     if resumable and not timing and out_of_time(1.15 * all_steps * RATE if RATE else 3600):
         raise Paused("no time left for the fit on all of train.csv")
     model.load_state_dict({n: v.to(device) for n, v in stage1_state.items()}, strict=False)
@@ -588,6 +743,52 @@ def train_all(comm, C: dict):
             oof_balanced_accuracy=oof_bacc,
             holdout_balanced_accuracy=meta["folds"][0]["balanced_accuracy"],
         )
+        if fit_cent:
+            from safetensors.torch import save_file
+
+            if device.type == "cuda":
+                gc.collect()
+                torch.cuda.empty_cache()
+            _, all_f = predict_features(
+                model,
+                tok,
+                train.text,
+                bs=C.get("eval_bs", 2 * C["bs"]),
+                max_len=C["max_len"],
+                amp_dtype=amp,
+            )
+            w_all, b_all = fit_centered_head(
+                all_f,
+                y_train,
+                train.prompt_id.to_numpy(),
+                len(labels),
+                device,
+                label_smoothing=float(C.get("label_smoothing", 0.05)),
+            )
+            save_file(
+                {"weight": torch.from_numpy(w_all), "bias": torch.from_numpy(b_all)},
+                f"{out}/centered_head.safetensors",
+            )
+            c_frame = pd.DataFrame(oof_c_raw, columns=labels)
+            c_frame.insert(0, "id", train.id.to_numpy())
+            c_frame.insert(1, "model", train.model.to_numpy())
+            c_frame.insert(2, "fold", fold_of)
+            c_frame.to_parquet(f"{out}/oof_centered_raw.parquet", index=False)
+            np.save(f"{out}/centered_bias.npy", c_biases)
+            oof_c_pred = np.zeros(len(train), dtype=np.int64)
+            for k, (_, hold_idx) in enumerate(folds):
+                _, inv_v, cnt_v = np.unique(
+                    train.prompt_id.iloc[hold_idx].to_numpy(),
+                    return_inverse=True,
+                    return_counts=True,
+                )
+                m_v = np.zeros((len(cnt_v), len(labels)), dtype=np.float32)
+                np.add.at(m_v, inv_v, oof_c_raw[hold_idx])
+                m_v /= cnt_v[:, None]
+                oof_c_pred[hold_idx] = (oof_c_raw[hold_idx] - m_v[inv_v] + c_biases[k]).argmax(1)
+            oof_c_bacc = float(balanced_accuracy_score(y_train[done], oof_c_pred[done]))
+            meta["oof_centered_balanced_accuracy"] = oof_c_bacc
+            del all_f
         # the full fit sits at the top of the output folder, like the single-GPU runs
         save_checkpoint(model, out, meta)
         frame = pd.DataFrame(oof, columns=labels)
@@ -598,8 +799,13 @@ def train_all(comm, C: dict):
         frame[frame.fold == 0].drop(columns="fold").to_parquet(
             f"{out}/holdout_logits.parquet", index=False
         )
+        c_summary = (
+            f" | centered OOF {meta['oof_centered_balanced_accuracy']:.4f}"
+            if "oof_centered_balanced_accuracy" in meta
+            else ""
+        )
         log0(
-            f"out-of-fold balanced accuracy {oof_bacc:.4f} over {done.sum()} passages; "
+            f"out-of-fold balanced accuracy {oof_bacc:.4f}{c_summary} over {done.sum()} passages; "
             f"per fold {[round(f['balanced_accuracy'], 4) for f in meta['folds']]}"
         )
         log0(f"saved to {out} in {(time.time() - T0) / 60:.1f} min")

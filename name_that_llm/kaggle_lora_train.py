@@ -149,6 +149,33 @@ VARIANTS = {
         "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_qwen25_7b_full.ipynb",
         "ddp": True,
     },
+    # Full-depth 32-layer Llama-3.1-8B trained on Google Colab (A100/L4 bf16) with upgraded recipe:
+    # full 32 layers, 512 tokens, 8-depth LayerNorm readout, label_smoothing=0.05, clean Open Pool
+    # v17 + Mark Barney 1k (2x weight), plus per-fold prompt-centered linear head (CHEN Han style).
+    # Splits cleanly across Kaggle 2x T4 (~7.5 GiB/GPU in fp16) at submission time.
+    "llama8b-full32": {
+        "name": "Llama-3.1-8B (Full 32L, 512-tok, v17 + Mark Barney 1k + Centered Head)",
+        "source": "alexchilton/llama-3-1-8b-base/Transformers/default/1",
+        "base": {"model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 32},
+        "pool_seed": 31,
+        "n_per_label": 12000,
+        "keep": 32,
+        "layers": [4, 8, 12, 16, 20, 24, 28, 32],
+        "max_len": 512,
+        "bs": 16,
+        "micro_bs": 4,
+        "eval_bs": 8,
+        "label_smoothing": 0.05,
+        "stage1": {"epochs": 1.5, "lr_lora": 1.5e-4, "lr_head": 1e-3},
+        "stage2": {"epochs": 3, "lr_lora": 5e-5, "lr_head": 5e-4},
+        "clean_pool": True,
+        "markbarney": True,
+        "markbarney_repeat": 2,
+        "fit_centered_head": True,
+        "out": "lora_out_llama8b_full32",
+        "notebook": PROJ_ROOT / "notebooks" / "colab_lora_train_llama8b_full32.ipynb",
+        "ddp": True,
+    },
 }
 
 # Starts one training process per GPU (what torchrun does, without its launcher, which needs
