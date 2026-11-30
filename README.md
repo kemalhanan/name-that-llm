@@ -47,6 +47,7 @@ All cross-validation is `GroupKFold(5)` by `prompt_id`. Every model answered eve
 | the same with the 8B LoRA on its own base (since v8 it had loaded Qwen3-Embedding-8B) | 0.687 |
 | Tier 1: calibrated 5m (`SVM + 14B + Mistral-7B + Q8 + 2-GPU WeMM4`, drop 4B/8B) + 3-way RBF-SVC on `PB-115` (`C=1.0`, cov 30%, w 1.5, no Sinkhorn; OOF 0.7491, plain 0.7305, mean `testlike` 0.7378) | 0.704 |
 | **Phase 1+2 (V18): drop Mistral-7B + 5-fold `ModernBERT-large` v17 (`w=0.14`, `T=1.08`, 0.6157 OOF, ~40 min faster) + `PB-115` `hybrid_rbf_svc` (full OOF 0.7517, mean drifted `testlike` 0.7418)** | **0.705** |
+| V19: V18 + prefit 236k 4-view `DocSVC-07nov` (`w=0.10`) + dense `Qwen3-Embedding-8B` prompt grouping (`sim=0.70`) | 0.701 |
 
 The GLM-5.3 features computed at test time drift from the stored train features: its sparse attention depends on which passages share a batch. Simulated on the out-of-fold blend, the drift costs at most about 0.002 ([reports/glm_drift_sim.csv](reports/glm_drift_sim.csv)), so the member is left as it is.
 
@@ -155,10 +156,22 @@ uv run python -m http.server 8765 --directory gui
 
 Open http://localhost:8765. `gui/passages.js` holds a sample of competition passages and is not tracked.
 
+## The model in 3D
+
+[gui3d/](gui3d/) is a three.js walk through the V18 submission in nine chapters: the 18 suspects, the five judges, which judge catches which model, the calibrated blend, the GLM-5.3 gate, the confusion matrix, the prompt-grouped validation, the two T4s and the nine-hour budget, and the leaderboard history. Every number comes from `gui3d/data.js`, which `build_data.py` recomputes from the out-of-fold logits (each member's recall per model, and the V18 base blend before the GLM stage: 0.6846 plain, 0.7035 with prompt groups) or copies from `reports/` (the GLM stage, test-like validation, public scores). It holds aggregate numbers only, no passage text.
+
+```bash
+uv run python gui3d/build_data.py
+uv run python -m http.server 8766 --directory gui3d
+```
+
+Open http://localhost:8766 (internet needed: three.js r170 loads from cdn.jsdelivr.net). Drag to orbit, scroll to zoom, ← → between chapters, hover any mark for its numbers; each chapter's panel has a table of the numbers behind the scene. `?bloom=0` turns the glow pass off on slow GPUs. Chapters are modules in `gui3d/js/chapters/`; their contract is in [gui3d/js/chapters/README.md](gui3d/js/chapters/README.md).
+
 ## Layout
 
 ```
 gui/             browser GUI: game, walk-through, blind spots, mixer, next moves
+gui3d/           three.js explorer of the V18 model (chapters, shared kit, data builder)
 data/            raw competition data, external Open Pool, interim logits (not tracked)
 name_that_llm/   package: features, SVM training, LoRA model, blend, notebook builders
 notebooks/       EDA and the generated Kaggle training / submission notebooks
