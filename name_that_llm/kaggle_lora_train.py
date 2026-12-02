@@ -149,16 +149,16 @@ VARIANTS = {
         "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_qwen25_7b_full.ipynb",
         "ddp": True,
     },
-    # Full-depth 32-layer Llama-3.1-8B trained on Google Colab (A100/L4 bf16) with upgraded recipe:
-    # full 32 layers, 512 tokens, 8-depth LayerNorm readout, label_smoothing=0.05, clean Open Pool
-    # v17 + Mark Barney 1k (2x weight), plus per-fold prompt-centered linear head (CHEN Han style).
-    # Splits cleanly across Kaggle 2x T4 (~7.5 GiB/GPU in fp16) at submission time.
+    # Full-depth 32-layer Llama-3.1-8B (split across Kaggle 2x T4 at ~7.5 GiB/GPU in fp16, or
+    # single-GPU bf16 on Colab A100/L4): full 32 layers, 512 tokens, 8-depth LayerNorm readout,
+    # label_smoothing=0.05, clean Open Pool v17 + Mark Barney 1k (2x), plus per-fold linear
+    # prompt-centered head (CHEN Han style). Pauses cleanly at 11 h and resumes in session 2.
     "llama8b-full32": {
         "name": "Llama-3.1-8B (Full 32L, 512-tok, v17 + Mark Barney 1k + Centered Head)",
         "source": "alexchilton/llama-3-1-8b-base/Transformers/default/1",
         "base": {"model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 32},
         "pool_seed": 31,
-        "n_per_label": 12000,
+        "n_per_label": 9000,
         "keep": 32,
         "layers": [4, 8, 12, 16, 20, 24, 28, 32],
         "max_len": 512,
@@ -166,15 +166,16 @@ VARIANTS = {
         "micro_bs": 4,
         "eval_bs": 8,
         "label_smoothing": 0.05,
-        "stage1": {"epochs": 1.5, "lr_lora": 1.5e-4, "lr_head": 1e-3},
+        "stage1": {"epochs": 1, "lr_lora": 1.5e-4, "lr_head": 1e-3},
         "stage2": {"epochs": 3, "lr_lora": 5e-5, "lr_head": 5e-4},
         "clean_pool": True,
         "markbarney": True,
         "markbarney_repeat": 2,
         "fit_centered_head": True,
         "out": "lora_out_llama8b_full32",
-        "notebook": PROJ_ROOT / "notebooks" / "colab_lora_train_llama8b_full32.ipynb",
+        "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_llama8b_full32.ipynb",
         "ddp": True,
+        "split": True,
     },
 }
 
@@ -381,22 +382,48 @@ def build_ddp(
             )
             + "    paths = dict(comp=comps[0], pool=pools[0], base_dir=find_base(BASE_SPEC), "
             f"out={out!r})\n"
-            "    SMOKE = False\n"
+            + (
+                "    mbs = glob.glob('/kaggle/input/**/passages.csv', recursive=True)\n"
+                "    if mbs:\n"
+                "        paths['markbarney_path'] = mbs[0]\n"
+                if v.get("markbarney")
+                else ""
+            )
+            + "    SMOKE = False\n"
             "else:  # smoke test from this project's notebooks/ folder, 2 CPU processes\n"
             "    paths = dict(comp='../data/raw', "
             "pool='../data/external/open_pool/ntl_open_pool.parquet',\n"
             "                 base_dir=os.environ.get('NTL_SMOKE_MODEL', "
             "'../data/interim/tiny_qwen3'),\n"
             "                 out='../data/interim/lora_smoke_out_ddp')\n"
-            "    SMOKE = True\n\n"
+            + (
+                "    if os.path.exists('../data/external/markbarney_1k/passages.csv'):\n"
+                "        paths['markbarney_path'] = '../data/external/markbarney_1k/passages.csv'\n"
+                if v.get("markbarney")
+                else ""
+            )
+            + "    SMOKE = True\n\n"
             "CFG = dict(\n"
-            "    keep=24, layers=[2, 4, 6, 8, 12, 16, 20, 24], r=16, alpha=32, dropout=0.05,\n"
-            "    max_len=384, bs=8,  # global batch, split across the GPUs\n"
-            "    stage1=dict(epochs=1, lr_lora=1e-4, lr_head=1e-3),\n"
-            "    stage2=dict(epochs=2, lr_lora=5e-5, lr_head=5e-4),\n"
+            f"    keep={v.get('keep', 24)}, layers={v.get('layers', [2, 4, 6, 8, 12, 16, 20, 24])!r}, "
+            f"r={v.get('r', 16)}, alpha={v.get('alpha', 32)}, dropout={v.get('dropout', 0.05)},\n"
+            f"    max_len={v.get('max_len', 384)}, bs={v.get('bs', 8)},  # global batch\n"
+            f"    stage1={v.get('stage1', {'epochs': 1, 'lr_lora': 1e-4, 'lr_head': 1e-3})!r},\n"
+            f"    stage2={v.get('stage2', {'epochs': 2, 'lr_lora': 5e-5, 'lr_head': 5e-4})!r},\n"
             f"    n_per_label={v['n_per_label']}, pool_seed={v['pool_seed']}, folds=5, seed=0,\n"
             f"    timing_steps={150 if tpu else 60}, base=BASE_SPEC, mode=MODE, smoke=SMOKE, "
             "**paths,\n"
+            + "".join(
+                f"    {k}={v[k]!r},\n"
+                for k in (
+                    "micro_bs",
+                    "eval_bs",
+                    "label_smoothing",
+                    "clean_pool",
+                    "markbarney_repeat",
+                    "fit_centered_head",
+                )
+                if k in v
+            )
             + (
                 "    # TPU: bf16, no gradient checkpointing, 4 ranks load the trunk at a time\n"
                 "    accelerator='tpu' if ON_KAGGLE else 'cpu', ckpt=False, load_parallel=4,\n"
@@ -413,7 +440,7 @@ def build_ddp(
             )
             + ")\n"
             "if SMOKE:\n"
-            "    CFG.update(keep=2, layers=[1, 2], max_len=64, bs=4, n_per_label=10)\n"
+            "    CFG.update(keep=2, layers=[1, 2], max_len=64, bs=4, micro_bs=2, n_per_label=10)\n"
             "with open('cfg.json', 'w') as f:\n"
             "    json.dump(CFG, f, indent=1)\n"
             + (
@@ -465,8 +492,13 @@ def build_ddp(
             "if os.path.exists(f\"{CFG['out']}/meta.json\"):\n"
             "    meta = json.load(open(f\"{CFG['out']}/meta.json\"))\n"
             "    for fold in meta['folds']:\n"
-            "        print(f\"fold {fold['fold']}: {fold['balanced_accuracy']:.4f} ({fold['n']} passages)\")\n"
+            "        c_s = f\" | centered {fold['centered_balanced_accuracy']:.4f}\" "
+            "if 'centered_balanced_accuracy' in fold else ''\n"
+            "        print(f\"fold {fold['fold']}: {fold['balanced_accuracy']:.4f}{c_s} "
+            "({fold['n']} passages)\")\n"
             "    print(f\"out-of-fold: {meta['oof_balanced_accuracy']:.4f}\")\n"
+            "    if 'oof_centered_balanced_accuracy' in meta:\n"
+            "        print(f\"out-of-fold (centered): {meta['oof_centered_balanced_accuracy']:.4f}\")\n"
             "else:\n"
             "    print('PAUSED before the end: run the next session with this output attached')\n"
             "print('outputs:', sorted(os.listdir(CFG['out'])))\n"

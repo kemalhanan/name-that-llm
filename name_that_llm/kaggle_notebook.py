@@ -357,7 +357,28 @@ logp = W_SVM * log_softmax(svm_scores * T_SVM)
 if DOCSVC_WEIGHT > 0 and docsvc_logp is not None:
     logp = logp + DOCSVC_WEIGHT * docsvc_logp
 for name, w_lora in LORA_WEIGHTS.items():
-    logp = logp + w_lora * log_softmax(lora_logits[name])
+    if w_lora > 0:
+        logp = logp + w_lora * log_softmax(lora_logits[name])
+for name, w_cent in LORA_CENT_WEIGHTS.items():
+    if w_cent > 0 and name in lora_cent_raws:
+        t_cent = LORA_CENT_TEMPS.get(name, 1.0)
+        _, _inv, _cnt = np.unique(GROUPS, return_inverse=True, return_counts=True)
+        _elig = (_cnt[_inv] >= 2) & (_cnt[_inv] <= 18)
+        if _elig.any():
+            _c_logps = []
+            for _c_raw, _c_bias in lora_cent_raws[name]:
+                _means = np.zeros((len(_cnt), _c_raw.shape[1]), dtype=np.float32)
+                np.add.at(_means, _inv, _c_raw)
+                _means /= _cnt[:, None]
+                _c_logps.append(
+                    log_softmax((_c_raw[_elig] - _means[_inv[_elig]] + _c_bias) / t_cent)
+                )
+            logp[_elig] = logp[_elig] + w_cent * log_softmax(np.mean(_c_logps, axis=0))
+            print(
+                f'LoRA centered head {{name}} (w={{w_cent}}, T={{t_cent}}): '
+                f'applied to {{_elig.sum()}}/{{len(GROUPS)}} rows',
+                flush=True,
+            )
 if MBERT_WEIGHT > 0:
     logp = logp + MBERT_WEIGHT * mbert_logp
 logp = log_softmax(logp)
@@ -396,6 +417,8 @@ NATIVE_ASSETS = "lightningv08/ntl-olmo2-native24-final-inference-assets"
 NATIVE_MODEL = "qwen-lm/qwen-3-embedding/Transformers/8b/1"
 MODERNBERT_MODEL = "answer-ai/modernbert/Transformers/large/2"
 MODERNBERT_KERNEL = "muhammadkemalhanan/name-that-llm-modernbert-large-5-fold-v17"
+LLAMA32_MODEL = "alexchilton/llama-3-1-8b-base/Transformers/default/1"
+LLAMA32_KERNEL = "muhammadkemalhanan/name-that-llm-lora-llama-3-1-8b-full32-5-fold-s3"
 
 DOCSVC_STAGE_CODE = """
 docsvc_logp = None
@@ -798,17 +821,29 @@ def build(
     balance: float = 0.3,
     w_svm: float = 1.0,
     lora_temps: dict[str, float] | None = None,
+    lora_cent_weights: dict[str, float] | None = None,
+    lora_cent_temps: dict[str, float] | None = None,
     modernbert_cfg: dict | None = None,
     docsvc_cfg: dict | None = None,
 ) -> nbf.NotebookNode:
     """The submission notebook; ``lora_weights`` ({checkpoint folder: weight}) adds LoRA members,
     ``lora_temps`` ({checkpoint folder: T}) divides each LoRA member's logits by T before
-    log-softmax, ``w_svm`` scales the SVM log-probabilities in the blend,
-    ``glm`` ({cover, weight, C, prefix, features, mode, w18}) adds the GLM-5.3 likelihood member,
-    ``groups`` ({centre, assign, native_w, wemm_w, native_temp, wemm_temp}) adds the test prompt
-    groups and native experts before it; ``balance`` is the Sinkhorn class balancing strength."""
-    lora_weights = {k: w for k, w in (lora_weights or {}).items() if w > 0}
+    log-softmax, ``lora_cent_weights`` / ``lora_cent_temps`` add per-adapter prompt-centered
+    linear heads on eligible groups (size 2..18), ``w_svm`` scales the SVM log-probabilities in
+    the blend, ``glm`` ({cover, weight, C, prefix, features, mode, w18}) adds the GLM-5.3
+    likelihood member, ``groups`` ({centre, assign, native_w, wemm_w, native_temp, wemm_temp})
+    adds the test prompt groups and native experts before it; ``balance`` is the Sinkhorn class
+    balancing strength."""
+    lora_cent_weights = {k: float(w) for k, w in (lora_cent_weights or {}).items() if w > 0}
+    lora_weights = {
+        k: float(w) for k, w in (lora_weights or {}).items() if w > 0 or k in lora_cent_weights
+    }
+    for k in lora_cent_weights:
+        lora_weights.setdefault(k, 0.0)
     lora_temps = {k: float(t) for k, t in (lora_temps or {}).items() if k in lora_weights}
+    lora_cent_temps = {
+        k: float(t) for k, t in (lora_cent_temps or {}).items() if k in lora_cent_weights
+    }
     use_lora = bool(lora_weights)
     assert use_lora or (glm and groups), (
         "without LoRAs, the GLM stage ranks passages by the SVM and the experts"
@@ -905,6 +940,7 @@ def build(
             "C, STYLE_WEIGHT = 0.5, 0.2\n"
             f"BALANCE_TEMPERATURE, BALANCE_STRENGTH = 1.0, {balance}\n"
             f"USE_LORA, LORA_WEIGHTS, LORA_TEMPS = {use_lora}, {lora_weights!r}, {lora_temps!r}\n"
+            f"LORA_CENT_WEIGHTS, LORA_CENT_TEMPS = {lora_cent_weights!r}, {lora_cent_temps!r}\n"
             f"MBERT_WEIGHT = {float((modernbert_cfg or {}).get('weight', 0.0))}\n"
             f"MBERT_TEMP = {float((modernbert_cfg or {}).get('temp', 1.0797))}\n"
             f"MBERT_DIR = {(modernbert_cfg or {}).get('dir', 'modernbert_out')!r}\n"
@@ -974,6 +1010,7 @@ def build(
                 "    z = z - z.max(axis=1, keepdims=True)\n"
                 "    return z - np.log(np.exp(z).sum(axis=1, keepdims=True))\n\n\n"
                 "lora_logits = {}  # per member: the mean log-probabilities of its adapters\n"
+                "lora_cent_raws = {}  # per centered member: list of (c_raw, c_bias) per adapter\n"
                 "for name, lora_dir in LORA_DIRS.items():\n"
                 "    meta = json.load(open(f'{lora_dir}/meta.json'))\n"
                 "    assert meta['labels'] == list(CLASSES), f'{name}: label order differs from "
@@ -983,21 +1020,38 @@ def build(
                 "os.environ.get('NTL_LORA_BASE', '../data/interim/tiny_qwen3')\n"
                 "    t0 = time.time()\n"
                 "    tok = load_tokenizer(base)\n"
-                "    # a trunk too large for one GPU (Qwen3-14B) is split over both\n"
+                "    # a trunk too large for one GPU (Qwen3-14B / Llama-3.1-8B 32L) is split over both\n"
                 "    device2 = torch.device('cuda:1') if torch.cuda.device_count() > 1 else None\n"
                 "    trunk = load_trunk(base, cfg['keep'], amp, device, device2=device2)\n"
                 "    lora_model = LoRAClassifier(trunk, cfg['layers'], len(CLASSES), cfg['r'], "
                 "cfg['alpha'], 0.0, ckpt=False)\n"
-                "    logps = []\n"
+                "    use_cent = name in LORA_CENT_WEIGHTS\n"
+                "    if use_cent:\n"
+                "        from safetensors.torch import load_file as _load_st\n"
+                "    logps, cents = [], []\n"
                 "    t_lora = LORA_TEMPS.get(name, 1.0)\n"
+                "    eval_bs = int(cfg.get('eval_bs', 16))\n"
                 "    for adapter in LORA_ADAPTERS[name]:\n"
                 "        assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)\n"
                 "        load_checkpoint(lora_model, adapter)\n"
-                "        z = predict_logits(lora_model, tok, test.text, bs=16, "
+                "        if use_cent:\n"
+                "            z, feats = predict_features(lora_model, tok, test.text, bs=eval_bs, "
+                "max_len=cfg['max_len'], amp_dtype=amp)\n"
+                "            st = _load_st(f'{adapter}/centered_head.safetensors')\n"
+                "            c_raw = (feats.astype(np.float32) @ st['weight'].float().numpy().T).astype(np.float32)\n"
+                "            c_bias = st['bias'].float().numpy().astype(np.float32)\n"
+                "            assert np.isfinite(c_raw).all() and np.isfinite(c_bias).all(), "
+                "f'{adapter}: non-finite centered head'\n"
+                "            cents.append((c_raw, c_bias))\n"
+                "            del feats\n"
+                "        else:\n"
+                "            z = predict_logits(lora_model, tok, test.text, bs=eval_bs, "
                 "max_len=cfg['max_len'], amp_dtype=amp)\n"
                 "        assert np.isfinite(z).all(), f'{adapter}: non-finite LoRA logits'\n"
                 "        logps.append(log_softmax(z / t_lora))\n"
                 "    lora_logits[name] = np.mean(logps, axis=0)\n"
+                "    if use_cent:\n"
+                "        lora_cent_raws[name] = cents\n"
                 "    print(f'{name}: {len(logps)} adapter(s) in {time.time() - t0:.0f}s on {device} "
                 "from {base}; '\n"
                 '          f"held-out balanced accuracy at training: fold 0 '
@@ -1112,6 +1166,15 @@ LORA_TEMP_OPTION = typer.Option(
     help="Optional temperature T per LoRA member as checkpoint-folder=T (divides logits by T "
     "before log_softmax; repeatable; default 1.0).",
 )
+LORA_CENT_OPT = typer.Option(
+    [],
+    help="Centered linear head weight for a LoRA member, e.g. lora_out_llama8b_full32=0.18 "
+    "(applied on eligible groups of size 2..18).",
+)
+LORA_CENT_TEMP_OPT = typer.Option(
+    [],
+    help="Temperature divisor for a LoRA centered head, e.g. lora_out_llama8b_full32=0.7996.",
+)
 PUSH_DIR_OPT = typer.Option(
     None,
     help="A pulled copy of the Kaggle notebook (kaggle kernels pull <id> -p <dir> -m): its "
@@ -1209,6 +1272,8 @@ def main(
     docsvc_alpha: float = typer.Option(
         2.8707, help="Multiplier on document-svc-07nov decision scores before log_softmax."
     ),
+    lora_cent: list[str] = LORA_CENT_OPT,
+    lora_cent_temp: list[str] = LORA_CENT_TEMP_OPT,
     glm_features: str = typer.Option(
         "stored",
         help="GLM member inputs: 'stored' (54 likelihood features, train from GLM_TRAIN_FEATURES) "
@@ -1219,6 +1284,8 @@ def main(
 ):
     weights = {k: float(w) for k, w in (s.split("=", 1) for s in lora)}
     temps = {k: float(t) for k, t in (s.split("=", 1) for s in lora_temp)}
+    cent_weights = {k: float(w) for k, w in (s.split("=", 1) for s in lora_cent)}
+    cent_temps = {k: float(t) for k, t in (s.split("=", 1) for s in lora_cent_temp)}
     assert glm_prefix in GLM_FEATURE_SETS, glm_prefix
     assert glm_features in ("stored", "pb115"), glm_features
     assert glm_mode in glm_member.GLM_MODES, glm_mode
@@ -1267,12 +1334,15 @@ def main(
         balance,
         w_svm=w_svm,
         lora_temps=temps,
+        lora_cent_weights=cent_weights,
+        lora_cent_temps=cent_temps,
         modernbert_cfg=mbert_cfg,
         docsvc_cfg=docsvc_cfg,
     )
     nbf.write(nb, path)
     print(
-        f"wrote {path} (lora={weights}, lora_temps={temps}, t_svm={t_svm}, w_svm={w_svm}, "
+        f"wrote {path} (lora={weights}, lora_temps={temps}, lora_cent={cent_weights}, "
+        f"lora_cent_temps={cent_temps}, t_svm={t_svm}, w_svm={w_svm}, "
         f"modernbert={mbert_cfg}, docsvc={docsvc_cfg}, glm={glm}, groups={group_steps}, balance={balance})"
     )
     if push_dir is not None:
@@ -1289,6 +1359,13 @@ def main(
             )
             meta["model_sources"] = list(
                 dict.fromkeys([*meta.get("model_sources", []), MODERNBERT_MODEL])
+            )
+        if "lora_out_llama8b_full32" in weights or "lora_out_llama8b_full32" in cent_weights:
+            meta["kernel_sources"] = list(
+                dict.fromkeys([*meta.get("kernel_sources", []), LLAMA32_KERNEL])
+            )
+            meta["model_sources"] = list(
+                dict.fromkeys([*meta.get("model_sources", []), LLAMA32_MODEL])
             )
         if "lora_out_mistral7b" not in weights:
             meta["dataset_sources"] = [
