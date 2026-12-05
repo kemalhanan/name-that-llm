@@ -2,12 +2,12 @@
 
 My solution for the Kaggle code competition [Name That LLM](https://www.kaggle.com/competitions/name-that-llm). The task is to tell which of 18 LLMs wrote a passage of text, scored by balanced accuracy.
 
-**Best public LB: 0.705**. That submission replaces Mistral-7B with a 5-fold bidirectional `ModernBERT-large` encoder trained on Open Pool v17 + Mark Barney 1k (`0.6157` OOF, ~2.5 min inference), blended with temperature-calibrated TF-IDF + stylometry LinearSVC (28 punctuation/style features), 5-fold Qwen3-14B LoRA, and CHEN Han's 5-fold Qwen3-Embedding-8B and WeMM-Embedding-4B experts (WeMM4 parallelized across both T4s), followed by a `hybrid_rbf_svc` PB-115 GLM-5.3 likelihood head (`1.25×3way_rbf_svc + 0.35×18c_lr`, top 30% GLM-mass passages, 512-token cap, no Sinkhorn). Using TF-IDF prompt groups on the blend itself (centring within a group, or assigning one model per passage) gains out-of-fold but lost on the public leaderboard, so both stay off.
+**Best public LB: 0.705**. That submission replaces Mistral-7B with a 5-fold bidirectional `ModernBERT-large` encoder trained on Open Pool v17 + Mark Barney 1k (`0.6157` OOF, ~2.5 min inference), blended with temperature-calibrated TF-IDF + stylometry LinearSVC (29 punctuation/style features), 5-fold Qwen3-14B LoRA, and CHEN Han's 5-fold Qwen3-Embedding-8B and WeMM-Embedding-4B experts (WeMM4 parallelized across both T4s), followed by a `hybrid_rbf_svc` PB-115 GLM-5.3 likelihood head (`1.25×3way_rbf_svc + 0.35×18c_lr`, top 30% GLM-mass passages, 512-token cap, no Sinkhorn). Using TF-IDF prompt groups on the blend itself (centring within a group, or assigning one model per passage) gains out-of-fold but lost on the public leaderboard, so both stay off.
 
 ## Approach
 
 1. **TF-IDF + stylometry SVM** ([features.py](name_that_llm/features.py), [modeling/train.py](name_that_llm/modeling/train.py))
-   - Character 1-5-grams and word 1-2-grams, plus 28 punctuation and style rates/indicators per 100 words (separating spaced vs unspaced em-dashes and curly vs straight apostrophes and double quotes). A LinearSVC classifies them.
+   - Character 1-5-grams and word 1-2-grams, plus 29 punctuation and style features (rates per 100 words, presence flags, length and lexical diversity) (separating spaced vs unspaced em-dashes and curly vs straight apostrophes and double quotes). A LinearSVC classifies them.
    - Punctuation and quote style separate model families almost on their own, so the text keeps its punctuation and unicode.
    - Trained on `train.csv` plus a class-balanced, style-matched sample of the community [Open Pool](https://www.kaggle.com/datasets/crtproduction/name-that-llm-open-pool) ([dataset.py](name_that_llm/dataset.py)).
 2. **LoRA classifiers on Qwen3 and Mistral-7B** ([lora.py](name_that_llm/lora.py), [lora_ddp.py](name_that_llm/lora_ddp.py))
@@ -48,6 +48,7 @@ All cross-validation is `GroupKFold(5)` by `prompt_id`. Every model answered eve
 | Tier 1: calibrated 5m (`SVM + 14B + Mistral-7B + Q8 + 2-GPU WeMM4`, drop 4B/8B) + 3-way RBF-SVC on `PB-115` (`C=1.0`, cov 30%, w 1.5, no Sinkhorn; OOF 0.7491, plain 0.7305, mean `testlike` 0.7378) | 0.704 |
 | **Phase 1+2 (V18): drop Mistral-7B + 5-fold `ModernBERT-large` v17 (`w=0.14`, `T=1.08`, 0.6157 OOF, ~40 min faster) + `PB-115` `hybrid_rbf_svc` (full OOF 0.7517, mean drifted `testlike` 0.7418)** | **0.705** |
 | V19: V18 + prefit 236k 4-view `DocSVC-07nov` (`w=0.10`) + dense `Qwen3-Embedding-8B` prompt grouping (`sim=0.70`) | 0.701 |
+| V21: V18 + 5-fold full-depth `Llama-3.1-8B` (32L, 512-tok, clean v17 + Mark Barney 1k) prompt-centered head (`wc=0.18`, `T=0.80`; 0.6161 plain / 0.6275 centered OOF; full OOF 0.7554, mean drifted `testlike` 0.7439) | 0.704 |
 
 The GLM-5.3 features computed at test time drift from the stored train features: its sparse attention depends on which passages share a batch. Simulated on the out-of-fold blend, the drift costs at most about 0.002 ([reports/glm_drift_sim.csv](reports/glm_drift_sim.csv)), so the member is left as it is.
 

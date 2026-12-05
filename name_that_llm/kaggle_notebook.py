@@ -18,7 +18,11 @@ suspects of being GLM under the real GLM-5.3 and GLM-5.3-Flash, as many as the c
 left allow. It writes the blend without the member first, so a failed or late GLM stage in the
 hidden-test rerun still leaves a submission. ``--glm-prefix`` picks the prompt prefix the GLM models
 read before each passage; the train features must have been computed with the same one.
-``--push-dir`` holds a pulled copy of the Kaggle
+In interactive runs, the notebook also
+rescores a few train passages with each fold's LoRA and ModernBERT model and compares them with the
+stored out-of-fold logits (``--replay-rows``, 0 to skip); ``--svm-check`` refits the SVM without
+fold 0 (reference: ``name_that_llm.modeling.replay_reference``). A missing ``oof_logits.parquet`` or
+a clear mismatch stops the run. The hidden-test rerun skips all of it. ``--push-dir`` holds a pulled copy of the Kaggle
 notebook (``kaggle kernels pull <id> -p <dir> -m``); the build replaces its notebook and adds the
 GLM inputs to its ``kernel-metadata.json``.
 """
@@ -41,7 +45,7 @@ from name_that_llm import (
     native_wemm4,
     qwen_groups,
 )
-from name_that_llm.config import PROJ_ROOT
+from name_that_llm.config import PROJ_ROOT, REPORTS_DIR
 from name_that_llm.kaggle_glm_features import (
     BINARY_NOTEBOOK,
     MAX_TEXT_TOKENS,
@@ -116,6 +120,139 @@ LORA_SETUP_CODE = (
     "    print(f'LoRA member {name} (weight {LORA_WEIGHTS[name]}): {d}, '\n"
     "          f'{len(LORA_ADAPTERS[name])} adapter(s)')\n"
 )
+
+# Replay check of the LoRA and ModernBERT members (interactive runs only, skipped in the hidden-test
+# rerun): for each fold, score a few train.csv passages that fold held out with that fold's model
+# and compare with the out-of-fold logits its training run saved (oof_logits.parquet). It shows
+# whether test-time inference (fp16, two T4s) matches the numbers the blend was tuned on.
+# Limits: adding random error to the stored logits (2026-12-02) gave, at a mean gap of 0.05, 98% same
+# top label and a probability difference of 0.011-0.013; at 0.25, 92% and 0.055-0.063; at 0.5, 85%,
+# 0.11-0.13 and 0.016-0.018 lower accuracy. Outside the first limits prints MISMATCH, outside the
+# *_FAIL limits stops the run.
+REPLAY_CODE = """
+REPLAY = not os.environ.get('KAGGLE_IS_COMPETITION_RERUN')
+REPLAY_PER_FOLD = __PER_FOLD__
+REPLAY_TOP_MIN, REPLAY_GAP_MAX, REPLAY_PROB_MAX = 0.95, 0.10, 0.02
+REPLAY_TOP_FAIL, REPLAY_PROB_FAIL = 0.90, 0.08
+REPLAY_REPORT = {}
+
+
+def replay_save(name, r):
+    REPLAY_REPORT[name] = r
+    print(f"REPLAY {r['status']} {name}: {r}", flush=True)
+    if ON_KAGGLE:
+        with open('/kaggle/working/replay_report.json', 'w') as f:
+            json.dump(REPLAY_REPORT, f, indent=1)
+
+
+def replay_probes(oof_path):
+    # {fold: (texts, stored logits in CLASSES order, labels)}, evenly spaced by passage length
+    if not REPLAY or REPLAY_PER_FOLD <= 0:
+        return {}
+    assert os.path.exists(oof_path), (
+        f'REPLAY: no {oof_path}; attach an output that has it, or build with --replay-rows 0')
+    oof = pd.read_parquet(oof_path)
+    by_id = train.set_index(train.id.astype(str))
+    ids = oof.id.astype(str)
+    oof['text'] = by_id.text.reindex(ids).to_numpy()
+    assert oof.text.notna().all(), 'out-of-fold ids missing from train.csv'
+    assert (by_id.model.reindex(ids).to_numpy() == oof.model.to_numpy()).all()
+    probes = {}
+    for k, d in oof.groupby('fold'):
+        d = d.iloc[np.argsort(d.text.str.len().to_numpy(), kind='stable')]
+        d = d.iloc[np.unique(np.linspace(0, len(d) - 1, REPLAY_PER_FOLD).round().astype(int))]
+        probes[int(k)] = (d.text.tolist(), d[list(CLASSES)].to_numpy(np.float64), d.model.to_numpy())
+    return probes
+
+
+def replay_finish(name, pairs, probes):
+    # pairs: [(fold, recomputed logits, stored logits, labels)]
+    if not REPLAY or REPLAY_PER_FOLD <= 0:
+        return
+    if not probes:
+        replay_save(name, {'status': 'SKIPPED', 'why': 'no fold models, only a full fit'})
+        return
+    assert {p[0] for p in pairs} == set(probes), (
+        f'{name}: checked folds {sorted(p[0] for p in pairs)}, stored folds {sorted(probes)}')
+    assert all(np.isfinite(p[1]).all() for p in pairs), f'{name}: non-finite replay logits'
+
+    def probs(z):
+        e = np.exp(z - z.max(axis=1, keepdims=True))
+        return e / e.sum(axis=1, keepdims=True)
+
+    got = np.concatenate([p[1] for p in pairs]).astype(np.float64)
+    want = np.concatenate([p[2] for p in pairs])
+    lab = np.concatenate([p[3] for p in pairs])
+    # an offset shared by a row's 18 logits changes no prediction: compare row-centred logits
+    gap = np.abs((got - got.mean(1, keepdims=True)) - (want - want.mean(1, keepdims=True)))
+    same = float((got.argmax(1) == want.argmax(1)).mean())
+    names = np.asarray(CLASSES)
+    gap_mean = float(gap.mean())
+    prob = float(np.abs(probs(got) - probs(want)).sum(1).mean() / 2)
+    ok = same >= REPLAY_TOP_MIN and gap_mean <= REPLAY_GAP_MAX and prob <= REPLAY_PROB_MAX
+    stop = same < REPLAY_TOP_FAIL or prob > REPLAY_PROB_FAIL
+    r = {'status': 'OK' if ok else 'FAILED' if stop else 'MISMATCH', 'rows': int(len(want)),
+         'same_top': round(same, 4), 'mean_gap': round(gap_mean, 4),
+         'max_gap': round(float(gap.max()), 4), 'mean_prob_diff': round(prob, 4),
+         'acc_replay': round(float((names[got.argmax(1)] == lab).mean()), 4),
+         'acc_stored': round(float((names[want.argmax(1)] == lab).mean()), 4),
+         'same_top_by_fold': {int(k): round(float((g.argmax(1) == t.argmax(1)).mean()), 4)
+                              for k, g, t, _ in pairs}}
+    replay_save(name, r)
+    assert not stop, f'{name}: test-time logits do not match the stored ones: {r}'
+"""
+
+# Optional (--svm-check, interactive runs only): there are no saved fold SVMs, so refit the SVM
+# without fold 0. Kaggle serves the newest Open Pool (v18 on 2026-12-02; the local copy is v12), so
+# the first refit uses train.csv alone (13 s locally) and works with any pool. The second one (about
+# 14 min) adds the pool sample and runs only when that sample is the local one; its reference is
+# reports/tier1_style_svm.json, fold_ba[0].
+SVM_FOLD0_BA = 0.45741
+SVM_REFERENCE = REPORTS_DIR / "replay_svm_fold0.json"
+SVM_CHECK_CODE = """
+if REPLAY:
+    import hashlib
+
+    from sklearn.model_selection import GroupKFold
+
+    def sha_of(values):
+        return hashlib.sha256(chr(10).join(map(str, values)).encode('utf-8', 'surrogatepass')).hexdigest()
+
+    assert sha_of(train.id) == SVM_REF['train_ids_sha256'], 'train.csv differs from the local one'
+    _tr, _va = next(GroupKFold(n_splits=5).split(train.text, train.model, train.prompt_id))
+    _yv = train.model.to_numpy()[_va]
+
+    def svm_fold0(x, y_, w_):
+        m = Pipeline([('features', build_features(STYLE_WEIGHT)),
+                      ('clf', LinearSVC(C=C, class_weight='balanced', max_iter=5000))])
+        p = m.fit(x, y_, clf__sample_weight=w_).predict(train.text.iloc[_va])
+        return p, float(np.mean([np.mean(p[_yv == c] == c) for c in np.unique(_yv)]))
+
+    t0 = time.time()
+    _p, _ba = svm_fold0(train.text.iloc[_tr], train.model.to_numpy()[_tr], np.ones(len(_tr)))
+    _want = np.asarray(SVM_REF['labels'])[SVM_REF['train_only_pred']]
+    _same = float((_p == _want).mean())
+    _stop = _same < REPLAY_TOP_FAIL
+    _ok = _same >= REPLAY_TOP_MIN and abs(_ba - SVM_REF['train_only_ba']) <= 0.01
+    replay_save('svm fold 0, train.csv only', {
+        'status': 'FAILED' if _stop else 'OK' if _ok else 'MISMATCH', 'same_top': round(_same, 4),
+        'ba': round(_ba, 4), 'ba_local': SVM_REF['train_only_ba'], 'seconds': round(time.time() - t0)})
+    assert not _stop, 'the SVM without the pool does not match the local one'
+
+    if sha_of(pool_sample.model + chr(9) + pool_sample.text) == SVM_REF['pool_sample_sha256']:
+        t0 = time.time()
+        _p, _ba = svm_fold0(
+            pd.concat([train.text.iloc[_tr], pool_sample.text], ignore_index=True),
+            np.concatenate([train.model.to_numpy()[_tr], pool_sample.model.to_numpy()]),
+            np.concatenate([np.ones(len(_tr)), np.full(len(pool_sample), POOL_WEIGHT)]))
+        replay_save('svm fold 0, with the pool', {
+            'status': 'OK' if abs(_ba - SVM_FOLD0_BA) <= 0.01 else 'MISMATCH', 'ba': round(_ba, 4),
+            'ba_local': SVM_FOLD0_BA, 'seconds': round(time.time() - t0)})
+    else:
+        replay_save('svm fold 0, with the pool', {
+            'status': 'SKIPPED', 'why': 'this Open Pool sample is not the local one',
+            'pool_rows_here': POOL_ROWS, 'pool_rows_local': SVM_REF['pool_rows']})
+"""
 
 # ---------------------------------------------------------------- GLM-5.3 likelihood member
 
@@ -469,6 +606,9 @@ if MBERT_WEIGHT > 0:
     m_enc = load_encoder(m_base, grad_ckpt=False)
     m_model = ModernBertMultiDepthClassifier(m_enc, tuple(m_cfg['depths']), len(CLASSES), drop=0.0).to(m_dev)
     m_logps = []
+    m_probes, m_pairs = {}, []
+    if 'replay_probes' in globals():
+        m_probes = replay_probes(f'{m_root}/oof_logits.parquet')
     for k in range(5):
         f_dir = f'{m_root}/fold{k}'
         assert os.path.exists(f'{f_dir}/model.safetensors'), f_dir
@@ -478,6 +618,12 @@ if MBERT_WEIGHT > 0:
         z = z / MBERT_TEMP
         z = z - z.max(axis=1, keepdims=True)
         m_logps.append(z - np.log(np.exp(z).sum(axis=1, keepdims=True)))
+        if k in m_probes:
+            r_texts, r_want, r_lab = m_probes[k]
+            r_got = predict_logits(m_model, m_tok, r_texts, batch_size=32, max_len=m_cfg['max_len'], device=m_dev, amp_dtype=m_amp)
+            m_pairs.append((k, r_got, r_want, r_lab))
+    if 'replay_finish' in globals():
+        replay_finish('modernbert', m_pairs, m_probes)
     mbert_logp = np.mean(m_logps, axis=0)
     print(f'ModernBERT-large: 5 folds in {time.time() - t0:.0f} s on {m_dev}; '
           f"OOF BA {m_meta.get('oof_balanced_accuracy', float('nan')):.4f}", flush=True)
@@ -825,6 +971,8 @@ def build(
     lora_cent_temps: dict[str, float] | None = None,
     modernbert_cfg: dict | None = None,
     docsvc_cfg: dict | None = None,
+    replay_rows: int = 24,
+    svm_check: bool = False,
 ) -> nbf.NotebookNode:
     """The submission notebook; ``lora_weights`` ({checkpoint folder: weight}) adds LoRA members,
     ``lora_temps`` ({checkpoint folder: T}) divides each LoRA member's logits by T before
@@ -833,7 +981,9 @@ def build(
     the blend, ``glm`` ({cover, weight, C, prefix, features, mode, w18}) adds the GLM-5.3
     likelihood member, ``groups`` ({centre, assign, native_w, wemm_w, native_temp, wemm_temp})
     adds the test prompt groups and native experts before it; ``balance`` is the Sinkhorn class
-    balancing strength."""
+    balancing strength; ``replay_rows`` train.csv passages per fold are scored again in interactive
+    runs and compared with the LoRA and ModernBERT members' stored out-of-fold logits (0: off);
+    ``svm_check`` refits the SVM without fold 0 there."""
     lora_cent_weights = {k: float(w) for k, w in (lora_cent_weights or {}).items() if w > 0}
     lora_weights = {
         k: float(w) for k, w in (lora_weights or {}).items() if w > 0 or k in lora_cent_weights
@@ -959,12 +1109,14 @@ def build(
         ),
         md("## Data: train.csv + a style-matched Open Pool sample"),
         code(
+            "import pyarrow.parquet as pq\n\n"
+            "POOL_ROWS = pq.ParquetFile(POOL).metadata.num_rows\n"
             "train = pd.read_csv(f'{COMP}/train.csv')\n"
             "test = pd.read_csv(f'{COMP}/test.csv')\n"
             + POOL_SAMPLE_CODE
             + "\nLABELS = sorted(train.model.unique())\n"
             "assert len(LABELS) == 18 and set(pool_sample.model) <= set(LABELS)\n"
-            "print(f'train {len(train)}, pool sample {len(pool_sample)}, test {len(test)}')"
+            "print(f'train {len(train)}, pool {POOL_ROWS} rows, sample {len(pool_sample)}, test {len(test)}')"
         ),
         md("## Train"),
         code(
@@ -988,6 +1140,24 @@ def build(
             "gc.collect()"
         ),
     ]
+    use_mbert = bool(modernbert_cfg and float(modernbert_cfg.get("weight", 0.0)) > 0)
+    use_replay = replay_rows > 0 and (use_lora or use_mbert)
+    if use_replay or svm_check:  # before the SVM scores, the last cell so far: it frees the pool
+        checks = [
+            md("## Replay checks against the stored results (interactive runs only)"),
+            code(REPLAY_CODE.replace("__PER_FOLD__", str(replay_rows)).strip() + "\n"),
+        ]
+        if svm_check:
+            checks += [
+                md("## Replay check: the SVM without fold 0 (interactive runs only)"),
+                code(
+                    f"SVM_FOLD0_BA = {SVM_FOLD0_BA}\n"
+                    f"SVM_REF = json.loads('{SVM_REFERENCE.read_text().strip()}')\n"
+                    + SVM_CHECK_CODE.strip()
+                    + "\n"
+                ),
+            ]
+        cells[-2:-2] = checks
     if docsvc_cfg and float(docsvc_cfg.get("weight", 0.0)) > 0:
         cells += [
             md("## Prefit 236k 4-view DocSVC (copied from `name_that_llm/docsvc_member.py`)"),
@@ -1020,6 +1190,7 @@ def build(
                 "os.environ.get('NTL_LORA_BASE', '../data/interim/tiny_qwen3')\n"
                 "    t0 = time.time()\n"
                 "    tok = load_tokenizer(base)\n"
+                "    print(f'{name}: end-of-text {tok.eos_token!r} id {tok.eos_token_id}')\n"
                 "    # a trunk too large for one GPU (Qwen3-14B / Llama-3.1-8B 32L) is split over both\n"
                 "    device2 = torch.device('cuda:1') if torch.cuda.device_count() > 1 else None\n"
                 "    trunk = load_trunk(base, cfg['keep'], amp, device, device2=device2)\n"
@@ -1029,6 +1200,15 @@ def build(
                 "    if use_cent:\n"
                 "        from safetensors.torch import load_file as _load_st\n"
                 "    logps, cents = [], []\n"
+                + (
+                    "    # a member with only a full fit has nothing to replay\n"
+                    "    probes = (replay_probes(f'{lora_dir}/oof_logits.parquet')\n"
+                    "              if len(LORA_ADAPTERS[name]) > 1 else {})\n"
+                    "    pairs = []\n"
+                    if use_replay
+                    else ""
+                )
+                + ""
                 "    t_lora = LORA_TEMPS.get(name, 1.0)\n"
                 "    eval_bs = int(cfg.get('eval_bs', 16))\n"
                 "    for adapter in LORA_ADAPTERS[name]:\n"
@@ -1049,6 +1229,18 @@ def build(
                 "max_len=cfg['max_len'], amp_dtype=amp)\n"
                 "        assert np.isfinite(z).all(), f'{adapter}: non-finite LoRA logits'\n"
                 "        logps.append(log_softmax(z / t_lora))\n"
+                + (
+                    "        fold = re.search(r'fold(\\d+)$', adapter)  # the full fit has no held-out rows\n"
+                    "        if fold and int(fold.group(1)) in probes:\n"
+                    "            k = int(fold.group(1))\n"
+                    "            texts, want, lab = probes[k]\n"
+                    "            got = predict_logits(lora_model, tok, texts, bs=eval_bs, "
+                    "max_len=cfg['max_len'], amp_dtype=amp)\n"
+                    "            pairs.append((k, got, want, lab))\n"
+                    if use_replay
+                    else ""
+                )
+                + ""
                 "    lora_logits[name] = np.mean(logps, axis=0)\n"
                 "    if use_cent:\n"
                 "        lora_cent_raws[name] = cents\n"
@@ -1057,7 +1249,8 @@ def build(
                 '          f"held-out balanced accuracy at training: fold 0 '
                 "{meta.get('holdout_balanced_accuracy', float('nan')):.4f}, \"\n"
                 "          f\"all folds {meta.get('oof_balanced_accuracy', float('nan')):.4f}\")\n"
-                "    del lora_model, trunk  # free the GPU for the next member\n"
+                + ("    replay_finish(name, pairs, probes)\n" if use_replay else "")
+                + "    del lora_model, trunk  # free the GPU for the next member\n"
                 "    gc.collect()\n"
                 "    if device.type == 'cuda':\n"
                 "        torch.cuda.empty_cache()"
@@ -1280,6 +1473,16 @@ def main(
         "or 'pb115' (lumibee's 54 + 61 token-aligned features, train from lumibee/ntl-prefixb-full-115).",
     ),
     balance: float = typer.Option(0.3, help="Strength of the Sinkhorn class balancing (0: none)."),
+    replay_rows: int = typer.Option(
+        24,
+        help="Train passages per fold rescored in interactive runs and compared with the LoRA and "
+        "ModernBERT members' stored out-of-fold logits (0: no check).",
+    ),
+    svm_check: bool = typer.Option(
+        False,
+        help="In interactive runs, refit the SVM without fold 0 on train.csv alone and compare it with "
+        "the local fit; with the pool too (about 14 min) when the pool sample is the local one.",
+    ),
     push_dir: Path = PUSH_DIR_OPT,
 ):
     weights = {k: float(w) for k, w in (s.split("=", 1) for s in lora)}
@@ -1338,6 +1541,8 @@ def main(
         lora_cent_temps=cent_temps,
         modernbert_cfg=mbert_cfg,
         docsvc_cfg=docsvc_cfg,
+        replay_rows=replay_rows,
+        svm_check=svm_check,
     )
     nbf.write(nb, path)
     print(

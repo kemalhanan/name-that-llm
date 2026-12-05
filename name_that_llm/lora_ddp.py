@@ -35,6 +35,23 @@ one PyTorch/XLA process per TPU chip itself (``xmp.spawn``). The recipe is the s
   when it is logged, since every read waits for the TPU.
 * Every rank builds its model on the CPU from the same seed, a few ranks at a time so host RAM
   holds only a few copies of the trunk at once, then moves it to its chip.
+
+With ``"stage1_dir"`` in cfg.json (kaggle_stage2_tests.py), stage 1 is not trained: its saved weights
+are loaded from that folder, the Open Pool is not read, and only stage 2 runs. The stage-2 changes
+of step 2 of references/2026-12-02-top10-zero-budget-plan.md are switches in cfg ``"s2"``:
+
+* ``pull_back`` (2c): after every step, move all trained weights this fraction of the way back to
+  their stage-1 values, with AdamW's own decay (which pulls to 0) off.
+* ``fresh_rank`` (2d): keep the stage-1 LoRA frozen and train a new one of this rank next to it. Both
+  sit in one LoRA of rank r + fresh_rank (alpha scaled to match), so the saved checkpoint loads in
+  the submission notebook with cfg r and alpha, as any other.
+* ``lab_weight`` (2e): an extra linear head guesses which lab wrote the passage; its loss is added
+  with this weight. It is not saved.
+* ``centred_weight`` (2b): each batch is one prompt's 18 answers, split over the GPUs; a second
+  linear head reads the features minus their mean over that prompt, and its loss is added with this
+  weight. It is not saved either, so test-time scoring is unchanged.
+* ``save_features`` (2g): write the frozen stage-1 features of train.csv before stage 2.
+* ``skip_full`` / ``seed``: leave out the final fit on all of train.csv; another random seed.
 """
 
 import copy
@@ -85,6 +102,98 @@ except ImportError:  # inside this package
         static_len,
         tokenize,
     )
+
+
+LAB_OF = ("claude", "gemini", "glm", "gpt", "kimi", "qwen")  # a label starts with its lab's name
+
+
+class Stage2Classifier(LoRAClassifier):
+    """``LoRAClassifier`` plus training-only heads (``aux``), which are never saved."""
+
+    def add_aux(self, n_labs: int = 0, centred: bool = False):
+        self.aux = nn.ModuleDict()
+        dim, dev = self.head.in_features, self.head.weight.device
+        if n_labs:
+            self.aux["lab"] = nn.Linear(dim, n_labs).to(dev)
+        if centred:  # starts as a copy of the plain head
+            self.aux["centred"] = copy.deepcopy(self.head)
+
+    def forward(self, input_ids, attention_mask, want_features: bool = False):
+        z = self.extract_features(input_ids, attention_mask)
+        return z if want_features else self.head(z)
+
+    def trainable_state(self) -> dict:
+        return {k: v for k, v in super().trainable_state().items() if not k.startswith("aux.")}
+
+
+def widen_lora(state: dict, r: int, fresh: int) -> dict:
+    """Stage-1 LoRA of rank ``r`` as the first rows/columns of one of rank ``r + fresh``; the new
+    rows of A are random (Kaiming, as a new LoRA) and the new columns of B are zero."""
+    out = {}
+    for n, v in state.items():
+        if n.endswith("lora_A"):
+            new = torch.empty(fresh, v.shape[1])
+            nn.init.kaiming_uniform_(new, a=math.sqrt(5))
+            v = torch.cat([v, new.to(v.dtype)], 0)
+        elif n.endswith("lora_B"):
+            v = torch.cat([v, torch.zeros(v.shape[0], fresh, dtype=v.dtype)], 1)
+        out[n] = v
+    return out
+
+
+def freeze_old_rank(model, r: int):
+    """Zero the gradient of the stage-1 rows of A and columns of B (set AdamW's decay to 0 too)."""
+
+    def mask_a(g):
+        g = g.clone()
+        g[:r] = 0
+        return g
+
+    def mask_b(g):
+        g = g.clone()
+        g[:, :r] = 0
+        return g
+
+    for n, p in model.named_parameters():
+        if n.endswith("lora_A"):
+            p.register_hook(mask_a)
+        elif n.endswith("lora_B"):
+            p.register_hook(mask_b)
+
+
+def prompt_batches(groups: np.ndarray, rng) -> list[np.ndarray]:
+    """One batch per prompt: all its passages, in random order; prompts in random order."""
+    out = [rng.permutation(np.flatnonzero(groups == g)) for g in np.unique(groups)]
+    return [out[i] for i in rng.permutation(len(out))]
+
+
+def centred_loss(model, feats, y_mine, world, rank, class_w, weight, smoothing):
+    """Plain plus prompt-centred cross-entropy over one prompt split across GPUs.
+
+    Every rank holds all rows' features, others' without gradient, and computes the loss of the
+    whole prompt. Its gradient for its own rows is then exact (the mean couples all rows). DDP
+    averages over ranks, so the gradient into the trunk is scaled by ``world``; the heads, which
+    see the whole prompt on every rank, are not."""
+    full, ys = feats, y_mine
+    if world > 1:
+        n = torch.tensor([len(feats)], device=feats.device)
+        sizes = [torch.zeros_like(n) for _ in range(world)]
+        dist.all_gather(sizes, n)
+        cap = max(int(s) for s in sizes)
+        pad_z = torch.zeros(cap, feats.shape[1], dtype=feats.dtype, device=feats.device)
+        pad_y = torch.zeros(cap, dtype=y_mine.dtype, device=feats.device)
+        pad_z[: len(feats)], pad_y[: len(feats)] = feats.detach(), y_mine
+        zs, yy = [torch.zeros_like(pad_z) for _ in sizes], [torch.zeros_like(pad_y) for _ in sizes]
+        dist.all_gather(zs, pad_z)
+        dist.all_gather(yy, pad_y)
+        zs = [z[: int(s)] for z, s in zip(zs, sizes)]
+        zs[rank] = feats.detach() + world * (feats - feats.detach())
+        full, ys = torch.cat(zs), torch.cat([t[: int(s)] for t, s in zip(yy, sizes)])
+    ce = lambda out: nn.functional.cross_entropy(
+        out.float(), ys, weight=class_w, label_smoothing=smoothing
+    )
+    cent = full - full.mean(0, keepdim=True)
+    return ce(model.head(full)) + weight * ce(model.aux["centred"](cent))
 
 
 def sample_pool(pool: pd.DataFrame, n_per_label: int, seed: int) -> pd.DataFrame:
@@ -182,6 +291,10 @@ def train_stage_ddp(
     save_every_s: float = 0,
     micro_bs: int | None = None,
     label_smoothing: float = 0.0,
+    s2: dict | None = None,
+    groups=None,
+    lab_of=None,
+    anchor: dict | None = None,
 ):
     """``lora.train_stage`` on several processes: same schedule, global batch ``bs``.
 
@@ -191,7 +304,13 @@ def train_stage_ddp(
     With ``resume`` (a file path, GPU/CPU only), rank 0 saves the trainable weights, the optimizer,
     the schedule and the position in the batch order there every ``save_every_s`` seconds; if the
     file exists at the start, training continues from it. The batch order of the interrupted epoch
-    is rebuilt from the saved RNG state and the batches already done are passed over."""
+    is rebuilt from the saved RNG state and the batches already done are passed over.
+
+    ``s2`` (the module docstring), with ``groups`` (prompt of each passage), ``lab_of`` (lab index of
+    each label) and ``anchor`` (stage-1 weights by name), switches the stage-2 changes on."""
+    s2 = s2 or {}
+    by_prompt = s2.get("centred_weight", 0) > 0
+    pull = float(s2.get("pull_back", 0))
     rank, world, xla = comm.rank, comm.world, comm.xla
     device = model.head.weight.device
     rng = np.random.default_rng(seed)
@@ -200,15 +319,21 @@ def train_stage_ddp(
     counts = np.bincount(y, minlength=n_classes).astype(np.float32)
     class_w = torch.tensor(counts.sum() / (n_classes * np.maximum(counts, 1)), device=device)
 
-    per_epoch = math.ceil(len(ids) / bs)
+    per_epoch = len(np.unique(groups)) if by_prompt else math.ceil(len(ids) / bs)
     total = math.ceil(epochs * per_epoch)
     if max_steps is not None:
         total = min(total, max_steps)
     lora = [p for n, p in model.named_parameters() if p.requires_grad and "lora_" in n]
     rest = [p for n, p in model.named_parameters() if p.requires_grad and "lora_" not in n]
+    # the pull-back replaces AdamW's decay, and decay would shrink a frozen stage-1 LoRA
+    decay = 0.0 if pull or s2.get("fresh_rank") else 0.01
     opt = torch.optim.AdamW(
-        [{"params": lora, "lr": lr_lora}, {"params": rest, "lr": lr_head}], weight_decay=0.01
+        [{"params": lora, "lr": lr_lora}, {"params": rest, "lr": lr_head}], weight_decay=decay
     )
+    anchors = [(p, anchor[n].to(device=p.device, dtype=p.dtype))
+               for n, p in model.named_parameters()
+               if pull and p.requires_grad and not n.startswith("aux.")]  # fmt: skip
+    lab_idx = torch.as_tensor(lab_of, device=device) if s2.get("lab_weight") else None
     warm = max(1, int(0.1 * total))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt,
@@ -262,7 +387,8 @@ def train_stage_ddp(
     run_loss = torch.zeros((), device=device) if xla else 0.0
     while step < total:
         epoch_rng, epoch_first_step = copy.deepcopy(rng.bit_generator.state), step
-        for idx in batches(ids, bs, shuffle=True, rng=rng):  # same list on every rank
+        plan = prompt_batches(groups, rng) if by_prompt else batches(ids, bs, True, rng)
+        for idx in plan:  # same list on every rank
             if step >= total:
                 break
             if len(idx) < min_batch:  # the last batch of an epoch; the same on every rank
@@ -302,13 +428,31 @@ def train_stage_ddp(
                         with torch.autocast(
                             device_type=device.type, dtype=amp_dtype, enabled=use_amp
                         ):
-                            logits = fwd(input_ids, mask)
-                        sub_loss = nn.functional.cross_entropy(
-                            logits.float(),
-                            target,
-                            weight=class_w,
-                            label_smoothing=label_smoothing,
-                        )
+                            if by_prompt or lab_idx is not None:
+                                z = fwd(input_ids, mask, want_features=True)
+                            else:
+                                logits = fwd(input_ids, mask)
+                        if by_prompt:
+                            assert len(chunks) == 1, "a prompt must be one micro-batch"
+                            sub_loss = centred_loss(
+                                model, z.float(), target, world, rank, class_w,
+                                float(s2["centred_weight"]), label_smoothing,
+                            )  # fmt: skip
+                        else:
+                            if lab_idx is not None:
+                                logits = model.head(z.float())
+                            sub_loss = nn.functional.cross_entropy(
+                                logits.float(),
+                                target,
+                                weight=class_w,
+                                label_smoothing=label_smoothing,
+                            )
+                            if lab_idx is not None:
+                                sub_loss = sub_loss + float(
+                                    s2["lab_weight"]
+                                ) * nn.functional.cross_entropy(
+                                    model.aux["lab"](z.float()).float(), lab_idx[target]
+                                )
                         if not torch.isfinite(sub_loss):
                             batch_ok = False
                             break
@@ -326,6 +470,10 @@ def train_stage_ddp(
                     torch.nn.utils.clip_grad_norm_(lora + rest, 1.0)
                     scaler.step(opt)
                     scaler.update()
+                    if pull:
+                        with torch.no_grad():
+                            for p, p0 in anchors:
+                                p.lerp_(p0, pull)
                     run_loss += batch_loss
                     run_n += 1
             sched.step()
@@ -383,7 +531,19 @@ def build_model(comm, C: dict, n_classes: int):
         split = C.get("split") and on_gpu and comm.world == 1 and torch.cuda.device_count() > 1
         device2 = torch.device("cuda", 1 - comm.device.index) if split else None
         trunk = load_trunk(C["base_dir"], C["keep"], dtype, comm.device, device2=device2)
-        model = LoRAClassifier(trunk, C["layers"], n_classes, C["r"], C["alpha"], C["dropout"])
+        cls = Stage2Classifier if C.get("stage1_dir") else LoRAClassifier
+        s2 = C.get("s2") or {}
+        r, alpha, fresh = C["r"], C["alpha"], int(s2.get("fresh_rank", 0))
+        if fresh:
+            assert C.get("stage1_dir"), "fresh_rank needs a stage-1 checkpoint"
+            alpha, r = alpha * (r + fresh) / r, r + fresh  # same alpha / r as in stage 1
+        model = cls(trunk, C["layers"], n_classes, r, alpha, C["dropout"])
+        if cls is Stage2Classifier:
+            model.add_aux(
+                len(LAB_OF) if s2.get("lab_weight") else 0, bool(s2.get("centred_weight"))
+            )
+        if fresh:
+            freeze_old_rank(model, C["r"])
         if comm.world == 1:  # nothing to average with one process (and split uses two devices)
             return model, model
         return model, DDP(model, device_ids=[comm.device.index] if on_gpu else None)
@@ -435,6 +595,22 @@ def run(index, C: dict):
     comm.close()
 
 
+def write_oof(train, labels, oof, fold_of, out, meta, y_train):
+    """``oof_logits.parquet`` and ``meta.json`` of a run without the fit on all of train.csv."""
+    done = fold_of >= 0
+    meta["oof_balanced_accuracy"] = balanced_accuracy_score(y_train[done], oof[done].argmax(1))
+    meta["holdout_balanced_accuracy"] = meta["folds"][0]["balanced_accuracy"]
+    with open(f"{out}/meta.json", "w") as f:
+        json.dump(meta, f, indent=2)
+    frame = pd.DataFrame(oof, columns=labels)
+    frame.insert(0, "id", train.id.to_numpy())
+    frame.insert(1, "model", train.model.to_numpy())
+    frame.insert(2, "fold", fold_of)
+    frame.to_parquet(f"{out}/oof_logits.parquet", index=False)
+    log0(f"out-of-fold balanced accuracy {meta['oof_balanced_accuracy']:.4f}; per fold "
+         f"{[round(f['balanced_accuracy'], 4) for f in meta['folds']]}")  # fmt: skip
+
+
 def train_all(comm, C: dict):
     rank, world, device, amp = comm.rank, comm.world, comm.device, comm.amp
     use_cuda = device.type == "cuda"
@@ -444,7 +620,11 @@ def train_all(comm, C: dict):
     train = pd.read_csv(f"{C['comp']}/train.csv")
     labels = sorted(train.model.unique())
     label_set = set(labels)
-    if C.get("clean_pool"):
+    s1_dir = C.get("stage1_dir")
+    if s1_dir:
+        assert not comm.xla, "stage-2-only runs are for GPUs"
+        pool = pool_sample = pd.DataFrame({"text": [], "model": []}, dtype=object)
+    elif C.get("clean_pool"):
         pool = pd.read_parquet(C["pool"])
         n_raw = len(pool)
         pool = pool[pool["model"].isin(label_set)].copy()
@@ -470,7 +650,7 @@ def train_all(comm, C: dict):
         pool_sample = sample_pool(pool, C["n_per_label"], C["pool_seed"])
     del pool
     mb_path = C.get("markbarney_path")
-    if mb_path and os.path.exists(mb_path):
+    if not s1_dir and mb_path and os.path.exists(mb_path):
         mb = pd.read_csv(mb_path)
         mb = mb[mb["model"].isin(label_set) & mb["text"].notna()][["text", "model"]].copy()
         if C.get("smoke"):
@@ -505,6 +685,13 @@ def train_all(comm, C: dict):
         "amp_dtype": amp,
     }
     out = C["out"]
+    s2_cfg = C.get("s2") or {}
+    s2_kw = {}
+    if s1_dir:
+        s2_kw = {"s2": s2_cfg, "lab_of": [
+            next(i for i, lab in enumerate(LAB_OF) if m.startswith(lab)) for m in labels
+        ]}  # fmt: skip
+    fold_groups = lambda ix: {"groups": train.prompt_id.iloc[ix].to_numpy()} if s1_dir else {}
 
     if use_cuda:
         torch.cuda.reset_peak_memory_stats()
@@ -513,7 +700,49 @@ def train_all(comm, C: dict):
     resumable = save_s > 0 and not comm.xla
     s1_resume = f"{out}/stage1_resume.pt" if resumable else None
     os.makedirs(out, exist_ok=True)
-    if resumable and os.path.exists(f"{out}/stage1/meta.json"):
+    if s1_dir:
+        from safetensors.torch import load_file
+
+        with open(f"{s1_dir}/meta.json") as f:
+            s1_meta = json.load(f)
+        assert s1_meta["labels"] == labels, "stage 1 used other labels"
+        for key in ("keep", "layers", "r", "alpha"):
+            assert s1_meta["cfg"][key] == C[key], (key, s1_meta["cfg"][key], C[key])
+        state = load_file(f"{s1_dir}/lora_classifier.safetensors")
+        if s2_cfg.get("fresh_rank"):
+            torch.manual_seed(C["seed"])
+            state = widen_lora(state, C["r"], int(s2_cfg["fresh_rank"]))
+        got = model.load_state_dict(state, strict=False)
+        assert not got.unexpected_keys, got.unexpected_keys
+        assert not [
+            k for k in got.missing_keys if "lora_" in k or k.startswith(("norms.", "head."))
+        ], "stage 1 is incomplete"
+        if "centred" in getattr(model, "aux", {}):  # from the trained head, not the random one
+            model.aux["centred"].load_state_dict(model.head.state_dict())
+        s1 = s1_meta["stage1"]
+        log0(f"stage 1: loaded from {s1_dir}")
+        if s2_cfg.get("save_features") and rank == 0:
+            z0, f0 = predict_features(
+                model,
+                tok,
+                train.text,
+                bs=C.get("eval_bs", 2 * C["bs"]),
+                max_len=C["max_len"],
+                amp_dtype=amp,
+            )
+            np.savez(
+                f"{out}/stage1_features.npz",
+                id=train.id.astype(str).to_numpy(dtype=str),
+                feats=f0,
+                logits=z0,
+            )
+            log0(
+                f"saved frozen stage-1 features {f0.shape}; stage-1 head alone "
+                f"{balanced_accuracy_score(y_train, z0.argmax(1)):.4f}"
+            )
+            del z0, f0
+        comm.barrier("features")
+    elif resumable and os.path.exists(f"{out}/stage1/meta.json"):
         load_checkpoint(model, f"{out}/stage1")
         with open(f"{out}/stage1/meta.json") as f:
             s1 = json.load(f)["stage1"]
@@ -564,8 +793,15 @@ def train_all(comm, C: dict):
         log0("timing mode: a few stage-2 steps per fold to check the rest of the run")
 
     stage1_state = {k: v.clone() for k, v in model.trainable_state().items()}
+    if s1_dir:  # every fold starts the training-only heads from the same values too
+        stage1_state.update({k: v.detach().cpu().clone() for k, v in model.named_parameters()
+                             if k.startswith("aux.")})  # fmt: skip
+        s2_kw["anchor"] = stage1_state
+    if s2_cfg.get("fresh_rank"):  # what test-time loading must build
+        fresh = int(s2_cfg["fresh_rank"])
+        C = dict(C, r=C["r"] + fresh, alpha=C["alpha"] * (C["r"] + fresh) / C["r"])
     meta = {"labels": labels, "cfg": C, "world_size": world, "stage1": s1, "folds": []}
-    if rank == 0:
+    if rank == 0 and not s1_dir:
         save_checkpoint(model, f"{out}/stage1", {"labels": labels, "cfg": C, "stage1": s1})
         if s1_resume and os.path.exists(s1_resume):
             os.remove(s1_resume)  # stage1/ now holds the finished stage
@@ -614,6 +850,8 @@ def train_all(comm, C: dict):
             seed=C["seed"] + 1 + k,
             max_steps=s2_steps,
             log_every=100,
+            **s2_kw,
+            **fold_groups(fit_idx),
         )
         if rank == 0:
             if device.type == "cuda":
@@ -718,6 +956,11 @@ def train_all(comm, C: dict):
             )
         comm.barrier(f"fold{k}")
 
+    if s2_cfg.get("skip_full"):  # the test runs need only the out-of-fold logits
+        if rank == 0:
+            write_oof(train, labels, oof, fold_of, out, meta, y_train)
+        comm.barrier("done")
+        return
     all_steps = math.ceil(float(C["stage2"]["epochs"]) * -(-len(train) // C["bs"]))
     if resumable and not timing and out_of_time(1.15 * all_steps * RATE if RATE else 3600):
         raise Paused("no time left for the fit on all of train.csv")
@@ -734,6 +977,8 @@ def train_all(comm, C: dict):
         seed=C["seed"] + 1 + C["folds"],
         max_steps=s2_steps,
         log_every=100,
+        **s2_kw,
+        **fold_groups(np.arange(len(train))),
     )
     if rank == 0:
         done = fold_of >= 0  # every passage in mode full

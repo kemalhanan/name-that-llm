@@ -1,0 +1,29 @@
+{
+  "what": "Checks of the Gemini audit (references/2026-12-02-roadmap-to-080.md section 9) on V18 out-of-fold predictions for train.csv, 2026-12-02. Throwaway scripts, not in the repo. Intervals: paired prompt bootstrap, 2000 draws.",
+  "v18_plain": {"balanced_accuracy": 0.7361, "errors": 712},
+  "claude_glm_confusions": {
+    "before_glm_head": {"claude_to_glm": 65, "glm_to_claude": 104, "fable_to_glm": 40, "glm_to_glm_sibling": 74},
+    "v18": {"claude_to_glm": 72, "glm_to_claude": 50, "fable_to_glm": 38, "glm_to_glm_sibling": 3, "total": 122, "ceiling": 0.0453}
+  },
+  "joint_claude_glm_head": {
+    "replace_odds_best_fixed": {"variant": "V18 log-probs only, LR C=0.02", "delta": -0.0074, "ci95": [-0.0144, 0.0001]},
+    "with_pb115": {"delta_range": [-0.0426, -0.0141]},
+    "best_of_40_settings_chosen_on_same_rows": {"delta": 0.0019, "ci95": [-0.0037, 0.0071], "fable_recall": 0.557, "errors_claude_glm": 117},
+    "small_mass_shift_head_nested": {"delta": -0.0015, "ci95": [-0.0044, 0.0012], "errors_claude_glm": 122, "best_setting_on_same_rows": 0.0012}
+  },
+  "public_readers_added_nested_weight": {
+    "document-modernbert-07nov": {"alone": 0.590, "delta": -0.0015, "ci95": [-0.0048, 0.0019]},
+    "document-deberta-07nov": {"alone": 0.494, "delta": -0.0033, "ci95": [-0.0074, 0.0004]},
+    "document-svc-07nov": {"alone": 0.495, "delta": -0.0015, "ci95": [-0.0078, 0.0048], "already_on_board": "V19 scored 0.701 against 0.705"},
+    "q35_plain_joint": {"alone": 0.449, "delta": -0.0022}, "q35_center_joint": {"alone": 0.435, "delta": -0.0022},
+    "qwen14_plain_joint": {"alone": 0.448, "delta": -0.0019}, "deberta_joint": {"alone": 0.400, "delta": -0.0052}, "roberta_joint": {"alone": 0.380, "delta": -0.0000},
+    "note": "The last five were run with a smallest weight of 0.03; weight 0 was allowed for the first three. The document encoders are scored before their train.csv stage, so they are weaker here than the published models."
+  },
+  "pseudo_labels": {
+    "confident_40pct": {"accuracy": 0.9472, "predicted_counts": {"claude-fable-5": 5, "gemini-3.7-flash": 5, "gemini-3.8-flash": 10, "gpt-5.6-sol": 18, "gpt-6-astra": 102}, "v18_errors_outside": 655},
+    "simulation": "2 folds labelled, 3 folds as the hidden test, 5 rotations; base 0.7361",
+    "stack_head_best_mix_delta": {"labelled_only": -0.0011, "top40": -0.0006, "top50": -0.0002, "all": -0.0007, "top50_true_labels": -0.0007},
+    "text_head_best_mix_delta": {"labelled_only": -0.0007, "top40": -0.0020, "top50": -0.0025, "all": 0.0000, "top50_true_labels": -0.0022},
+    "note": "Mix weights (0.05 to 0.5) picked on the same rows. Only light heads (logistic regression on members' log-probs, and on TF-IDF); refitting a LoRA or ModernBERT at test time was not tested."
+  }
+}

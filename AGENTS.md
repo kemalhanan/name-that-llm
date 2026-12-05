@@ -147,8 +147,11 @@ Rules for these files:
 
 ## Compute and storage (user preferences)
 
-- **Training runs on Google Colab (A100/L4) onward** (`remote_train.py`, `notebooks/colab_lora_train_*.ipynb`, `scripts/colab/`). Submission notebooks still run offline on Kaggle GPU T4 ×2.
-- **Never use Google Drive.** Back up run state and outputs to **private Kaggle datasets** (`remote_train.py unattended` handles auto-backup and resume automatically).
+- **Train on Kaggle only (since 2026-11-15).** Training notebooks run on Kaggle GPU T4 ×2 (built by
+  `kaggle_lora_train.py`), and the weekly GPU quota may be spent freely. Do not use Colab: the
+  Colab path (`remote_train.py`, `notebooks/colab_lora_train_*.ipynb`, `scripts/colab/`) is kept
+  only as history. Submission notebooks run offline on Kaggle GPU T4 ×2.
+- **Never use Google Drive.** Back up run state and outputs to **private Kaggle datasets**.
 - Push notebooks with the Kaggle CLI, for example `uvx --with six kaggle kernels push -p <dir>`.
 - **Ask before submitting to the competition.** Daily submissions are limited, and each one is a
   public-board data point the user wants to choose.

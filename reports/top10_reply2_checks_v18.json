@@ -1,0 +1,404 @@
+{
+ "what": "Checks of Gemini's section 12 (references/2026-12-02-top10-zero-budget-plan.md) on train.csv, 2026-12-03. Throwaway scripts, not in the repo. Three-number lists: difference in accuracy, 95% low, 95% high (paired prompt bootstrap, 2000 draws).",
+ "glm_gate": {
+  "true_glm": 300,
+  "true_glm_in_top30": 297,
+  "mass>0.99": 0,
+  "mass>0.95": 11,
+  "top30_helped": 171,
+  "top30_hurt": 32,
+  "rest_helped": 15,
+  "rest_hurt": 31,
+  "rest_helped_true_glm": 0,
+  "top30_hurt_true_glm": 8,
+  "v18_errors": 712
+ },
+ "pairs_of_models": {
+  "note": "acc = accuracy of b minus a; nll = log-loss of a minus b (positive: b better), temperature fitted on the other folds; z = difference / bootstrap SD.",
+  "pairs": [
+   {
+    "a": "lora4b_full",
+    "b": "lora8b_full",
+    "agree": 0.742,
+    "discord": 0.166,
+    "acc": 0.0178,
+    "acc_sd": 0.0072,
+    "acc_z": 2.46,
+    "nll": 0.0026,
+    "nll_sd": 0.0098,
+    "nll_z": 0.27
+   },
+   {
+    "a": "lora4b_full",
+    "b": "lora_mistral7b_full",
+    "agree": 0.681,
+    "discord": 0.207,
+    "acc": -0.0026,
+    "acc_sd": 0.0082,
+    "acc_z": -0.32,
+    "nll": -0.0538,
+    "nll_sd": 0.0128,
+    "nll_z": -4.21
+   },
+   {
+    "a": "lora4b_full",
+    "b": "lora_qwen25_7b_full",
+    "agree": 0.735,
+    "discord": 0.165,
+    "acc": 0.02,
+    "acc_sd": 0.0078,
+    "acc_z": 2.57,
+    "nll": 0.0037,
+    "nll_sd": 0.0147,
+    "nll_z": 0.26
+   },
+   {
+    "a": "lora4b_full",
+    "b": "lora14b_full",
+    "agree": 0.734,
+    "discord": 0.165,
+    "acc": 0.0326,
+    "acc_sd": 0.0076,
+    "acc_z": 4.31,
+    "nll": 0.0526,
+    "nll_sd": 0.0119,
+    "nll_z": 4.43
+   },
+   {
+    "a": "lora4b_full",
+    "b": "mbert",
+    "agree": 0.665,
+    "discord": 0.229,
+    "acc": 0.0185,
+    "acc_sd": 0.0096,
+    "acc_z": 1.93,
+    "nll": -0.0608,
+    "nll_sd": 0.0211,
+    "nll_z": -2.88
+   },
+   {
+    "a": "lora8b_full",
+    "b": "lora_mistral7b_full",
+    "agree": 0.674,
+    "discord": 0.212,
+    "acc": -0.0204,
+    "acc_sd": 0.0077,
+    "acc_z": -2.65,
+    "nll": -0.0565,
+    "nll_sd": 0.0141,
+    "nll_z": -4.0
+   },
+   {
+    "a": "lora8b_full",
+    "b": "lora_qwen25_7b_full",
+    "agree": 0.727,
+    "discord": 0.176,
+    "acc": 0.0022,
+    "acc_sd": 0.0078,
+    "acc_z": 0.29,
+    "nll": 0.0011,
+    "nll_sd": 0.0156,
+    "nll_z": 0.07
+   },
+   {
+    "a": "lora8b_full",
+    "b": "lora14b_full",
+    "agree": 0.722,
+    "discord": 0.179,
+    "acc": 0.0148,
+    "acc_sd": 0.0075,
+    "acc_z": 1.98,
+    "nll": 0.05,
+    "nll_sd": 0.0116,
+    "nll_z": 4.31
+   },
+   {
+    "a": "lora8b_full",
+    "b": "mbert",
+    "agree": 0.656,
+    "discord": 0.235,
+    "acc": 0.0007,
+    "acc_sd": 0.0093,
+    "acc_z": 0.08,
+    "nll": -0.0634,
+    "nll_sd": 0.0214,
+    "nll_z": -2.97
+   },
+   {
+    "a": "lora_mistral7b_full",
+    "b": "lora_qwen25_7b_full",
+    "agree": 0.671,
+    "discord": 0.217,
+    "acc": 0.0226,
+    "acc_sd": 0.0087,
+    "acc_z": 2.6,
+    "nll": 0.0576,
+    "nll_sd": 0.0184,
+    "nll_z": 3.13
+   },
+   {
+    "a": "lora_mistral7b_full",
+    "b": "lora14b_full",
+    "agree": 0.675,
+    "discord": 0.211,
+    "acc": 0.0352,
+    "acc_sd": 0.0088,
+    "acc_z": 4.0,
+    "nll": 0.1065,
+    "nll_sd": 0.0156,
+    "nll_z": 6.82
+   },
+   {
+    "a": "lora_mistral7b_full",
+    "b": "mbert",
+    "agree": 0.649,
+    "discord": 0.238,
+    "acc": 0.0211,
+    "acc_sd": 0.0096,
+    "acc_z": 2.2,
+    "nll": -0.0069,
+    "nll_sd": 0.02,
+    "nll_z": -0.34
+   },
+   {
+    "a": "lora_qwen25_7b_full",
+    "b": "lora14b_full",
+    "agree": 0.73,
+    "discord": 0.181,
+    "acc": 0.0126,
+    "acc_sd": 0.0082,
+    "acc_z": 1.54,
+    "nll": 0.0489,
+    "nll_sd": 0.0154,
+    "nll_z": 3.17
+   },
+   {
+    "a": "lora_qwen25_7b_full",
+    "b": "mbert",
+    "agree": 0.644,
+    "discord": 0.242,
+    "acc": -0.0015,
+    "acc_sd": 0.0092,
+    "acc_z": -0.16,
+    "nll": -0.0645,
+    "nll_sd": 0.0281,
+    "nll_z": -2.29
+   },
+   {
+    "a": "lora14b_full",
+    "b": "mbert",
+    "agree": 0.654,
+    "discord": 0.239,
+    "acc": -0.0141,
+    "acc_sd": 0.0092,
+    "acc_z": -1.53,
+    "nll": -0.1134,
+    "nll_sd": 0.024,
+    "nll_z": -4.73
+   }
+  ]
+ },
+ "expected_luck_sd_by_agreement": {
+  "note": "fitted from the pairs above: sd = 0.01868 * sqrt(0.658 * (1 - agreement)). No two runs from the same first stage exist yet.",
+  "0.85": 0.0059,
+  "0.88": 0.0052,
+  "0.90": 0.0048,
+  "0.92": 0.0043
+ },
+ "stage2_weight_decay_shrink": {
+  "lora_weights": 0.00014,
+  "head": 0.0014,
+  "note": "learning rate x 0.01 x sum of the schedule over 540 steps"
+ },
+ "teaching_from_soft_answers": {
+  "note": "Small word-based models only (LinearSVC teachers with 500 pool passages per model, ridge students on character pieces). leaky = teacher j saw the labels of the fold being checked; honest = teacher retrained without both folds, so it also has less data. Outer key = ridge strength, inner key = share of soft answers. Teacher alone 0.3734; hard-label student 0.2863 / 0.3034 / 0.2878; leaky soft-only student at strength 0.5: 0.4130.",
+  "results": {
+   "0.5": {
+    "0.3": {
+     "leaky minus honest": [
+      0.0163,
+      0.0115,
+      0.0211
+     ],
+     "honest minus hard labels": [
+      0.0152,
+      0.007,
+      0.0237
+     ]
+    },
+    "0.5": {
+     "leaky minus honest": [
+      0.0396,
+      0.0326,
+      0.0467
+     ],
+     "honest minus hard labels": [
+      0.0167,
+      0.0052,
+      0.0282
+     ]
+    },
+    "0.7": {
+     "leaky minus honest": [
+      0.0663,
+      0.0589,
+      0.0744
+     ],
+     "honest minus hard labels": [
+      0.0252,
+      0.0111,
+      0.0389
+     ]
+    },
+    "0.9": {
+     "leaky minus honest": [
+      0.1193,
+      0.1074,
+      0.1319
+     ],
+     "honest minus hard labels": [
+      0.0104,
+      -0.0059,
+      0.0263
+     ]
+    },
+    "1.0": {
+     "leaky minus honest": [
+      0.1286,
+      0.1157,
+      0.1419
+     ],
+     "honest minus hard labels": [
+      -0.0019,
+      -0.02,
+      0.0148
+     ]
+    }
+   },
+   "3.0": {
+    "0.3": {
+     "leaky minus honest": [
+      0.0163,
+      0.0119,
+      0.0211
+     ],
+     "honest minus hard labels": [
+      0.003,
+      -0.0067,
+      0.0126
+     ]
+    },
+    "0.5": {
+     "leaky minus honest": [
+      0.0378,
+      0.0308,
+      0.0449
+     ],
+     "honest minus hard labels": [
+      0.0059,
+      -0.0063,
+      0.0185
+     ]
+    },
+    "0.7": {
+     "leaky minus honest": [
+      0.0526,
+      0.0445,
+      0.0612
+     ],
+     "honest minus hard labels": [
+      0.003,
+      -0.0126,
+      0.0189
+     ]
+    },
+    "0.9": {
+     "leaky minus honest": [
+      0.0793,
+      0.0678,
+      0.0911
+     ],
+     "honest minus hard labels": [
+      -0.02,
+      -0.0367,
+      -0.0026
+     ]
+    },
+    "1.0": {
+     "leaky minus honest": [
+      0.0874,
+      0.0759,
+      0.099
+     ],
+     "honest minus hard labels": [
+      -0.0345,
+      -0.0526,
+      -0.0163
+     ]
+    }
+   },
+   "20.0": {
+    "0.3": {
+     "leaky minus honest": [
+      0.0167,
+      0.0119,
+      0.0215
+     ],
+     "honest minus hard labels": [
+      -0.0126,
+      -0.0233,
+      -0.0019
+     ]
+    },
+    "0.5": {
+     "leaky minus honest": [
+      0.0233,
+      0.0167,
+      0.0304
+     ],
+     "honest minus hard labels": [
+      -0.0256,
+      -0.0385,
+      -0.0122
+     ]
+    },
+    "0.7": {
+     "leaky minus honest": [
+      0.043,
+      0.0348,
+      0.0519
+     ],
+     "honest minus hard labels": [
+      -0.0604,
+      -0.076,
+      -0.0448
+     ]
+    },
+    "0.9": {
+     "leaky minus honest": [
+      0.0374,
+      0.03,
+      0.0448
+     ],
+     "honest minus hard labels": [
+      -0.0848,
+      -0.1034,
+      -0.0671
+     ]
+    },
+    "1.0": {
+     "leaky minus honest": [
+      0.0448,
+      0.0363,
+      0.0541
+     ],
+     "honest minus hard labels": [
+      -0.1052,
+      -0.1234,
+      -0.0863
+     ]
+    }
+   }
+  }
+ }
+}
