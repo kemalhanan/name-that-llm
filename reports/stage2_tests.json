@@ -1,0 +1,98 @@
+{
+ "runs": {
+  "a": {
+   "seeds": [
+    "original seed 0",
+    "seed 100"
+   ],
+   "ba": [
+    0.5972,
+    0.5957
+   ],
+   "log_loss": [
+    1.1396,
+    1.134
+   ]
+  },
+  "b": {
+   "seeds": [
+    "seed 100"
+   ],
+   "ba": [
+    0.5835
+   ],
+   "log_loss": [
+    1.8191
+   ],
+   "gain": -0.013,
+   "ci95": [
+    -0.025,
+    -0.0016
+   ],
+   "verdict": "not yet: one seed only"
+  },
+  "c": {
+   "seeds": [
+    "seed 100"
+   ],
+   "ba": [
+    0.5898
+   ],
+   "log_loss": [
+    1.089
+   ],
+   "gain": -0.0067,
+   "ci95": [
+    -0.0146,
+    0.0009
+   ],
+   "verdict": "not yet: one seed only"
+  },
+  "d": {
+   "seeds": [
+    "seed 100"
+   ],
+   "ba": [
+    0.5953
+   ],
+   "log_loss": [
+    1.0774
+   ],
+   "gain": -0.0011,
+   "ci95": [
+    -0.0081,
+    0.0063
+   ],
+   "verdict": "not yet: one seed only"
+  },
+  "e": {
+   "seeds": [
+    "seed 100"
+   ],
+   "ba": [
+    0.5972
+   ],
+   "log_loss": [
+    1.1701
+   ],
+   "gain": 0.0007,
+   "ci95": [
+    -0.0046,
+    0.0061
+   ],
+   "verdict": "not yet: one seed only"
+  }
+ },
+ "floor": 0.005,
+ "luck": 0.003303073472121199,
+ "pass_mark": 0.006606146944242398,
+ "2g": {
+  "stage1_head_alone": 0.5708,
+  "logreg C=0.001": 0.5278,
+  "added to the plain run, C=0.001": -0.0004,
+  "logreg C=0.01": 0.5175,
+  "added to the plain run, C=0.01": 0.0026,
+  "logreg C=0.1": 0.4953,
+  "added to the plain run, C=0.1": -0.0
+ }
+}

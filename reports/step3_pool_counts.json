@@ -1,0 +1,86 @@
+{
+ "cap_per_label": 5744,
+ "seed": 8,
+ "A": {
+  "rows": 100011,
+  "per_label": {
+   "claude-fable-5": 5744,
+   "claude-opus-4-6": 5744,
+   "claude-opus-4-8": 5744,
+   "claude-opus-5": 5744,
+   "claude-sonnet-5": 5744,
+   "gemini-3.1-pro-preview": 5744,
+   "gemini-3.6-flash": 5744,
+   "gemini-3.7-flash": 3541,
+   "gemini-3.8-flash": 5744,
+   "glm-5.3": 5744,
+   "glm-5.3-flash": 5744,
+   "gpt-5.5": 5744,
+   "gpt-5.6-luna": 5744,
+   "gpt-5.6-sol": 5744,
+   "gpt-5.6-terra": 5744,
+   "gpt-6-astra": 5744,
+   "kimi-k3": 5744,
+   "qwen3.8-max": 4566
+  },
+  "per_source": {
+   "open_pool_v12": 100011
+  }
+ },
+ "B": {
+  "rows": 101401,
+  "per_label": {
+   "claude-fable-5": 5744,
+   "claude-opus-4-6": 5744,
+   "claude-opus-4-8": 5744,
+   "claude-opus-5": 5744,
+   "claude-sonnet-5": 5744,
+   "gemini-3.1-pro-preview": 5744,
+   "gemini-3.6-flash": 5744,
+   "gemini-3.7-flash": 5744,
+   "gemini-3.8-flash": 5744,
+   "glm-5.3": 5744,
+   "glm-5.3-flash": 5744,
+   "gpt-5.5": 5744,
+   "gpt-5.6-luna": 5744,
+   "gpt-5.6-sol": 5744,
+   "gpt-5.6-terra": 5744,
+   "gpt-6-astra": 5744,
+   "kimi-k3": 4931,
+   "qwen3.8-max": 4566
+  },
+  "per_source": {
+   "open_pool_v18": 94101,
+   "newauth_cg": 5042,
+   "kimi_reasoning": 2258
+  }
+ },
+ "B_available": {
+  "rows": 254203,
+  "per_label": {
+   "claude-fable-5": 15614,
+   "claude-opus-4-6": 15552,
+   "claude-opus-4-8": 16553,
+   "claude-opus-5": 14238,
+   "claude-sonnet-5": 18435,
+   "gemini-3.1-pro-preview": 10572,
+   "gemini-3.6-flash": 18744,
+   "gemini-3.7-flash": 6959,
+   "gemini-3.8-flash": 27019,
+   "glm-5.3": 12450,
+   "glm-5.3-flash": 12745,
+   "gpt-5.5": 14361,
+   "gpt-5.6-luna": 18972,
+   "gpt-5.6-sol": 14782,
+   "gpt-5.6-terra": 15791,
+   "gpt-6-astra": 11919,
+   "kimi-k3": 4931,
+   "qwen3.8-max": 4566
+  },
+  "per_source": {
+   "open_pool_v18": 237743,
+   "newauth_cg": 14202,
+   "kimi_reasoning": 2258
+  }
+ }
+}

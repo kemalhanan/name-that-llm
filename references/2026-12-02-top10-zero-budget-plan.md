@@ -559,3 +559,83 @@ gave −0.0041. The test-like checks leave out GLM drift.
 - The Open Pool and base-model inputs of steps 3 and later are not prepared yet.
 
 **GLM files:** all 25 parts (19 + 6) are still on Kaggle.
+
+---
+
+## 15. Step 1 and step 2 results (2026-12-06)
+
+**Step 1 passed. No bug.** The replay notebook ran on Kaggle T4 ×2 (`ntl-v18-replay-check`) and matched our
+stored predictions on all 120 rows it checked:
+
+| Member | Same top answer | Mean gap | Largest gap | Accuracy, replay = stored |
+|---|---|---|---|---|
+| 14B LoRA | 120 of 120 | 0.0031 | 0.0226 | 0.5667 |
+| ModernBERT | 120 of 120 | 0.0016 | 0.0135 | 0.600 |
+| SVM, fold 0, `train.csv` only | all | | | 0.3611 |
+
+The SVM check with the pool was skipped: Kaggle's Open Pool now has 245,586 rows, our local copy 211,369.
+The 14B's end-of-text code is `<|im_end|>` (id 151645), the one we trained with. The missing 0.03 is not a
+bug, so no submission was spent.
+
+**Step 2: nothing passes.** One notebook (`ntl-stage2-4b-full-acdeb-seed100`) ran all five changes on the
+4B in 5.0 hours, with no failures. Numbers: [stage2_tests.json](../reports/stage2_tests.json).
+
+- **Luck, measured:** the two plain runs scored 0.5972 (seed 0) and 0.5957 (seed 100). Their difference
+  has a spread of 0.0047, so a two-seed average has 0.0033. The pass mark is therefore 0.0066 (twice the
+  luck), above the 0.005 floor. My guess of 0.004 to 0.006 for one run was right.
+
+| Run | Score | Change from the plain average (95% range) | Log-loss (plain: 1.137) |
+|---|---|---|---|
+| 2b. Topic-cancelling loss | 0.5835 | **−0.0130** (−0.025 to −0.002) | 1.819 |
+| 2c. Pull-back | 0.5898 | −0.0067 (−0.015 to +0.001) | 1.089 |
+| 2d. Fresh add-on | 0.5953 | −0.0011 (−0.008 to +0.006) | 1.077 |
+| 2e. Lab head | 0.5972 | +0.0007 (−0.005 to +0.006) | 1.170 |
+
+- **2b hurts.** Its range is below zero. It also took 2.2 hours, not 1.8.
+- **2f (second seed of the best) is skipped.** For 2e to pass, its second seed would need about +0.0125,
+  roughly 2.7 times the spread of one run. That is not worth 0.9 GPU hours.
+- **2c and 2d improve log-loss** (1.08 to 1.09 against 1.14) without improving accuracy. Log-loss is only a
+  second opinion here, and the 4B is not in V18's blend, so this decides nothing.
+- **2g, side test:** a logistic regression on the frozen first-stage features scores 0.50 to 0.53, below the
+  first-stage head alone (0.571). Added to the plain run, the best of three settings gains +0.0026, which is
+  within luck. Not used.
+- Since nothing won on the 4B, the 14B repeat is not run, and only 2c's author's other tricks were
+  conditional on a win, so they are dropped too.
+
+**What this means for step 3:** run C uses the plain recipe. GPU used this week: about 6.2 of 30 hours,
+so runs A, B and C (15.5 hours) still fit before the 12 December refill.
+
+---
+
+## 16. Step 3 started (2026-12-06)
+
+**The data.** `name_that_llm/step3_pool.py` draws both samples beforehand, so A and B differ only in data.
+Counts: [step3_pool_counts.json](../reports/step3_pool_counts.json). Both are in the private dataset
+`muhammadkemalhanan/ntl-step3-pool-samples`.
+
+| Sample | Source | Drawn by | Rows |
+|---|---|---|---|
+| A (old) | our Open Pool v12 copy (211,369) | `match_weight`, as every earlier run | 100,011 |
+| B (new) | Open Pool v18 (245,586) + 14,202 Claude + 2,258 Kimi | uniform within each label | 101,401 |
+
+- One cap for both: 5,744 per label. Smaller labels give all they have (A: gemini-3.7-flash 3,541,
+  qwen3.8-max 4,566; B: kimi-k3 4,931, qwen3.8-max 4,566).
+- **Claude set:** `coiland1/ntl-newauth-cg` (CC0, 3 December). It has 14,951 Claude rows. The 749 on
+  the 150 training prompts (`nc_train-p*` prompt ids) are dropped, as are its 5,597 Gemini rows. The
+  prompt ids show 749 such rows, not the 2,247 of section 5; I could not find what that count included. None of its text
+  is in v18.
+- **Kimi set:** `adisak/kimi-k3-reasoning-passages` (CC BY 4.0), the 2,258 high-effort rows. The pool's
+  own kimi-k3 rows are kept only where `gen_reasoning` is `high` (2,673 of 10,516), as in the clean-pool
+  recipe.
+- v18 has no flagged rows left (`flag_near_train_prompt` and the others are all false). No B or A
+  text is in `train.csv`.
+- B takes 5,042 of the 14,202 new Claude passages: an even draw dilutes them at 100,000 rows.
+
+**The runs.** Variants `4b-step3a/b/c` of `kaggle_lora_train.py`: the `4b-full` recipe (two GPUs, five
+folds, plain second stage), stage 1 reading the fixed sample (`pool_sample_path`, new in `lora_ddp.py`).
+C is B with two stage-1 passes. A CPU smoke test of C ran end to end.
+
+- A and B were pushed on 6 December (`ntl-lora-4b-step3a`, `ntl-lora-4b-step3b`). C waits: Kaggle runs at
+  most two GPU sessions at once.
+- Judge with `uv run python -m name_that_llm.modeling.step3_compare` once the out-of-fold files are in
+  `data/interim/lora4b_step3{a,b,c}/`. It prints B − A, C − B and C − A with 95% ranges, and the stop rule.

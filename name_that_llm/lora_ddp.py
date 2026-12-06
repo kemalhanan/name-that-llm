@@ -52,6 +52,9 @@ of step 2 of references/2026-12-02-top10-zero-budget-plan.md are switches in cfg
   weight. It is not saved either, so test-time scoring is unchanged.
 * ``save_features`` (2g): write the frozen stage-1 features of train.csv before stage 2.
 * ``skip_full`` / ``seed``: leave out the final fit on all of train.csv; another random seed.
+
+With ``"pool_sample_path"`` in cfg.json (step 3 of the same plan), stage 1 trains on that parquet's
+rows (text, model) as they are, instead of drawing its own sample from the Open Pool.
 """
 
 import copy
@@ -624,6 +627,11 @@ def train_all(comm, C: dict):
     if s1_dir:
         assert not comm.xla, "stage-2-only runs are for GPUs"
         pool = pool_sample = pd.DataFrame({"text": [], "model": []}, dtype=object)
+    elif C.get("pool_sample_path"):  # a sample drawn beforehand (step3_pool.py)
+        pool = pool_sample = pd.read_parquet(C["pool_sample_path"], columns=["text", "model"])
+        if C.get("smoke"):
+            pool = pool_sample = pool_sample.groupby("model").head(C["n_per_label"])
+        log0(f"fixed pool sample {C['pool_sample_path']}: {len(pool_sample):,} rows")
     elif C.get("clean_pool"):
         pool = pd.read_parquet(C["pool"])
         n_raw = len(pool)
