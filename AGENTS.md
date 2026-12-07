@@ -147,6 +147,14 @@ Rules for these files:
   or create Colab runtimes. `remote_train.py` and `scripts/colab/` remain only as a record.
 - **Never use Google Drive.** Back up run state and outputs to **private Kaggle datasets**.
 - Push notebooks with the Kaggle CLI, for example `uvx --with six kaggle kernels push -p <dir>`.
+- **In a Claude Code cloud session, reach Kaggle through its HTTP API, not the Kaggle MCP connector or
+  the CLI.** On 2026-12-07 the connector answered `Unauthenticated` even after it was authorized in
+  claude.ai, and re-registering failed. The CLI also fails there: it will not start without a local
+  token, and the environment holds none. A Kaggle API token is saved as a network secret for
+  `api.kaggle.com`, and the proxy adds it to requests, so plain `curl` works without a token, e.g.
+  `curl -s -X POST -H 'Content-Type: application/json' -d '{"userName":"muhammadkemalhanan","kernelSlug":"<slug>"}' https://api.kaggle.com/v1/kernels.KernelsApiService/GetKernelSessionStatus`
+  (`ListKernelSessionOutput` takes the same body and returns the log and output files). No API
+  endpoint for the GPU quota was found.
 - **Ask before submitting to the competition.** Daily submissions are limited, and each one is a
   public-board data point the user wants to choose.
 - Never read, print or commit credentials: `.env`, `~/.kaggle/kaggle.json`, `KAGGLE_API_TOKEN`.
