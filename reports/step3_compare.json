@@ -2,15 +2,68 @@
  "runs": {
   "A": {
    "balanced_accuracy": 0.5783,
-   "log_loss": 1.1583631012380207
+   "log_loss": 1.1584,
+   "calibrated_log_loss": 1.1013,
+   "temperature_per_fold": [
+    1.453,
+    1.452,
+    1.507,
+    1.399,
+    1.456
+   ],
+   "logit_sd": 7.16
   },
   "B": {
    "balanced_accuracy": 0.5875,
-   "log_loss": 1.1630796877268403
+   "log_loss": 1.1631,
+   "calibrated_log_loss": 1.1027,
+   "temperature_per_fold": [
+    1.482,
+    1.454,
+    1.507,
+    1.452,
+    1.456
+   ],
+   "logit_sd": 7.4
   },
   "C": {
    "balanced_accuracy": 0.5953,
-   "log_loss": 1.2114907649841258
+   "log_loss": 1.2115,
+   "calibrated_log_loss": 1.0774,
+   "temperature_per_fold": [
+    1.778,
+    1.773,
+    1.843,
+    1.705,
+    1.772
+   ],
+   "logit_sd": 8.66
+  },
+  "D": {
+   "balanced_accuracy": 0.5975,
+   "log_loss": 1.1582,
+   "calibrated_log_loss": 1.0685,
+   "temperature_per_fold": [
+    1.575,
+    1.545,
+    1.628,
+    1.574,
+    1.553
+   ],
+   "logit_sd": 6.89
+  },
+  "4b-full": {
+   "balanced_accuracy": 0.5972,
+   "log_loss": 1.1396,
+   "calibrated_log_loss": 1.0466,
+   "temperature_per_fold": [
+    1.636,
+    1.612,
+    1.693,
+    1.584,
+    1.608
+   ],
+   "logit_sd": 8.42
   }
  },
  "pairs": {
@@ -18,19 +71,81 @@
    "what": "new data",
    "gain": 0.0093,
    "lo": -0.0059,
-   "hi": 0.0245
+   "hi": 0.0245,
+   "calibrated_log_loss_change": 0.0014,
+   "cll_lo": -0.0275,
+   "cll_hi": 0.0239,
+   "cll_share_of_draws_better": 0.422
   },
   "C-B": {
    "what": "second pass",
    "gain": 0.0078,
    "lo": -0.0066,
-   "hi": 0.0226
+   "hi": 0.0226,
+   "calibrated_log_loss_change": -0.0254,
+   "cll_lo": -0.0427,
+   "cll_hi": -0.0078,
+   "cll_share_of_draws_better": 0.998
   },
   "C-A": {
    "what": "combined (stop rule)",
    "gain": 0.0171,
    "lo": 0.0008,
-   "hi": 0.0331
+   "hi": 0.0331,
+   "calibrated_log_loss_change": -0.024,
+   "cll_lo": -0.0495,
+   "cll_hi": -0.0003,
+   "cll_share_of_draws_better": 0.977
+  },
+  "D-B": {
+   "what": "embedding base model",
+   "gain": 0.01,
+   "lo": -0.0074,
+   "hi": 0.0267,
+   "calibrated_log_loss_change": -0.0342,
+   "cll_lo": -0.0602,
+   "cll_hi": -0.009,
+   "cll_share_of_draws_better": 0.996
+  },
+  "D-C": {
+   "what": "embedding base, one pass, against base model, two passes",
+   "gain": 0.0022,
+   "lo": -0.0145,
+   "hi": 0.0193,
+   "calibrated_log_loss_change": -0.0089,
+   "cll_lo": -0.0379,
+   "cll_hi": 0.0205,
+   "cll_share_of_draws_better": 0.722
+  },
+  "C-4b-full": {
+   "what": "101k new twice against 186k old once",
+   "gain": -0.0018,
+   "lo": -0.0185,
+   "hi": 0.0137,
+   "calibrated_log_loss_change": 0.0307,
+   "cll_lo": 0.0109,
+   "cll_hi": 0.051,
+   "cll_share_of_draws_better": 0.001
+  },
+  "D-4b-full": {
+   "what": "embedding base on 101k new against 186k old",
+   "gain": 0.0004,
+   "lo": -0.0163,
+   "hi": 0.0178,
+   "calibrated_log_loss_change": 0.0218,
+   "cll_lo": -0.0084,
+   "cll_hi": 0.0499,
+   "cll_share_of_draws_better": 0.074
+  },
+  "A-4b-full": {
+   "what": "100k against 186k, same old data and draw",
+   "gain": -0.0189,
+   "lo": -0.0352,
+   "hi": -0.0037,
+   "calibrated_log_loss_change": 0.0547,
+   "cll_lo": 0.0342,
+   "cll_hi": 0.0758,
+   "cll_share_of_draws_better": 0.0
   }
  },
  "gain_needed": 0.015,

@@ -8,12 +8,18 @@ Give the folder holding the ``s2_<variant>_<run>_seed<seed>`` outputs of
   sqrt(2), because the test compares averages of two runs.
 * Pass mark: at least twice the luck, and at least 0.005 in balanced accuracy, with the change run
   twice and the plain recipe twice. With one seed only the result is printed as "not yet".
-* Log-loss is printed as a second opinion and never decides.
+* Log-loss is printed as a second opinion and never decides: raw, and calibrated (one temperature
+  per fold, fitted on the other folds, as the blends do), with the change against the plain run's
+  seed 100 and its 95% range. Raw log-loss mostly tracks logit size: 2c's 1.089 against 1.134 was
+  smaller logits, and calibrated 2c is worse than plain, +0.0093 (+0.0022 to +0.0166).
 
     uv run python -m name_that_llm.modeling.stage2_tests <folder>
 
 Side test 2g: with ``s2_<variant>_a_seed*/stage1_features.npz`` in the folder, a logistic regression
-on the frozen first-stage features is cross-validated on prompt-pure folds (no GPU).
+on the frozen first-stage features is cross-validated on prompt-pure folds (no GPU). Until
+2026-12-07 a second StandardScaler after the PCA gave all 512 components unit variance, which lifted
+the small noisy ones to the weight of the first; that version scored 0.50 to 0.53 (review of
+2026-12-07, section 1C). It is gone.
 
 Writes ``reports/stage2_tests.json``.
 """
@@ -32,7 +38,11 @@ from sklearn.preprocessing import StandardScaler
 import typer
 
 from name_that_llm.config import INTERIM_DATA_DIR, RAW_DATA_DIR, REPORTS_DIR
-from name_that_llm.modeling.calibrated_blend import make_prompt_bootstrap, nll_score
+from name_that_llm.modeling.calibrated_blend import (
+    fit_temperature,
+    make_prompt_bootstrap,
+    nll_score,
+)
 from name_that_llm.modeling.postprocess import balanced_accuracy
 from name_that_llm.modeling.testlike import log_softmax
 
@@ -70,6 +80,16 @@ def main(
             f = pd.read_parquet(p).set_index("id").loc[ids].fold.to_numpy()
             assert np.array_equal(f, fold), f"{p}: other folds than the original run"
     ba = lambda p, i=slice(None): balanced_accuracy(y[i], p[i], k)
+
+    def cal(z):
+        """Per-passage log-loss, one temperature per fold fitted on the other folds."""
+        out = np.zeros(len(y))
+        for f in range(5):
+            te = fold == f
+            a = fit_temperature(z[~te], y[~te])
+            out[te] = -log_softmax(a * z[te])[np.arange(te.sum()), y[te]]
+        return out
+
     pred = {r: [z.argmax(1) for z in zs] for r, zs in runs.items()}
     out = {"runs": {}, "floor": FLOOR}
     luck = None
@@ -85,7 +105,14 @@ def main(
     for r in sorted(runs):
         scores = [ba(p) for p in pred[r]]
         row = {"seeds": names[r], "ba": [round(s, 4) for s in scores],
-               "log_loss": [round(nll_score(z, y), 4) for z in runs[r]]}  # fmt: skip
+               "log_loss": [round(nll_score(z, y), 4) for z in runs[r]],
+               "calibrated_log_loss": [round(float(cal(z).mean()), 4) for z in runs[r]]}  # fmt: skip
+        if r != "a":
+            # against the plain run's seed 100, which shares this notebook's stage-1 weights
+            dc = cal(runs[r][0]) - cal(runs["a"][-1])
+            c = np.array([dc[i].mean() for i in boot])
+            row["calibrated_log_loss_change"] = round(float(dc.mean()), 4)
+            row["cll_ci95"] = [round(float(np.quantile(c, q)), 4) for q in (0.025, 0.975)]
         if r != "a" and mark is not None:
             # mean over seeds of the change minus mean over seeds of the plain recipe
             gain = float(np.mean(scores) - np.mean([ba(p) for p in pred["a"]]))
@@ -113,7 +140,6 @@ def main(
                 clf = make_pipeline(
                     StandardScaler(),
                     PCA(512, random_state=0),
-                    StandardScaler(),
                     LogisticRegression(C=c, max_iter=500),
                 )
                 lp[~tr] = clf.fit(x[tr], y[tr]).predict_log_proba(x[~tr])

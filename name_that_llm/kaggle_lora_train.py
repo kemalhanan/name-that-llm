@@ -5,6 +5,7 @@ The notebook copies ``name_that_llm/lora.py`` verbatim, so rebuild it after chan
     uv run python -m name_that_llm.kaggle_lora_train main --variant 4b   # or 8b
     uv run python -m name_that_llm.kaggle_lora_train main --mode full --variant 4b-step3a \
         --push-dir ../kaggle_push/step3a   # step 3: 4b-step3a, 4b-step3b, 4b-step3c
+    uv run python -m name_that_llm.kaggle_lora_train main --mode full --variant 14b-step4         --need-saved --push-dir ../kaggle_push/step4   # step 4; --need-saved after session 1
 
 On Kaggle (GPU T4, internet off) it needs three inputs: the competition data, the Open Pool
 dataset (crtproduction/name-that-llm-open-pool) and the variant's base model (see ``VARIANTS``).
@@ -192,6 +193,8 @@ for _key, _file, _s1_epochs in (("a", "pool_A", 1), ("b", "pool_B", 1), ("c", "p
         "pool_seed": 8,
         "n_per_label": 5744,
         "pool_sample": f"{_file}.parquet",
+        "pool_dataset": STEP3_DATASET,
+        "pool_step": "step3",
         "stage1": {"epochs": _s1_epochs, "lr_lora": 1e-4, "lr_head": 1e-3},
         "out": f"lora_out_4b_step3{_key}",
         "notebook": PROJ_ROOT / "notebooks" / f"kaggle_lora_train_4b_step3{_key}.ipynb",
@@ -216,6 +219,23 @@ VARIANTS["4b-step3d"] = {
     "end_token": "<|endoftext|>",
     "out": "lora_out_4b_step3d",
     "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_4b_step3d.ipynb",
+}
+
+# Step 4 of the same plan (section 22): the 14b-full recipe, one stage-1 pass over the capped
+# clean pool built by step4_pool.py (206,188 passages, at most 13,000 per label; ~1.1x the
+# 186,000 the old 14B saw, so about 34 GPU hours over four 11 h sessions), read from the private
+# dataset STEP4_DATASET. Judged by taking the old 14B's place in refitted V18 (section 20's rule).
+STEP4_DATASET = "muhammadkemalhanan/ntl-step4-pool"
+VARIANTS["14b-step4"] = {
+    **VARIANTS["14b-full"],
+    "pool_seed": 12,
+    "n_per_label": 13000,
+    "pool_sample": "pool_capped.parquet",
+    "pool_dataset": STEP4_DATASET,
+    "pool_step": "step4",
+    "stage1": {"epochs": 1, "lr_lora": 1e-4, "lr_head": 1e-3},  # 14b-full's, one pass
+    "out": "lora_out_14b_step4",
+    "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_14b_step4.ipynb",
 }
 
 # Starts one training process per GPU (what torchrun does, without its launcher, which needs
@@ -376,8 +396,9 @@ def build_ddp(
             )
             + (
                 f"* **Stage 1:** {v['stage1']['epochs']} epoch(s) on the fixed sample "
-                f"`{v['pool_sample']}` of `{STEP3_DATASET}` (built by "
-                f"`name_that_llm/step3_pool.py`, up to {v['n_per_label']:,} per model), "
+                f"`{v['pool_sample']}` of `{v['pool_dataset']}` (built by "
+                f"`name_that_llm/{v['pool_step']}_pool.py`, up to {v['n_per_label']:,} per "
+                "model), "
                 f"{parallel} with "
                 if v.get("pool_sample")
                 else f"* **Stage 1:** 1 epoch on up to {v['n_per_label']:,} match-weighted "
@@ -389,7 +410,7 @@ def build_ddp(
             "`oof_logits.parquet` for every training passage, `fold0..4/`, `stage1/`, and the "
             "full fit at the top of the folder.\n\n"
             + needs
-            + f"`{STEP3_DATASET if v.get('pool_sample') else 'crtproduction/name-that-llm-open-pool'}`"
+            + f"`{v.get('pool_dataset', 'crtproduction/name-that-llm-open-pool')}`"
             f" and `{v['source']}`.\n\n"
             "To switch between the timing run and the full run, change `MODE` in the next cell."
             + (
@@ -425,7 +446,7 @@ def build_ddp(
             "    assert comps, f'Attach the name-that-llm competition data; found {attached}'\n"
             + (
                 f"    pools = glob.glob('/kaggle/input/**/{v['pool_sample']}', recursive=True)\n"
-                f"    assert pools, f'Attach {STEP3_DATASET}; found {{attached}}'\n"
+                f"    assert pools, f'Attach {v['pool_dataset']}; found {{attached}}'\n"
                 if v.get("pool_sample")
                 else "    pools = glob.glob('/kaggle/input/**/ntl_open_pool.parquet', recursive=True)\n"
                 "    assert pools, f'Attach crtproduction/name-that-llm-open-pool; found {attached}'\n"
@@ -456,7 +477,8 @@ def build_ddp(
             "'../data/interim/tiny_qwen3'),\n"
             "                 out='../data/interim/lora_smoke_out_ddp')\n"
             + (
-                f"    paths['pool_sample_path'] = '../data/interim/step3/{v['pool_sample']}'\n"
+                f"    paths['pool_sample_path'] = "
+                f"'../data/interim/{v['pool_step']}/{v['pool_sample']}'\n"
                 if v.get("pool_sample")
                 else ""
             )
@@ -796,7 +818,9 @@ def main(
     print(f"wrote {path} (variant={variant}, MODE={mode!r}, tpu={tpu})")
     if push_dir:
         if not VARIANTS[variant].get("pool_sample"):
-            raise typer.BadParameter("--push-dir is for the step-3 variants only")
+            raise typer.BadParameter(
+                "--push-dir is for the fixed-pool (step 3 and 4) variants only"
+            )
         push_dir.mkdir(parents=True, exist_ok=True)
         nbf.write(nb, push_dir / path.name)
         slug = f"ntl-lora-{variant}"
@@ -811,7 +835,7 @@ def main(
             "enable_internet": False,
             "machine_shape": "NvidiaTeslaT4",
             "competition_sources": ["name-that-llm"],
-            "dataset_sources": [STEP3_DATASET],
+            "dataset_sources": [VARIANTS[variant]["pool_dataset"]],
             "model_sources": [VARIANTS[variant]["source"] + "/1"],
         }
         (push_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")

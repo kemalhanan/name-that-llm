@@ -34,6 +34,13 @@ on from it instead of starting over. ``unattended`` does those four steps in one
 safe to start again at any time; ``scripts/colab/`` starts it on a Colab runtime with no browser
 tab (push.py copies this working tree and the Kaggle credential there, ensure.sh starts or
 reports the run). Nothing is written to Google Drive.
+
+The fixed-pool variants (``4b-step3*``, ``14b-step4``) fetch their sample from its private dataset
+instead of the Open Pool. On one A100 the 14B trunk fits without ``split``, so ``run`` trains it in
+one process, in bf16::
+
+    uv run python -m name_that_llm.remote_train fetch 14b-step4
+    uv run python -m name_that_llm.remote_train run 14b-step4 --mode timing
 """
 
 import glob
@@ -106,6 +113,9 @@ def train_cfg(
         "clean_pool",
         "markbarney_repeat",
         "fit_centered_head",
+        "pooling",
+        "final_norm",
+        "end_token",
     ):
         if opt_k in v:
             cfg[opt_k] = v[opt_k]
@@ -195,14 +205,15 @@ def download_model(source: str) -> str:
 
 @app.command()
 def fetch(variant: str, root: Path = REMOTE_DIR):
-    """Download the competition data, the Open Pool and the variant's base model."""
+    """Download the competition data, the pool (the Open Pool, or the variant's fixed sample) and
+    the variant's base model."""
     import kagglehub
 
     root.mkdir(parents=True, exist_ok=True)
     v = VARIANTS[variant]
     found = {
         "comp": kagglehub.competition_download(COMPETITION),
-        "pool": kagglehub.dataset_download(POOL_DATASET),
+        "pool": kagglehub.dataset_download(v.get("pool_dataset", POOL_DATASET)),
         "model": download_model(v["source"]),
     }
     if v.get("markbarney"):
@@ -240,16 +251,23 @@ def run(
             "pool": str(PROJ_ROOT / "data/external/open_pool/ntl_open_pool.parquet"),
             "base_dir": base,
         }
+        if v.get("pool_sample"):
+            paths["pool_sample_path"] = str(
+                PROJ_ROOT / "data/interim" / v["pool_step"] / v["pool_sample"]
+            )
         mb_local = PROJ_ROOT / "data/external/markbarney_1k/passages.csv"
         if v.get("markbarney") and mb_local.exists():
             paths["markbarney_path"] = str(mb_local)
         n_proc = gpus or 2
     else:
         found = json.loads((root / "inputs.json").read_text())
-        pools = glob.glob(f"{found['pool']}/**/ntl_open_pool.parquet", recursive=True)
-        assert pools, f"no ntl_open_pool.parquet under {found['pool']}"
+        pool_file = v.get("pool_sample", "ntl_open_pool.parquet")
+        pools = glob.glob(f"{found['pool']}/**/{pool_file}", recursive=True)
+        assert pools, f"no {pool_file} under {found['pool']}"
         base = find_base(found["model"], v["base"])
         paths = {"comp": found["comp"], "pool": pools[0], "base_dir": base}
+        if v.get("pool_sample"):  # a fixed sample (step 3 and 4): trained on as it is
+            paths["pool_sample_path"] = pools[0]
         if found.get("markbarney"):
             mbs = glob.glob(f"{found['markbarney']}/**/passages.csv", recursive=True)
             if mbs:

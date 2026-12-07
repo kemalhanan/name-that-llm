@@ -12,6 +12,10 @@
    "log_loss": [
     1.1396,
     1.134
+   ],
+   "calibrated_log_loss": [
+    1.0466,
+    1.0446
    ]
   },
   "b": {
@@ -23,6 +27,14 @@
    ],
    "log_loss": [
     1.8191
+   ],
+   "calibrated_log_loss": [
+    1.0825
+   ],
+   "calibrated_log_loss_change": 0.0379,
+   "cll_ci95": [
+    0.0189,
+    0.0534
    ],
    "gain": -0.013,
    "ci95": [
@@ -41,6 +53,14 @@
    "log_loss": [
     1.089
    ],
+   "calibrated_log_loss": [
+    1.0539
+   ],
+   "calibrated_log_loss_change": 0.0093,
+   "cll_ci95": [
+    0.0022,
+    0.0166
+   ],
    "gain": -0.0067,
    "ci95": [
     -0.0146,
@@ -57,6 +77,14 @@
    ],
    "log_loss": [
     1.0774
+   ],
+   "calibrated_log_loss": [
+    1.0424
+   ],
+   "calibrated_log_loss_change": -0.0022,
+   "cll_ci95": [
+    -0.0075,
+    0.0033
    ],
    "gain": -0.0011,
    "ci95": [
@@ -75,6 +103,14 @@
    "log_loss": [
     1.1701
    ],
+   "calibrated_log_loss": [
+    1.0458
+   ],
+   "calibrated_log_loss_change": 0.0013,
+   "cll_ci95": [
+    -0.0007,
+    0.0033
+   ],
    "gain": 0.0007,
    "ci95": [
     -0.0046,
@@ -88,11 +124,11 @@
  "pass_mark": 0.006606146944242398,
  "2g": {
   "stage1_head_alone": 0.5708,
-  "logreg C=0.001": 0.5278,
-  "added to the plain run, C=0.001": -0.0004,
-  "logreg C=0.01": 0.5175,
-  "added to the plain run, C=0.01": 0.0026,
-  "logreg C=0.1": 0.4953,
-  "added to the plain run, C=0.1": -0.0
+  "logreg C=0.001": 0.5657,
+  "added to the plain run, C=0.001": 0.0052,
+  "logreg C=0.01": 0.5453,
+  "added to the plain run, C=0.01": 0.0063,
+  "logreg C=0.1": 0.5408,
+  "added to the plain run, C=0.1": 0.0007
  }
 }

@@ -10,7 +10,13 @@ notebook's working folder, so it imports ``lora`` as a sibling module there.
 * Stage 2: from the stage-1 weights, once per fold leaving that fold out (its held-out logits make
   ``oof_logits.parquet``), then once on all of train.csv.
 * A batch whose fp16 loss is not finite on any GPU is skipped on all of them, so no GPU waits
-  forever for another one's gradients.
+  forever for another one's gradients. The log's ``skipped`` counts these batches and also the steps
+  the GradScaler drops itself (finite loss, inf/NaN gradients, so the scale is lowered and the
+  optimizer step does not happen); ``scaler_skipped`` is the second kind alone. Before 7 December
+  only the first kind was counted (section 18 of references/2026-12-02-top10-zero-budget-plan.md).
+  The scheduler still steps on a skipped batch, so the schedule stays tied to the step count; that
+  is why PyTorch warns that ``lr_scheduler.step()`` ran before ``optimizer.step()`` when the very
+  first step is dropped at the scaler's starting scale.
 * Without a GPU it runs on CPU with the gloo backend (the local smoke test).
 * With ``"save_every_min"`` in cfg.json (remote_train.py sets it), a run can resume after the
   machine goes away: stage 1 saves its weights, optimizer and position every that many minutes
@@ -357,7 +363,7 @@ def train_stage_ddp(
     # the steps after the first few (and, on XLA, after most compiling) give the steady s/step
     warm_steps = min(20, total // 2)
 
-    step, skipped, resumed_at = 0, 0, 0
+    step, skipped, scaler_skipped, resumed_at = 0, 0, 0, 0
     if resume and os.path.exists(resume):
         st = torch.load(resume, map_location="cpu", weights_only=False)
         model.load_state_dict({k: v.to(device) for k, v in st["model"].items()}, strict=False)
@@ -367,6 +373,7 @@ def train_stage_ddp(
             scaler.load_state_dict(st["scaler"])
         rng.bit_generator.state = st["epoch_rng"]
         step, skipped, resumed_at = st["epoch_first_step"], st["skipped"], st["step"]
+        scaler_skipped = st.get("scaler_skipped", 0)  # absent in saves made before 7 December
         log0(f"resuming at step {resumed_at}/{total} from {resume}")
         del st
 
@@ -382,6 +389,7 @@ def train_stage_ddp(
                 "epoch_first_step": epoch_first_step,
                 "step": step,
                 "skipped": skipped,
+                "scaler_skipped": scaler_skipped,
             },
             tmp,
         )
@@ -475,8 +483,14 @@ def train_stage_ddp(
                 else:
                     scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(lora + rest, 1.0)
+                    scale = scaler.get_scale() if scaler.is_enabled() else 0.0
                     scaler.step(opt)
                     scaler.update()
+                    # the scaler lowers its scale exactly when it found inf/NaN gradients and
+                    # skipped opt.step(); DDP has averaged the gradients, so all ranks agree
+                    if scaler.is_enabled() and scaler.get_scale() < scale:
+                        skipped += 1
+                        scaler_skipped += 1
                     if pull:
                         with torch.no_grad():
                             for p, p0 in anchors:
@@ -510,7 +524,8 @@ def train_stage_ddp(
                 log0(
                     f"step {step}/{total} loss {mean:.4f} "
                     f"{el / done:.2f}s/step (last {recent:.2f}), "
-                    f"~{el / done * (total - step) / 60:.0f} min left, skipped {skipped}{extra}"
+                    f"~{el / done * (total - step) / 60:.0f} min left, skipped {skipped} "
+                    f"(scaler {scaler_skipped}){extra}"
                 )
                 run_loss = torch.zeros((), device=device) if xla else 0.0
                 run_n = 0
@@ -519,7 +534,12 @@ def train_stage_ddp(
     global RATE
     if step > resumed_at:
         RATE = (t_end - t0) / (step - resumed_at)
-    out = {"steps": total, "skipped": skipped, "seconds": t_end - t0}
+    out = {
+        "steps": total,
+        "skipped": skipped,
+        "scaler_skipped": scaler_skipped,
+        "seconds": t_end - t0,
+    }
     if resumed_at:
         out["resumed_at"] = resumed_at
     if t_warm is not None and total > warm_steps:

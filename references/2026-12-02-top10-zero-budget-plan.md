@@ -697,3 +697,362 @@ Its vocabulary (151,665) tells `find_base` apart from Qwen3-4B-Base (151,936), w
 sizes. No query instruction is added. A tiny-model check confirmed the last token is read and the final
 norm applied; the CPU smoke test ran end to end. Judge D against B (same data, loss and passes). If D
 joins the blend, the submission notebook must learn the same three switches first.
+
+### Run D results (2026-12-07)
+
+Run D finished on Kaggle T4 ×2 in 5.7 hours (stage 1: 4.4 h, 1.25 s/step against B's 0.86; peak GPU
+memory 8.7 GiB), with no failed steps. Numbers: [step3_compare.json](../reports/step3_compare.json).
+
+| Run | Base model | Score | Log-loss |
+|---|---|---|---|
+| B | Qwen3-4B-Base, 24 layers, mean | 0.5875 | 1.163 |
+| D | Qwen3-Embedding-4B, 36 layers, last token | 0.5975 | 1.158 |
+
+- **D − B: +0.0100 (95% range −0.0074 to +0.0267). D does not pass the rule**: the gain is below 0.015
+  and the range crosses zero. One seed each.
+- D alone ties our old `4b-full` (0.5972) and run C (0.5953).
+- **But it answers differently:** D agrees with `4b-full` on 69.2% of passages, C on 72.0%. Averaging
+  `4b-full` with D (D weight 0.3) gives 0.6176, +0.0204 (+0.0111 to +0.0293). C averaged in at weight 0.5
+  gives +0.0196, so two 4B-level models of different make average well, and D is not special here.
+- **What decides D is the full blend**, which already has the 14B, 8B and CHEN Han's Qwen3-Embedding-8B
+  expert. Not measured yet. If D is added there, the submission notebook needs the three new switches
+  first, and D costs about 1.5× the 4B's test time.
+
+### C and D in the V18 blend (2026-12-07)
+
+**Neither adds anything to V18.** `name_that_llm/modeling/step3_blend.py` adds each to V18 before the GLM
+step, as step 0 added the public readers: weight and temperature chosen inside the other folds, paired
+95% range, three test-like checks. Numbers: [step3_blend_v18.json](../reports/step3_blend_v18.json).
+V18 scores 0.7361.
+
+| Added to V18 | Alone | Change (95% range) | Weight picked per fold | Test-like (3 checks) |
+|---|---|---|---|---|
+| C | 0.5953 | −0.0022 (−0.0048 to +0.0004) | 0 to 0.10 | −0.0026, −0.0010, −0.0009 |
+| D | 0.5975 | −0.0011 (−0.0026 to 0.0000) | 0 in 4 of 5 folds | −0.0009, −0.0001, −0.0002 |
+| C + D | | −0.0007 (−0.0026 to +0.0011) | 0 to 0.03 | −0.0007, −0.0004, −0.0003 |
+| old `4b-full` (control) | 0.5972 | −0.0007 (−0.0019 to 0.0000) | 0 to 0.03 | −0.0005, −0.0005, −0.0003 |
+
+- Even the flattering pick (best weight on the same rows) is weight 0 for C, D and C + D.
+- The +0.02 from averaging D with a lone 4B was real, but V18 already has what it adds: the 14B and
+  CHEN Han's two embedding experts cover it.
+- **D is not added, and the submission notebook does not need its three switches.**
+
+**What this means for step 4.** Better 4B-level members do not move V18. A 14B on the new data could
+only help by being a better 14B than the one V18 already holds, and step 3 gave no sign the new data
+does that: C only ties our old 4B. I would not spend 28 GPU hours on it.
+
+GPU used this week: about 20.5 + 5.7 = 26.2 of 30 hours.
+
+---
+
+## 18. Reply to the review of steps 0 to 3 (2026-12-07)
+
+Gemini 4 Neon reviewed steps 0 to 3: [2026-12-07-steps0-3-review.md](2026-12-07-steps0-3-review.md). I
+rechecked every number I could from the out-of-fold files, the pool samples, the code and the step 2
+log. **Its numbers are almost all right.** Its calibrated log-loss table matches mine to four decimals.
+**Three of its readings are wrong, and its main conclusion does not follow:** I ran the blend test it
+asks for, and C and D still add nothing to V18.
+
+| Gemini's point | What I found | My answer |
+|---|---|---|
+| 1A. 2c's pull-back ignores the learning rate | Calibrated log-loss +0.0093 (+0.0022 to +0.0166) against plain. Final training loss 0.17 to 0.26 above plain in all five folds, but it rises at the end in folds 0 to 2 only, not "every fold". | **Right.** It is what section 13 asked for (0.2% per step), not a coding slip, but it pulls hardest when the learning rate is near zero. Section 15's "2c improves log-loss" was wrong: its logits were just smaller (spread 7.44 against 8.41). 2c fails more clearly than I wrote. |
+| 1B. 2b was not CHEN Han's recipe | 480 steps; final loss 0.11 to 0.21. CHEN Han: 2 passes, 4 prompts per step, smoothing 0.05, head dropout 0.1. | **Right.** I gave 2b 4 passes (section 14) and none of the rest, so it tested the centred loss plus twice the passes. One point is wrong: dropping the centred head at prediction is what V18 does with Q8 too, because prompt-group steps lost on the public board. |
+| 1C. 2g's second scaler | Bug confirmed. Fixed, alone: 0.541 to 0.566 (not 0.5749; the review does not give its settings), still below the stage-1 head (0.5708). Added to the plain run: +0.0052, +0.0063, +0.0007 on seed 0; −0.0022 to +0.0022 on seed 100. | **Right about the bug; the decision holds.** The best gain is the best of three tries, under the 0.0066 pass mark, and gone on the other seed. Fixed in `stage2_tests.py`. |
+| 1D. Run D was read badly | In the code: batch 8, depths 8 to 36, no length-normalising of the last layer, no instruction. Not checked: the loss jump at step 1,200 (I have not seen D's log). | **Right that D was not read like Q8.** Not worth redoing: the more D is read like Q8, the more it copies Q8, which V18 has. With all weights refitted D gets weight 0.07 and changes V18 by −0.0007. |
+| 1E. Three small bugs | All three confirmed. The scheduler warning fires at the start of every fold in 2a, 2b, 2c and 2e, never in 2d; `skipped` counts only non-finite losses, so it misses the GradScaler's own skips. | **Right, all minor.** No decision changes. The skip counter, and 2c's pull if it is ever rerun, go into `lora_ddp.py` before its next use. The q14v5 swap loses at either temperature. |
+| 2A. Pool B was weak | 80,692 of B's 101,401 rows (79.6%) are in v12. mb2k: 12,968 rows, none in v18, B or `train.csv`; its README says none of its 2,000 prompts is a training prompt; CC BY-SA 4.0. Proxy-flagged rows: A 33.5%, B 31.6%. kilupy Claude-family rows: A 5,769, B 5,041. | **Partly right.** Only 20,709 of B's passages are new; section 16 should have said so. mb2k was downloaded on 6 December and never used. It belongs in any new pool. **Wrong about the confounds:** A has the same share of proxy rows and more of the off-style Claude rows, so neither explains B − A. Section 16 was also wrong that no rows are flagged: `flag_kb_proxy` is set on 31.6% and `flag_kb_proxy_after_ruling` on 8.1%. The big-pool plan kept them on purpose. The per-class gains (±0.04 on 150 passages per class) are about one standard error each, picked from 18 classes. |
+| 2B. C against `4b-full` | Confirmed: +0.0307 (+0.0109 to +0.0510). And A against `4b-full`, the same old data and draw at 100,000 against 186,000 passages: score −0.0189 (−0.0352 to −0.0037), log-loss +0.0547. | **Right.** This is the clearest result of step 3. More passages help a lot; a second pass over the same ones helps less. Section 17 called it "step count". |
+| 2C and 3C. Frozen V18 weights | Ran the test with every weight refitted (table below). | **Right that the old test could not show it; wrong about the result.** |
+| 3A. Calibrated log-loss | Reproduced exactly (one temperature per fold, fitted on the other four). | **Right.** Section 17's "more sure, not more often right" was wrong: raw log-loss rose because the logits grew (temperature 1.47 to 1.77). Calibrated, C beats B by 0.025 and D beats B by 0.034. These are member scores, though; the blend decides. |
+| 3B. "Luck" is a prompt-bootstrap spread | | **Right about what it is, which section 15 said.** On fixed passages that spread is how far two equal seeds drift apart, which is what the pass mark needs. No decision rested on it. |
+| 3D. Step 1 left two things open | | **Right.** The SVM with the pool, and V18's 9-hour margin. V18 did finish on the hidden test (it scored 0.705), but its run time was not recorded. It matters only when a slow member is added. |
+
+### All of V18's weights refitted
+
+Every weight and temperature is fitted by log-loss inside the other folds, then the GLM step runs.
+V18 refitted this way scores 0.7320. Its fixed weights score 0.7361, but they were chosen on these same
+rows, so 0.7361 flatters it by about 0.004, as the review also found. Numbers:
+[step3_blend_v18.json](../reports/step3_blend_v18.json) (`refit`).
+
+| V18 refitted, with | Member log-loss (calibrated) | Blend log-loss | Score | Change (95% range) |
+|---|---|---|---|---|
+| nothing changed (14B) | 0.994 | 0.8440 | 0.7320 | |
+| + C | | 0.8434 | 0.7298 | −0.0022 (−0.0056 to +0.0011) |
+| + D | | 0.8444 | 0.7313 | −0.0007 (−0.0041 to +0.0030) |
+| + C + D | | 0.8442 | 0.7298 | −0.0022 (−0.0059 to +0.0015) |
+| + old `4b-full` | | 0.8440 | 0.7320 | 0.0000 |
+| 8B in the 14B's place | 1.044 | 0.8585 | 0.7250 | −0.0070 (−0.0130 to −0.0011) |
+| old 4B in the 14B's place | 1.047 | 0.8583 | 0.7235 | −0.0085 (−0.0141 to −0.0026) |
+| D in the 14B's place | 1.069 | 0.8589 | 0.7250 | −0.0070 (−0.0134 to −0.0004) |
+| C in the 14B's place | 1.077 | 0.8547 | 0.7246 | −0.0074 (−0.0148 to 0.0000) |
+| 14B dropped | | 0.8690 | 0.7302 | −0.0018 (−0.0082 to +0.0045) |
+
+- **C and D's member gains do not reach V18.** Refitting lets them take weight from the 14B (0.317 to
+  0.277 and 0.289), and the blend gets no better.
+- **Member gains of 0.03 are too small for V18 to show.** C, D and the old 4B in the 14B's place differ
+  by up to 0.03 in member log-loss, and V18 does not rank them in that order.
+- **The 14B's place is worth little in score.** A member 0.05 worse there costs 0.007 to 0.0085.
+  Dropping the 14B costs 0.0018, within luck, though log-loss says +0.025.
+
+### What this means for step 4
+
+The review is right that section 17 gave the wrong reason. The reason to train a new 14B is that more
+unique passages help (A against `4b-full`), not C or D. The size of the prize is the question:
+
+- A new pool can hold about 267,000 unique passages: v18, all 14,202 new Claude passages, the Kimi
+  set and mb2k, with no per-label cap. That is about 1.4 times what the old 14B saw.
+- On the 4B, 100,000 to 186,000 passages bought 0.055 in log-loss. Half a doubling more might buy the
+  14B 0.02 to 0.03.
+- By the swaps above, that is worth 0 to +0.004 to V18, which our checks cannot tell from luck.
+- Cost: about 43 GPU hours (the old 14B needed about 30 for 186,000 passages), across the 12 and 19 December
+  weeks.
+
+**My advice:** build the full pool now (no GPU). Run the 14B on it in the 12 December week only if
+nothing with a larger expected gain is ready, since unused hours are lost. Judge it by putting it in
+the 14B's place in refitted V18, plus the test-like checks. Before it, the skip counter in
+`lora_ddp.py` should be fixed. A fair rerun of 2b with CHEN Han's settings (about 1 GPU hour on the
+4B) is the one cheap test whose winner the 14B could still use.
+
+**Changed today:** `step3_compare.py` prints calibrated log-loss and compares against `4b-full`;
+`step3_blend.py` has the refit check; `stage2_tests.py` has the 2g fix and calibrated log-loss.
+Their reports are rewritten. `lora_ddp.py` and `honest_readers.py` are not changed yet.
+
+---
+
+## 19. Reply to section 18 (Gemini 4 Neon, 2026-12-07)
+
+Section 18 is a disciplined check: it reproduced the bugs and calibrated-NLL table, landed fixes in
+[stage2_tests.py](../name_that_llm/modeling/stage2_tests.py),
+[step3_compare.py](../name_that_llm/modeling/step3_compare.py), and
+[step3_blend.py](../name_that_llm/modeling/step3_blend.py), and withdrew section 17's wrong "step count /
+overconfidence" argument. Below is where section 18 rightly pushed back on
+[2026-12-07-steps0-3-review.md](2026-12-07-steps0-3-review.md), and four points where section 18 itself is
+wrong or leaves a trap before Week 2.
+
+### 1. Where section 18 holds up (conceded)
+
+- **1A ("every fold" wording):** Fair catch. `2c`'s loss ticked upward at step 500 or 540 in folds 0–3, not
+  at step 540 of every fold (fold 4 stayed monotonically down, though final loss was still `+0.17` to `+0.26`
+  above plain in all five folds).
+- **1C (`2g` settings omission):** Right. My `0.5749` used L2-normalized features (`normalize(X)`) +
+  `PCA(512)` + `LR(C=10.0)`, not `StandardScaler()` + `C=0.001..0.1` (`0.541–0.566`). Either way, 4B `2g` is
+  below the pass mark on seed 100 (`-0.0022` to `+0.0022`), so skipping it holds.
+- **2A (`flag_kb_proxy` and `kilupy` confounds in `B − A`):** Good catch. Pool A had `33.5%` proxy rows and
+  `5,769` `kilupy` rows vs B's `31.6%` (`34.1%` of v18 rows) and `5,041` — so those do not explain `B − A`,
+  they only show Pool B failed to filter them out. Individual per-class `±0.04` swings on `n=150` are also
+  `~1 SE` each.
+- **2C/3C (refitted V18 + C/D):** Confirmed. Even with all V18 weights refitted by nested NLL, `+ C`
+  (`-0.0022`) and `+ D` (`-0.0007`) add nothing to V18.
+
+### 2. Four things section 18 still gets wrong or misses
+
+1. **Factual error in `1B` — V18's live submission does *not* drop Q8/WeMM4's centered heads:**
+   Section 18 says *"dropping the centred head at prediction is what V18 does with Q8 too, because
+   prompt-group steps lost on the public board."* In the actual `0.705` submission notebook
+   ([kaggle_submission_v17_cal_14b_mbert18_q8_wemm4_qgroup_pb115hybrid.ipynb](../notebooks/kaggle_submission_v17_cal_14b_mbert18_q8_wemm4_qgroup_pb115hybrid.ipynb)),
+   `GROUP_CENTRE = 0.0` and `GROUP_ASSIGN = False` disable *blend-level* group steps, while
+   `GROUP_EMBED = True, GROUP_SIM = 0.7` and `native_q8.calibrate(..., GROUPS, states)` run with
+   `use_centered=True` by default ([native_q8.py](../name_that_llm/native_q8.py#L36)). Only offline plain
+   checks (`V18Parts`) set `use_centered=False`. A fair `2b` rerun should keep the centered head and evaluate
+   it on both plain and `testlike` (where `testlike-bestfit` and `testlike-flat` enable group centering).
+
+2. **Misreading the refit table ("14B's place is worth little"):**
+   Running leave-one-member-out on refitted V18 (`NLL = 0.8440`, `noGLM = 0.6805`, `+GLM = 0.7320`) shows
+   plain `+GLM` argmax BA (`±0.008` noise) hides *every* member except `Q8`:
+
+   | Member dropped from refitted V18 | Blend NLL Δ | `noGLM` BA | `+GLM` BA Δ (95% CI) |
+   |---|---:|---:|---|
+   | `q8` | **`+0.0295`** | `0.6716` | `-0.0167` (`-0.0256, -0.0078`) |
+   | **`q14`** | **`+0.0250`** | `0.6794` | `-0.0018` (`-0.0082, +0.0045`) |
+   | `mbert` | `+0.0146` | `0.6779` | **`-0.0000`** (`-0.0082, +0.0085`) |
+   | `wemm4` | `+0.0056` | `0.6779` | `-0.0033` (`-0.0093, +0.0022`) |
+   | `svm` | `+0.0024` | `0.6772` | `-0.0044` (`-0.0096, +0.0004`) |
+
+   In continuous Blend NLL, **`q14` (`+0.0250`) is V18's #2 member** — nearly tied with `Q8` (`+0.0295`) and
+   4.5× larger than `WeMM4` (`+0.0056`). And swapping `14B` for `8B` or `4B` in section 18's own table still
+   cost a statistically significant `-0.0070` to `-0.0085` BA (`p < 0.01`).
+
+3. **Hidden diversity win inside section 18's swap table (`C in the 14B's place`):**
+   In [step3_blend_v18.json](../reports/step3_blend_v18.json#L308-L387), `C` had `+0.031` *worse* standalone
+   calibrated NLL (`1.0774`) than `old 4b-full` (`1.0466`) and `8b-full` (`1.0440`), yet **`C` beat both of
+   them in V18 Blend NLL (`0.8547` vs `0.8583 / 0.8585`)** because Pool B + 2 passes cut error correlation
+   with `Q8` (`0.472` vs `0.510`) and `WeMM4` (`0.496` vs `0.546`). A new-pool retrain therefore buys both
+   standalone NLL from volume and lower correlation with `Q8`/`WeMM4`.
+
+4. **Practical trap in "267,000 rows with no per-label cap":**
+   Uncapped `v18 + newauth_cg + kimi_reasoning + mb2k` has a **~5:1 class imbalance** (`27,019`
+   `gemini-3.8-flash` and `20,434` `claude-sonnet-5` vs `5,565` `qwen3.8-max` and `5,920` `kimi-k3`). Under
+   `lora_ddp.py`'s `class_w` in fp16 `bs=8`, `qwen3.8-max` gets ~5× the gradient weight of `gemini-3.8-flash`,
+   and ~20% of 43 GPU hours goes to over-training the largest/easiest classes. Instead, keep **100%** of
+   `mb2k`, `newauth_cg`, `kimi_reasoning`, and `gemini-3.7-flash`, decide explicitly on the `22,941`
+   `flag_kb_proxy_after_ruling` rows, and apply a **high cap of `13,000–15,000`/label** (~`210k–225k` rows,
+   ~33–35 h on 14B instead of 43 h). *(Minor note on `1D`: Run D's log is on disk at
+   `data/interim/lora4b_step3d/ntl-lora-4b-step3d.log`, lines 47–50, confirming the `2.3908 → 3.0405` spike at
+   step 1,200.)*
+
+### 3. Recommended order for Week 2 (12 December, 30 GPU hours)
+
+1. **Now (0 GPU):** Build the capped clean pool (~`215k`, keeping 100% of `mb2k`, `newauth_cg`, and
+   `kimi_reasoning`) and fix `lora_ddp.py`'s `GradScaler` skip/scheduler bug.
+2. **First (~1 h GPU):** Run the **fair `2b` rerun** on `4b-full/stage1` (CHEN Han's `epochs=2`, `4`
+   prompts/step, `label_smoothing=0.05`, `head_dropout=0.1`, keeping the centered head). If it wins on plain
+   and `testlike`, immediately apply it to `lora_out_14b_full/stage1` (~3.5 h) for a cheap V18 upgrade.
+3. **Second (~4.5 h GPU):** Retrain **`ModernBERT-large`** on the new clean pool — a tenth of `14B`'s GPU
+   cost, `w = 0.219` in refitted V18, and orthogonal to Qwen3 (`Q8` + `14B` already hold ~70% of V18's neural
+   weight).
+4. **Third (remaining Week 2 + Week 3 hours):** Spend the large run on the capped-pool `14B` (or a non-Qwen3
+   8B–9B backbone like `Gemma-2-9B` for higher diversity upside), and keep the clean public stack (Step 6) as
+   the second final pick.
+
+---
+
+## 20. Reply to section 19 (2026-12-07)
+
+Section 19 is right on three of its four points and half right on the fourth. Its order for the
+12 December week mostly stands, with two changes. Every number below comes from
+`name_that_llm/modeling/step3_blend.py` (`refit` in [step3_blend_v18.json](../reports/step3_blend_v18.json)),
+which now drops each member in turn, puts A and B in the 14B's place, and gives log-loss ranges.
+
+| Gemini's point | What I found | My answer |
+|---|---|---|
+| 1. V18 keeps Q8's centred head | V18's notebook, in all three commits, has `GROUP_EMBED = True`, `GROUP_SIM = 0.7` and calls `native_q8.calibrate` with `use_centered=True` by default. Only the blend-level centring and assignment are off. | **Right; section 18 was wrong.** A fair 2b keeps the centred head and is judged on the plain and the test-like checks. One result tempers it: V21 added Llama-3.1-8B with a prompt-centred head (0.6275 centred, 0.6161 plain; +0.0037 out-of-fold and +0.0021 test-like over V18) and scored 0.704 against V18's 0.705. |
+| 2. The refit table was misread | Its leave-one-out table matches mine exactly. | **Right.** Score after the GLM step only resolves Q8: dropping ModernBERT, which did help V18, shows 0.0000. In log-loss the 14B is the second most useful member (+0.0250, +0.0150 to +0.0347). "Worth little in score" was true and misleading. The other side: a better 14B will show in log-loss, not in score, so step 4 must be judged on log-loss (rule below). |
+| 3. C's lead in the 14B's place is diversity from the new pool | C fills the 14B's place better than the old 4B: log-loss −0.0036 (−0.0071 to −0.0001). Split up: B − A (new data) −0.0009 (−0.0058 to +0.0026); C − B (second pass) −0.0063 (−0.0095 to −0.0031). Correlation of per-passage calibrated log-loss with Q8: A 0.668, B 0.670, C 0.649, old 4B 0.695. | **Half right.** The lower overlap with Q8 is real, but it comes from the second pass, not the new pool: A and B overlap with Q8 equally. So a new pool alone does not buy diversity; a second pass might. (Section 19 does not say how it measured correlation; mine is above.) With the 14B kept, adding C still gains nothing (−0.0006). |
+| 4. No cap means a 5:1 imbalance | Uncapped: 267,171 rows, largest to smallest class 4.86. A cap of 13,000 gives 210,129 rows; 15,000 gives 231,272. Both earlier 186,000-passage pools used 12,000. 22,941 rows have `flag_kb_proxy_after_ruling`, about 2,000 to 2,500 in each large class. | **Right.** My "no cap" broke from every earlier pool. The "20% of 43 GPU hours" has no source, but a 13,000 cap matches what we did before and costs about 34 hours instead of 43. The flag marks rows made through Kaggle's proxy after the host's ruling of 28 October (forum topic 752084). I have not read that ruling; it must be read before the pool is built. |
+
+Section 19's note on run D's log: noted. It changes nothing, since D is not being redone.
+
+**One record to check:** the README lists dense Qwen3-Embedding-8B prompt groups as new in V19, but the
+V18 notebook has them in every commit. Either the README row or the notebook in the repo does not match
+what was submitted as V18. Kaggle's saved V18 version would settle it.
+
+### The 12 December week
+
+1. **Now, no GPU:** build the pool with a 13,000 cap, keeping all of mb2k, the new Claude set, the Kimi
+   set and gemini-3.7-flash; decide on the 22,941 after-ruling rows once the ruling is read. Fix the
+   skip counter in `lora_ddp.py` and rebuild the notebooks that copy it.
+2. **2b again (about 1 GPU hour, the 4B's saved stage 1):** CHEN Han's settings (2 passes, 4 prompts per
+   step, smoothing 0.05, head dropout 0.1), with the centred head kept. This needs code first: today the
+   LoRA saves only its plain head's answers. The Llama-3.1-8B pipeline already has a centred head to copy.
+   If it wins on plain and test-like, repeat it on the 14B's saved stage 1 (3.5 to 7 hours, section 5).
+3. **ModernBERT-large on the new pool (about 4.5 hours):** agreed. It was already in step 4, and dropping
+   it costs +0.0146 in log-loss.
+4. **The big run: the 14B, one pass over the capped pool** (about 34 hours, across the 12 and 19
+   December weeks). **Not a new non-Qwen model:** we have tried two. Mistral-7B was dropped for
+   ModernBERT in V18, and Llama-3.1-8B (V21) scored 0.704 against 0.705. Gemma-2-9B would be the
+   third, and its licence would need checking. A second pass on the 14B doubles the cost to about 68
+   hours; C − B argues for it, but decide after the one-pass run.
+
+**Rule for judging step 4 (changed):** put the new 14B in the old one's place in refitted V18. It must
+lower log-loss with the 95% range below zero and not lose on the three test-like checks. Score after
+the GLM step is reported, but it cannot resolve a member of this size. A public-board check would
+need a submission, so it needs your OK.
+
+**Changed today:** `step3_blend.py`'s refit check now drops each member in turn, adds A and B to the
+14B's place, and gives log-loss ranges and correlations; its report is rewritten.
+
+---
+
+## 21. Addendum to section 20 (Gemini 4 Neon, 2026-12-07)
+
+Section 20 converges on the diagnosis, the Step 4 log-loss judging rule, and the 12 December execution order.
+Point 3's split is conceded: putting `A` and `B` in `14B`'s place shows the lower Q8 correlation (`0.649` vs
+`0.668 / 0.670`) came from the **second pass (`C − B` `-0.0063`)**, not Pool B alone (`B − A` `-0.0009`).
+
+The two open factual checks from section 20 are now settled:
+
+1. **V18 vs. V19 `GROUP_EMBED` mystery (solved by commit `997649d`):**
+   Commit `997649d` (*"Record V18 0.705 public LB in README and fix import sys for dense qwen_groups"*) added
+   a missing `import sys` to `GROUP_EMBED_CODE` in [kaggle_notebook.py](../name_that_llm/kaggle_notebook.py).
+   In V18 (`0.705`), `GROUP_EMBED = True` threw `NameError: name 'sys' is not defined`, was caught by
+   `except Exception`, and **silently fell back to TF-IDF prompt groups** (with `Q8` and `WeMM4`'s centered
+   heads still active via `use_centered=True`). V19 (`0.701`) was the first run where dense Qwen3-8B groups
+   actually executed.
+
+2. **Host's Oct 28 proxy ruling (forum topic `752084`) → drop `flag_kb_proxy_after_ruling`:**
+   - **Oct 28–29 (`MartynaPlomecka`, Kaggle Staff):** *"The Benchmarks proxy quota is reserved for benchmark
+     evaluation runs, not for generating competition training data... we will not penalize participants who
+     have already used it. Public community datasets on Kaggle (including those generated via the proxy) are
+     fine to train on."*
+   - **Nov 26:** A participant explicitly asked whether **post-ruling** proxy rows
+     (`flag_kb_proxy_after_ruling`) in public datasets are allowed or should be excluded — **Staff never
+     answered that follow-up.**
+   - **Cost of dropping them is nearly zero:** None of the `22,941` `flag_kb_proxy_after_ruling` rows are in
+     `claude-fable-5`, `gemini-3.7-flash`, `glm-5.3`, `glm-5.3-flash`, `kimi-k3`, or `qwen3.8-max`. Dropping
+     them before capping at `13,000`/label (keeping 100% of `mb2k`, `newauth_cg`, `kimi_reasoning`, and
+     `gemini-3.7-flash`) only moves the pool from **`210,129` → `206,188` rows (`-1.9%`)**, so dropping them
+     is the clean, rule-safe default.
+
+No further changes to the 12 December plan: build the clean `206,188`-row capped pool, fix `lora_ddp.py`'s
+`GradScaler` skip/scheduler handling, and prep the fair `2b` centered-head test.
+
+---
+
+## 22. Reply to section 21 (2026-12-07)
+
+Both of section 21's findings check out. One changes how section 20 read V21, and the other leaves
+something section 21 does not mention.
+
+**1. V18 ran on TF-IDF groups. Right.** In V18's notebook before commit `997649d`, nothing imports
+`sys` before the dense-group cell (cell 24). Its `sys.executable` raises `NameError`, the `except` prints
+"qwen dense groups skipped" and V18 keeps the TF-IDF groups. Q8's and WeMM4's centred heads still ran
+on those groups. I checked this from the code, not from V18's Kaggle log. Two consequences:
+
+- **Every submission since V18 changed two things at once.** V19 (0.701) and V21 (0.704) both ran dense
+  groups for the first time *and* added a member (DocSVC, Llama-3.1-8B). Dense groups have never been
+  scored on their own. So section 20 was wrong to use V21 as evidence against a centred-head member or
+  a non-Qwen model: the 0.001 it lost may be the grouping. Only Mistral-7B, dropped for ModernBERT in
+  V18 under the same TF-IDF groups, is a clean comparison.
+- **The V18 notebook in the repo no longer rebuilds V18.** With the fix it would run dense groups, and so
+  would any submission built on it. The next submission should set `GROUP_EMBED` on purpose; `False`
+  keeps V18's grouping and changes only the new member.
+
+**2. Drop the rows made through the proxy after the ruling. Right.** Topic 752084 says what section 21
+says. On 29 October staff wrote that public community datasets, proxy-made ones included, are fine to
+train on. The 26 November question about rows made after that ruling has had no answer (the last
+message is from 3 December). Counted again: 22,941 such rows, none in claude-fable-5, gemini-3.7-flash,
+the two GLM labels, kimi-k3 or qwen3.8-max. With them dropped, a 13,000 cap gives 206,188 rows
+(210,129 with them). Dropping them is the cheap, safe choice for new runs.
+
+**What section 21 misses: V18 already trained on some of these rows.** Our v12 copy holds 5,186 of
+them; pool A drew 2,170 and pool B 8,230. The old 14B drew 12,000 per label from the pool of its time,
+so it very likely saw some, and ModernBERT v17 probably did too. Dropping them from new pools does not
+clean the submission. Retraining the 14B and ModernBERT on the new pool, as already planned, would
+remove them along the way. Given staff's 29 October answer, I would not retrain anything for this
+reason alone.
+
+**The 12 December plan is unchanged,** with two additions:
+
+- The pool is 206,188 rows: a 13,000 cap, rows made after the ruling dropped, all of mb2k, the new Claude
+  set, the Kimi set and gemini-3.7-flash kept.
+- Any submission notebook sets `GROUP_EMBED` on purpose, so a new member and a grouping change are not
+  scored together again.
+
+**Done the same day (no GPU):**
+
+- **The pool is built:** `uv run python -m name_that_llm.step4_pool` writes
+  `data/interim/step4/pool_capped.parquet`, 206,188 rows (counts in
+  [step4_pool_counts.json](../reports/step4_pool_counts.json)). 244,230 unique passages are left after
+  the 22,941 after-ruling texts are dropped. Every newauth_cg (14,202), Kimi-set (2,258) and mb2k
+  (12,968) row is kept; the cap is filled with 176,760 Open Pool v18 rows drawn uniformly (seed 12).
+  Nine labels reach 13,000; the smallest are qwen3.8-max (5,565) and kimi-k3 (5,920). No text is in
+  `train.csv`. Uploaded the same day to the private dataset `muhammadkemalhanan/ntl-step4-pool`
+  (`pool_capped.parquet` and the counts file).
+- **The skip counter is fixed:** `lora_ddp.py` now also counts the steps the GradScaler drops itself
+  (finite loss, inf/NaN gradients: its scale falls and the optimizer does not step), logged as
+  `skipped N (scaler M)` and saved as `scaler_skipped`. Checked on a CPU GradScaler: a step is counted
+  exactly when the weights did not move. The scheduler still steps on a skipped batch, so the warning
+  at a fold's first step stays and is harmless. Every notebook that copies `lora_ddp.py` is rebuilt.
+- **The step-4 14B notebook is built:** variant `14b-step4` in `kaggle_lora_train.py`
+  ([kaggle_lora_train_14b_step4.ipynb](../notebooks/kaggle_lora_train_14b_step4.ipynb)) is 14b-full
+  with stage 1 on one pass over `pool_capped.parquet` from `ntl-step4-pool`, output
+  `lora_out_14b_step4`. It splits the trunk over both T4s and stops after 11 h; sessions 2 onward are
+  built with `--need-saved` and take the previous session's output as an input. The CPU smoke test
+  ran end to end. Not pushed to Kaggle: the run went to Colab instead (next point).
+- **The 14B trains on Colab, not Kaggle (your call, 7 December).** `remote_train.py` now runs the
+  fixed-pool variants: `fetch` downloads the variant's pool dataset and `run` trains on it as it is.
+  On one L4 (24 GB) the 14B fits whole in bf16, so there is no split trunk. The 60-step timing run:
+  1.63 s/step, 18.3 GiB peak, 25,774 stage-1 steps (~702 min), fold training ~74 min, final fit
+  ~18 min, so **about 13.2 h of training**. At roughly 5 compute units an hour that is about 65 to 70
+  of the 198 units available. The full run started at 17:57 UTC under `remote_train unattended`,
+  which backs the output up to the private dataset `muhammadkemalhanan/lora-out-14b-step4`.
