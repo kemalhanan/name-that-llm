@@ -53,6 +53,10 @@ of step 2 of references/2026-12-02-top10-zero-budget-plan.md are switches in cfg
 * ``save_features`` (2g): write the frozen stage-1 features of train.csv before stage 2.
 * ``skip_full`` / ``seed``: leave out the final fit on all of train.csv; another random seed.
 
+With ``"pooling": "last"``, ``"final_norm": true`` and ``"end_token"`` in cfg.json (run D of step 3),
+the features are read at each passage's last token, the trunk keeps its final norm, and passages
+end in that token instead of the tokenizer's EOS: how Qwen3-Embedding was trained to be read.
+
 With ``"pool_sample_path"`` in cfg.json (step 3 of the same plan), stage 1 trains on that parquet's
 rows (text, model) as they are, instead of drawing its own sample from the Open Pool.
 """
@@ -533,14 +537,23 @@ def build_model(comm, C: dict, n_classes: int):
         # one process, two GPUs: a trunk too large for one of them is spread over both
         split = C.get("split") and on_gpu and comm.world == 1 and torch.cuda.device_count() > 1
         device2 = torch.device("cuda", 1 - comm.device.index) if split else None
-        trunk = load_trunk(C["base_dir"], C["keep"], dtype, comm.device, device2=device2)
+        trunk = load_trunk(
+            C["base_dir"],
+            C["keep"],
+            dtype,
+            comm.device,
+            device2=device2,
+            final_norm=bool(C.get("final_norm")),
+        )
         cls = Stage2Classifier if C.get("stage1_dir") else LoRAClassifier
         s2 = C.get("s2") or {}
         r, alpha, fresh = C["r"], C["alpha"], int(s2.get("fresh_rank", 0))
         if fresh:
             assert C.get("stage1_dir"), "fresh_rank needs a stage-1 checkpoint"
             alpha, r = alpha * (r + fresh) / r, r + fresh  # same alpha / r as in stage 1
-        model = cls(trunk, C["layers"], n_classes, r, alpha, C["dropout"])
+        model = cls(
+            trunk, C["layers"], n_classes, r, alpha, C["dropout"], pooling=C.get("pooling", "mean")
+        )
         if cls is Stage2Classifier:
             model.add_aux(
                 len(LAB_OF) if s2.get("lab_weight") else 0, bool(s2.get("centred_weight"))
@@ -557,7 +570,12 @@ def build_model(comm, C: dict, n_classes: int):
         if first <= comm.rank < first + wave:
             torch.manual_seed(C["seed"])
             trunk = load_trunk(
-                C["base_dir"], C["keep"], comm.amp, "cpu", attn_implementation="eager"
+                C["base_dir"],
+                C["keep"],
+                comm.amp,
+                "cpu",
+                attn_implementation="eager",
+                final_norm=bool(C.get("final_norm")),
             )
             model = LoRAClassifier(
                 trunk,
@@ -567,6 +585,7 @@ def build_model(comm, C: dict, n_classes: int):
                 C["alpha"],
                 C["dropout"],
                 ckpt=C.get("ckpt", False),
+                pooling=C.get("pooling", "mean"),
             ).to(comm.device)
             comm.sync()
             gc.collect()
@@ -678,6 +697,9 @@ def train_all(comm, C: dict):
     log0(f"train {len(train)} in {C['folds']} folds, pool sample {len(pool_sample)}")
 
     tok = load_tokenizer(C["base_dir"])
+    if C.get("end_token"):  # the token an embedding model was trained to end a passage with
+        tok.eos_token = C["end_token"]
+        log0(f"passages end in {C['end_token']} (id {tok.eos_token_id})")
     model, fwd = build_model(comm, C, len(labels))
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     log0(

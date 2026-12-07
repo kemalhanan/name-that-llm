@@ -6,7 +6,9 @@ verbatim into a Kaggle notebook. See references/lora-plan.md for the recipe and 
 * The backbone keeps only its first ``keep`` decoder layers; the final norm is switched off.
 * Every linear layer inside them gets a LoRA adapter (fp32 parameters on frozen fp16 weights).
 * A passage's features are its mean hidden state (first token left out) at several depths, each
-  through its own LayerNorm, concatenated, then one linear layer to the classes.
+  through its own LayerNorm, concatenated, then one linear layer to the classes. With
+  ``pooling="last"`` they are the hidden states at the passage's last token instead, as an
+  embedding model is read (Qwen3-Embedding: the final norm kept, ``load_trunk(final_norm=True)``).
 * Training runs in fp16 autocast with loss scaling on T4s (no bf16 there); batches whose loss is
   not finite are skipped and counted.
 * On TPU (PyTorch/XLA, see lora_ddp.py) the trunk is stored in bf16 and runs without autocast,
@@ -92,9 +94,16 @@ def split_trunk(trunk: nn.Module, device, device2) -> int:
 
 
 def load_trunk(
-    base_dir: str, keep: int, dtype, device, attn_implementation=None, device2=None
+    base_dir: str,
+    keep: int,
+    dtype,
+    device,
+    attn_implementation=None,
+    device2=None,
+    final_norm: bool = False,
 ) -> nn.Module:
-    """The first ``keep`` decoder layers of the base model, frozen, final norm switched off.
+    """The first ``keep`` decoder layers of the base model, frozen, final norm switched off
+    (kept with ``final_norm``: an embedding model's output is read after it).
 
     With ``device2`` (inference only), a trunk too large for ``device`` is split over the two
     (``split_trunk``): the 24-layer Qwen3-14B trunk is ~19 GB in fp16, a T4 holds 15 GB."""
@@ -106,7 +115,8 @@ def load_trunk(
     trunk = AutoModel.from_pretrained(base_dir, config=cfg, dtype=dtype, **kw)
     # .to(dtype) too: transformers before 4.56 ignores ``dtype=`` and would load fp32
     trunk = trunk.to(dtype=dtype)
-    trunk.norm = nn.Identity()
+    if not final_norm:
+        trunk.norm = nn.Identity()
     trunk.requires_grad_(False)
     nbytes = sum(q.numel() * q.element_size() for q in trunk.parameters())
     room = None
@@ -129,10 +139,19 @@ def no_autocast(device_type: str):
 
 class LoRAClassifier(nn.Module):
     def __init__(
-        self, trunk: nn.Module, layers, n_classes: int, r=16, alpha=32, dropout=0.05, ckpt=True
+        self,
+        trunk: nn.Module,
+        layers,
+        n_classes: int,
+        r=16,
+        alpha=32,
+        dropout=0.05,
+        ckpt=True,
+        pooling: str = "mean",
     ):
         super().__init__()
-        self.trunk, self.layers = trunk, list(layers)
+        assert pooling in ("mean", "last"), pooling
+        self.trunk, self.layers, self.pooling = trunk, list(layers), pooling
         self.n_lora = add_lora(trunk, r, alpha, dropout)
         if ckpt:  # recompute activations in backward: far less memory for ~30% more time
             trunk.gradient_checkpointing_enable(
@@ -147,6 +166,22 @@ class LoRAClassifier(nn.Module):
         hs = self.trunk(
             input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True
         ).hidden_states
+        if self.pooling == "last":  # the hidden state at each passage's last real token
+            pos = torch.arange(attention_mask.shape[1], device=attention_mask.device)
+            last = (attention_mask * pos).argmax(1)  # right or left padding alike
+            rows = torch.arange(len(last), device=last.device)
+            with no_autocast(input_ids.device.type):
+                return torch.cat(
+                    [
+                        nm(
+                            hs[l][rows.to(hs[l].device), last.to(hs[l].device)]
+                            .float()
+                            .to(last.device)
+                        )
+                        for l, nm in zip(self.layers, self.norms)
+                    ],
+                    -1,
+                )
         m = attention_mask.unsqueeze(-1).float()
         m[:, 0] = 0  # the first token is an attention sink; leave it out of the mean
         den = m.sum(1).clamp(min=1)

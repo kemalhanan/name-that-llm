@@ -639,3 +639,61 @@ C is B with two stage-1 passes. A CPU smoke test of C ran end to end.
   most two GPU sessions at once.
 - Judge with `uv run python -m name_that_llm.modeling.step3_compare` once the out-of-fold files are in
   `data/interim/lora4b_step3{a,b,c}/`. It prints B − A, C − B and C − A with 95% ranges, and the stop rule.
+
+---
+
+## 17. Step 3 results (2026-12-07)
+
+All three runs finished on Kaggle T4 ×2 with no failed steps. Numbers:
+[step3_compare.json](../reports/step3_compare.json). Plain out-of-fold score, no prompt groups, same folds
+as every earlier LoRA run.
+
+| Run | Data | Stage-1 passes | Score | Log-loss | Time |
+|---|---|---|---|---|---|
+| A | old (v12, style-weighted), 100,011 | 1 | 0.5783 | 1.158 | 3.9 h |
+| B | new (v18 + Claude + Kimi, even), 101,401 | 1 | 0.5875 | 1.163 | 3.9 h |
+| C | new, 101,401 | 2 | 0.5953 | 1.212 | 6.4 h |
+| our old `4b-full` | old, 186,000 | 1 | 0.5972 | 1.137 | |
+
+| Comparison | Gain | 95% range |
+|---|---|---|
+| B − A (new data) | +0.0093 | −0.0059 to +0.0245 |
+| C − B (second pass) | +0.0078 | −0.0066 to +0.0226 |
+| **C − A (stop rule)** | **+0.0171** | **+0.0008 to +0.0331** |
+| C − old `4b-full` | −0.0018 | −0.0185 to +0.0137 |
+
+**The stop rule passes, but only just,** and the result is weaker than it looks:
+
+- **Neither part wins alone.** The new data and the second pass each gain about +0.008 to +0.009, both
+  ranges cross zero. Only their sum clears the bar.
+- **C does not beat the 4B we already have.** `4b-full` saw 186,000 old passages once; C saw 101,401 new
+  ones twice (about 203,000 steps' worth). They score the same. So the gain over A may be mostly more
+  training steps, which A's 100,000 lacked, rather than better data.
+- **The ranges leave out training luck.** They only resample prompts. A, B and C each have their own first
+  stage, so seed noise adds to the spread; step 2's 0.0047 was measured with a shared first stage and is a
+  lower bound here. One seed each.
+- **Log-loss gets worse** from A to C (1.158 to 1.212): the second pass makes the model more sure, not more
+  often right. Only a second opinion, as before.
+
+**What this means for step 4.** The rule says go on, and the plan's 14B run uses 190,000 new passages
+once. That is about what the old 14B saw (186,000 old passages, once). If the gain is mostly step count,
+step 4 buys about nothing over the 14B already in V18 for 28 GPU hours. The second pass on the 14B
+(about 52 hours) is not justified: C − B is within luck. Decision left to the user.
+
+GPU used this week: about 6.3 + 3.9 + 3.9 + 6.4 = 20.5 of 30 hours.
+
+### Run D started (2026-12-07)
+
+Variant `4b-step3d` (`ntl-lora-4b-step3d` on Kaggle): sample B, one stage-1 pass, the same second stage, on
+`qwen-lm/qwen-3-embedding/Transformers/4b` (the official copy). It is read the way Qwen3-Embedding was
+trained to be read, which needed three new switches in `lora.py` / `lora_ddp.py` (old runs unchanged):
+
+- all 36 layers, with the final norm kept (`final_norm`);
+- passages end in `<|endoftext|>` (id 151643), the token its own tokenizer appends, not `<|im_end|>`
+  (`end_token`);
+- features are the hidden states at that last token, at depths 8, 12, …, 36 (`pooling: "last"`).
+
+Its vocabulary (151,665) tells `find_base` apart from Qwen3-4B-Base (151,936), which has the same layer
+sizes. No query instruction is added. A tiny-model check confirmed the last token is read and the final
+norm applied; the CPU smoke test ran end to end. Judge D against B (same data, loss and passes). If D
+joins the blend, the submission notebook must learn the same three switches first.

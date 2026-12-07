@@ -1,0 +1,38 @@
+{
+ "runs": {
+  "A": {
+   "balanced_accuracy": 0.5783,
+   "log_loss": 1.1583631012380207
+  },
+  "B": {
+   "balanced_accuracy": 0.5875,
+   "log_loss": 1.1630796877268403
+  },
+  "C": {
+   "balanced_accuracy": 0.5953,
+   "log_loss": 1.2114907649841258
+  }
+ },
+ "pairs": {
+  "B-A": {
+   "what": "new data",
+   "gain": 0.0093,
+   "lo": -0.0059,
+   "hi": 0.0245
+  },
+  "C-B": {
+   "what": "second pass",
+   "gain": 0.0078,
+   "lo": -0.0066,
+   "hi": 0.0226
+  },
+  "C-A": {
+   "what": "combined (stop rule)",
+   "gain": 0.0171,
+   "lo": 0.0008,
+   "hi": 0.0331
+  }
+ },
+ "gain_needed": 0.015,
+ "go_on": true
+}
