@@ -835,7 +835,14 @@ def main(
             "enable_internet": False,
             "machine_shape": "NvidiaTeslaT4",
             "competition_sources": ["name-that-llm"],
-            "dataset_sources": [VARIANTS[variant]["pool_dataset"]],
+            # with --need-saved, also the private dataset remote_train.py backs the run up to
+            # (its progress.bin), so a run started on Colab can finish here
+            "dataset_sources": [VARIANTS[variant]["pool_dataset"]]
+            + (
+                [f"muhammadkemalhanan/{VARIANTS[variant]['out'].replace('_', '-')}"]
+                if need_saved
+                else []
+            ),
             "model_sources": [VARIANTS[variant]["source"] + "/1"],
         }
         (push_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")

@@ -20,5 +20,8 @@ mkdir -p /content/ntl && tar -xzf "$B/repo.tgz" -C /content/ntl && cd /content/n
 pip install -q uv || exit 1
 uv sync -q --group lora || exit 1
 uv run python -m name_that_llm.remote_train fetch "$VARIANT" || exit 1
-uv run python -m name_that_llm.remote_train unattended "$VARIANT"
+# Colab Pro drops runtimes with no browser attached within the hour (twice on 2026-12-07/08), so
+# save often: a lost runtime costs at most SAVE_MIN of training plus a ~10 min restart
+uv run python -m name_that_llm.remote_train unattended "$VARIANT" \
+  --save-every-min "${SAVE_MIN:-10}" --sync-every-min "${SYNC_MIN:-2}"
 echo "=== unattended exited with $? at $(date -u '+%F %T') UTC ==="
