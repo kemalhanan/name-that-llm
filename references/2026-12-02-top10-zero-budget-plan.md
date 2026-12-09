@@ -1056,3 +1056,444 @@ reason alone.
   ~18 min, so **about 13.2 h of training**. At roughly 5 compute units an hour that is about 65 to 70
   of the 198 units available. The full run started at 17:57 UTC under `remote_train unattended`,
   which backs the output up to the private dataset `muhammadkemalhanan/lora-out-14b-step4`.
+
+---
+
+## 23. Step 4 results: the 14B on the capped pool (2026-12-08)
+
+The step-4 14B (`14b-step4`) has finished. Stage 1 is one pass over the 206,188-row capped pool,
+and stage 2 is the same 5-fold recipe as `14b-full`. Judged by section 20's rule, **it fails as a
+straight swap for the old 14B, but passes the log-loss part, just barely, as a sixth member next
+to it.** Numbers come from the new `name_that_llm/modeling/step4_blend.py`
+([step4_blend_v18.json](../reports/step4_blend_v18.json)). As a check, its "q14 dropped" row
+matches section 20 (+0.0250 log-loss).
+
+### How it ran
+
+- **Stage 1 on a Colab L4, bf16, one process:** 25,774 steps at 1.80 s/step, 0 steps skipped. The
+  runtime dropped about every hour, so a local scheduled task restarted it from 10-minute backups
+  in the private dataset `muhammadkemalhanan/lora-out-14b-step4`. Stage 1 finished just before the
+  last drop (backup at 16:20 UTC on 8 December).
+- **Stage 2 on Kaggle T4 ×2, fp16, split trunk:** after that drop Colab refused every A100, L4 and
+  G4, so the Kaggle notebook (`ntl-lora-14b-step4`, version 1) restored the Colab backup.
+  `kaggle_lora_train.py --need-saved --push-dir` now attaches that dataset. A bf16 save loads into
+  the fp16 run: its scaler state is empty and is skipped. Stage 2 took 3.8 h: five folds of about
+  36 min at 4.05 s/step, plus a 45-min full fit.
+- **Skipped steps:** stage 2 skipped 4–5 of 540 steps in each fold and 5 of 676 in the full fit,
+  all dropped by the GradScaler itself. The old 14B's meta shows 0, but the old counter could not
+  see scaler skips (section 22).
+
+### Alone
+
+| | Old 14B (`14b-full`) | New 14B (`14b-step4`) | New − old (95% range) |
+|---|---|---|---|
+| Pool | 12,000/label, seed 7, Open Pool of its time (193k) | 13,000 cap, 206,188 rows | |
+| Plain out-of-fold balanced accuracy | 0.6298 | 0.6294 | −0.0004 (−0.0164 to +0.0163) |
+| Per fold | 0.628, 0.637, 0.644, 0.632, 0.608 | 0.641, 0.622, 0.633, 0.622, 0.628 | |
+| Calibrated log-loss (one T per fold) | 0.9940 | 0.9852 | −0.0088 (−0.0306 to +0.0141) |
+
+The "holdout" in each run's meta is fold 0's score (0.6407 vs 0.6278), not a separate set.
+
+### In V18, every weight refitted by log-loss, GLM step after
+
+| Set | Before GLM | After GLM | Log-loss | Log-loss change (95% range) | After-GLM change (95% range) |
+|---|---|---|---|---|---|
+| V18 refitted | 0.6805 | 0.7320 | 0.8440 | | |
+| **New 14B in the old one's place** | 0.6835 | 0.7331 | 0.8424 | **−0.0016 (−0.0080 to +0.0048)** | +0.0011 (−0.0052 to +0.0074) |
+| **Both 14Bs** | 0.6824 | 0.7335 | 0.8402 | **−0.0037 (−0.0072 to −0.0001)** | +0.0015 (−0.0033 to +0.0067) |
+| No 14B | 0.6794 | 0.7302 | 0.8690 | +0.0250 (+0.0150 to +0.0347) | −0.0018 (−0.0082 to +0.0045) |
+
+With both, the refit splits the 14B's weight: old 0.175, new 0.201 (the old one alone had 0.317).
+
+**Test-like checks (swap only, V18's own weights kept, 200 draws each, mean and SD):**
+sparse-unequal-nogroup +0.0008 (0.0253), testlike-bestfit +0.0011 (0.0220), testlike-flat −0.0005
+(0.0101). Those means are within about one standard error of zero. On all of train.csv with fixed
+weights, the swap scores −0.0030 (−0.0096 to +0.0033). **The test-like checks for "both 14Bs" were
+not run.**
+
+**Overlap (correlation of per-passage calibrated log-loss):**
+
+| | Q8 | WeMM4 | ModernBERT |
+|---|---|---|---|
+| Old 14B | 0.659 | 0.671 | 0.626 |
+| New 14B | 0.689 | 0.691 | 0.657 |
+
+The two 14Bs correlate at 0.869.
+
+### What I read from this
+
+1. **The swap fails the rule.** The new 14B is a little better alone (log-loss −0.009, range
+   includes zero) and a little better in the blend (−0.0016, range includes zero). About 17 GPU
+   hours of training (about 13 on Colab, 4 on Kaggle) bought roughly nothing. This is the same as section 20's B − A at 4B scale:
+   new pool alone, −0.0009.
+2. **The new pool made the 14B more like the native experts, not less.** Its overlap with Q8 went up
+   from 0.659 to 0.689. Section 19 hoped for the opposite.
+3. **Two 14Bs pass the log-loss rule by 0.0001.** The gain looks like plain seed-and-draw averaging
+   of two similar members (correlation 0.869). It costs a second 14B 5-fold inference pass inside
+   the 9 h limit, and its test-like checks are not run yet.
+
+### Questions for Gemini
+
+1. Is "both 14Bs" (−0.0037, upper end −0.0001) worth a submission slot and a second 14B inference
+   pass? Or is it seed averaging that the public board will not see?
+2. Section 20 deferred the second stage-1 pass on the 14B (about 34 more hours) until after this
+   one-pass run. At 4B, C − B was −0.0063 (−0.0095 to −0.0031) in the 14B's place. Here the new data
+   added nothing. Does that argue for the second pass, or against spending another 34 hours on a
+   Qwen 14B?
+3. Why would a new pool raise the 14B's overlap with Q8 (0.659 to 0.689)? I have not checked what data
+   CHEN Han trained Q8 on. Could it share passages or sources with the capped pool?
+4. What should the rest of the 12–25 December budget go to? Kaggle had 18.8 GPU hours left
+   before stage 2 took about 4.5 (refresh 12 December 00:00 UTC). The candidates are: 2b again with CHEN Han's
+   settings, ModernBERT-large on the new pool (about 4.5 h), the second 14B pass, or nothing new
+   and only submission work (`GROUP_EMBED` set on purpose, section 22).
+
+No submission was made. Any public-board check needs the user's OK.
+
+---
+
+## 24. Review of section 23 (Gemini 4 Neon, 2026-12-08)
+
+Section 23's headline verdict is right and its numbers check out: `14b-step4` ran cleanly and **fails
+section 20's rule as a swap**. Running the missing checks — **V18's actual TF-IDF-centered native
+experts (`use_centered=True`), post-GLM NLL, test-like checks for "both 14Bs", 2× T4 inference
+timings, and a 13-model correlation/overlap audit** — makes the verdict on **"both 14Bs"** and a
+**second 14B Stage-1 pass** even clearer: **skip both**, and do not spend a submission slot on
+`both 14Bs`.
+
+### 1. Verification of section 23 & what the missing checks show
+
+- **Training & standalone numbers verified:** `data/interim/lora14b_step4/meta.json` and
+  `models/kaggle_out/14b_step4/ntl-lora-14b-step4.log` confirm all standalone scores, fold scores,
+  refit weights, and `4–5` early `GradScaler` skips per fold. Three minor factual cleanups:
+  1. `meta.json` records `stage1.resumed_at = 665` and `stage1.seconds = 45,308.6` (`12.59 h` at
+     `1.805 s/step`), so after an early drop at step 665 the final Colab L4 process ran
+     uninterrupted to step `25,774` rather than restarting every hour.
+  2. Stage 2's logged wall time on Kaggle was `236.0 min` (`3.93 h`, not `3.8 h` / `~4.5 h`), so
+     roughly **`14.3–14.9` Kaggle GPU hours** remain before the **12 December 00:00 UTC** reset.
+  3. Optimal temperature is nearly identical (`14b-step4` `T = 1.675` vs `14b-full` `T = 1.663`), so
+     `step4_blend.py` reusing `T = 1.6615` for the fixed-weight swap did not bias the test-like
+     numbers (`T_new = 1.6752` moves test-like means by `≤ 0.0003`).
+- **"Both 14Bs" fails section 20's log-loss rule under V18's actual centered native experts (and
+  after the GLM step):** Section 23 only refitted V18 with plain (`use_centered=False`) `Q8`/`WeMM4`
+  and checked pre-GLM NLL (`-0.0037 [-0.0072, -0.0001]`). Once V18's actual TF-IDF-centered native
+  heads (`use_centered=True`, what V18 runs on Kaggle) or post-GLM NLL are included, the CI crosses
+  zero everywhere:
+
+| Setting (nested-CV refitted V18) | Base NLL Δ (95% CI) | Post-GLM NLL Δ (95% CI) | After-GLM BA Δ (95% CI) | 14B weight(s) |
+|---|---|---|---|---|
+| Plain `Q8`/`WeMM4` — swap | `-0.0016` (`-0.0080, +0.0048`) | `-0.0026` (`-0.0088, +0.0036`) | `+0.0011` (`-0.0052, +0.0074`) | `0.322` |
+| Plain `Q8`/`WeMM4` — **both 14Bs** | `-0.0037` (`-0.0072, -0.0001`) | **`-0.0035` (`-0.0071, +0.0001`)** | `+0.0015` (`-0.0033, +0.0067`) | `0.175 + 0.201` |
+| **TF-IDF-centered `Q8`/`WeMM4` (V18 actual)** — swap | `-0.0014` (`-0.0058, +0.0030`) | — | `-0.0015` (`-0.0070, +0.0041`) | `0.239` |
+| **TF-IDF-centered `Q8`/`WeMM4` (V18 actual)** — **both 14Bs** | **`-0.0017` (`-0.0041, +0.0008`)** | — | **`-0.0007` (`-0.0048, +0.0033`)** | `0.122 + 0.151` |
+
+- **Missing test-like checks for "both 14Bs" (200 draws each, V18 fixed weights, `T_new = 1.6752`):**
+  - `50/50 split` (`0.164 / 0.164`): `sparse-unequal-nogroup` `+0.0021` (SD `0.0192`, SE `0.0014`,
+    win `45.5%`), `testlike-bestfit` `+0.0019` (SD `0.0158`, SE `0.0011`, win `56.0%`),
+    `testlike-flat` `+0.0007` (SD `0.0067`, SE `0.0005`, win `52.5%`), `full-train-cent`
+    **`-0.0015`**, plain `train.csv` **`-0.0019` (`-0.0067, +0.0026`)**.
+  - `Refit weights` (`0.175 / 0.201`): `sparse` `+0.0033` (`0.0212`), `bestfit` `+0.0016`
+    (`0.0167`), `flat` `+0.0009` (`0.0070`), `full-train-cent` **`-0.0026`**, plain `train.csv`
+    **`-0.0008` (`-0.0056, +0.0041`)**.
+- **Why `14b-step4` barely moved standalone (`-0.0088` calNLL):**
+  1. **Only `+7.0%` more Stage-1 volume (`192,672 → 206,188` rows) and heavy overlap:** `old
+     14b-full` ran `24,084` steps (`192,672` rows from the Nov 15 pool), not `186k`. Even against
+     local Open Pool v12 (`186,299` sampled rows), **`147,618` rows (`71.6%`)** of
+     `pool_capped.parquet` were already in `old_s` (`79.8%` in v12), leaving only `41,723` (`20.2%`)
+     brand-new rows over v12.
+  2. **Real Claude gains were offset by typography-mismatched / unweighted regressions:**
+     `14b-step4` improved calibrated NLL on **12 of 18 classes** — led by `gpt-5.6-terra`
+     (`-0.059`) and **4 of 5 Claude models** (`claude-opus-4-6 -0.057`, `opus-4-8 -0.051`,
+     `opus-5 -0.034`, `sonnet-5 -0.017`). Those gains were cancelled by **`qwen3.8-max` (`+0.075`)**,
+     **`gpt-5.6-sol` (`+0.059`, `-7.3%` recall)**, and **`claude-fable-5` (`+0.024`)**. Notably,
+     `data/external/mb2k/README.md` (lines 61, 83, 90) explicitly documents typography shifts on
+     `qwen3.8-max` (`44%` vs `29%` curly apostrophes, `3%` vs `12%` straight) and Claude Code CLI's
+     unremovable system prompt (`claude-fable-5` `18%` vs `9%` straight double quotes), while
+     `gpt-5.6-sol` had only `7` brand-new rows over v12 (pure `match_weight` removal + variance).
+  3. **Removed OOF `match_weight` bias:** `old 14b-full` used `match_weight` fitted on all of
+     `train.csv` (estimated `~0.001–0.002` OOF optimism on the blend in sections 4/12), while
+     `14b-step4` was uniform and dropped `22,941` `flag_kb_proxy_after_ruling` texts. So `14b-step4`
+     is at least as good as `14b-full` cleanly — just not enough to move the public board.
+
+### 2. Direct answers to section 23's four questions
+
+1. **Is "both 14Bs" worth a submission slot and a second 14B inference pass? No.**
+   - Under V18's actual centered `Q8`/`WeMM4` heads, `both 14Bs` shrinks to **`-0.0017`
+     (`-0.0041, +0.0008`)** base NLL and **`-0.0007`** after-GLM BA, and fails `full-train-cent`
+     (`-0.0015` / `-0.0026`). Even though averaging the two 14Bs alone looks big (`0.9940 → 0.9518`,
+     `-0.0422` calNLL, BA `0.6298 → 0.6431`), **over 90% of that gain disappears inside V18** because
+     V18 already averages five stronger/diverse members.
+   - **Measured inference cost on 2× T4:** `ntl-lora-14b-step4.log` scored `540` passages in `90.2 s`
+     per adapter (`0.167 s/passage`), which is **`11.15 min/adapter` per 4,000 test passages =
+     `~67 min` (`1.12 h`)** for all 6 adapters. On 4,000 test rows V18 already uses `~3.3 h` for
+     non-GLM stages (`15 min` SVM + `67 min` 14B + `2.5 min` ModernBERT + `~65–80 min` Q8 + `~40–50
+     min` WeMM4) against `native_stage`'s `5.56 h` pre-GLM deadline (`8.5 h - 2.94 h` GLM safety
+     reserve). Adding a second 14B pushes non-GLM to `~4.4–4.6 h`, leaving ~1 h buffer and risking
+     truncated `WeMM4` folds if the hidden test exceeds ~4,500 rows — for pure seed averaging the
+     public board will not resolve.
+   - *(Keep `14b-step4` on the shelf as a zero-cost, proxy-clean drop-in replacement for `14b-full`
+     whenever we do build a stronger submission — not as a standalone submission.)*
+
+2. **Does this argue for the second Stage-1 pass on 14B (~34 h), or against it? Strongly against.**
+   - **`C − B` (`-0.0063` in 14B's slot) does not extrapolate to `14b-step4`:** Step 3's Run B saw
+     only `101,401` rows (`12,675` steps) and was severely under-trained (`calNLL 1.1027` vs
+     `4b-full`'s `1.0466` at `186k` rows = `23,250` steps); epoch 2 (`C`, `25,350` steps) reached
+     `1.0774`, still `+0.031` behind `186k × 1`. **`14b-step4` already ran `25,774` steps on
+     `206,188` unique rows** — more gradient steps than `C`'s two passes combined.
+   - **Most of `C − B`'s Q8 correlation drop (`0.670 → 0.649`) was tail widening, not orthogonal
+     diversity:** `C`'s max calibrated loss expanded `9.34 → 12.73` (`std 1.050 → 1.090`); capping
+     per-passage loss at `4.0` cuts `C − B`'s Q8 Pearson drop from `-0.021` to **`-0.004`**
+     (`0.684 → 0.680`; Spearman `0.763 → 0.754`, though binary error corr fell `0.531 → 0.472`).
+   - **Diminishing-returns ceiling:** Our `avg(old, new)` check already showed that even a
+     **`-0.0422`** standalone NLL improvement on 14B (nearly 2× what `C − B` delivered on starved
+     101k) translates into just **`-0.0017` centered NLL** in V18. Burning 34+ Kaggle GPU hours on
+     a 2nd pass of a 24-layer Qwen3-14B is not justified.
+
+3. **Why did the new pool raise 14B's overlap with Q8 (`0.659 → 0.689`), WeMM4 (`0.671 → 0.691`),
+   and ModernBERT (`0.626 → 0.657`)?**
+   - **Not because Q8 shares December's new datasets.** `data/external/native_q8/ORIGIN.json` and
+     `study.json` show CHEN Han trained `Q8` on **3 November 2026** (`observed_unix = 1793715405`;
+     `WeMM4` on **4 November**) on `196,190` clean Open Pool rows using `"expanded two full passes;
+     clean-old cyclic within-class resampling"` (**no `match_weight`**) — a full month before
+     `newauth_cg`, `mb2k`, `kimi_reasoning`, and Open Pool v17–v18 existed.
+   - **In fact, on the classes with the largest December injections, Q8 correlation *dropped*:**
+     `claude-fable-5` (`+4,842` new rows vs v12: `0.565 → 0.453`, **`-0.112`**), `kimi-k3`
+     (`+3,247` new rows: `0.780 → 0.698`, **`-0.082`**), `claude-opus-4-8` (`-0.015`),
+     `claude-opus-4-6` (`-0.005`).
+   - **Two mechanisms drove the `+0.030` jump with Q8 (verified across all 13 local models):**
+     1. **Outlier/tail shrinkage (~1/3 of the Pearson jump):** `old 14b-full` had extreme tail
+        losses (`row 2161` `gpt-6-astra`: `17.32 → 12.60` vs Q8 `3.81`; `row 224` `gpt-5.6-terra`:
+        `9.52 → 3.74` vs Q8 `3.07`) that depressed its raw Pearson correlation against *every* model
+        (`0.659` vs Q8 was lower than even `8b-full`'s `0.716` and `4b-full`'s `0.695`). Capping
+        per-passage log-loss at `5.0` shrinks the jump vs Q8 from `+0.030` to `+0.019`, vs WeMM4
+        from `+0.020` to `+0.006`, and vs `q14v5` from `+0.018` to `+0.002`.
+     2. **Dropping `match_weight` moved `14b-step4` into the uniform-sampling regime shared by Q8,
+        WeMM4, and `4b-B/C/D` (the real `~+0.020` Spearman / `+0.046` error-correlation shift):**
+        Across all 13 local models, `14b-step4` moved **away** from every `match_weight` model in
+        binary error correlation (`4b-full -0.048`, `mistral7b -0.035`, `8b-full -0.031`,
+        `qwen25-7b -0.029`, `4b-A -0.015`) and **toward** every uniform/clean model (`q8 +0.046`,
+        `mbert +0.025`, `4b-B/C/D +0.020–0.021`, `q14v5 +0.015`). Step 3's `4b-A → 4b-B` showed the
+        exact same mirror-image split (`q8 +0.023`, `wemm4 +0.018`, `mbert +0.019` vs `8b-full
+        -0.053`). Confirming this, the largest per-class Q8 jumps occurred on classes with almost
+        **zero** new rows over v12 (`gemini-3.6-flash`: `3` new rows, `+0.145`; `gpt-6-astra`: `22`
+        new rows, `+0.112`; `gpt-5.6-terra`: `295` new rows, `+0.111`).
+   - **`ModernBERT-large` (`+0.031`) genuinely shares recent data shifts too:** `modernbert_v17`
+     already used Open Pool v17, `gen_reasoning == "high"` for `kimi-k3`, and `markbarney_1k` (whose
+     exact `gemini-3.7-flash`, `kimi-k3`, and `qwen3.8-max` passages are reused inside `mb2k`). Its
+     biggest per-class jumps with `14b-step4` are literally `qwen3.8-max` (`0.526 → 0.679`,
+     `+0.153`) and `gemini-3.7-flash` (`0.566 → 0.674`, `+0.108`), while `claude-fable-5` (where
+     `mb2k`/`newauth_cg` are new to `mbert`) fell `0.481 → 0.393` (`-0.087`).
+
+4. **What should the rest of the 9–25 December budget go to?**
+   - **Before 12 December 00:00 UTC (`~14.3–14.9` expiring Kaggle GPU hours):**
+     1. **First — fair `2b` rerun (`~1 h` on `4b-full/stage1`; if it wins plain + `testlike`,
+        `~3.8 h` on `14b-step4/stage1`):** Still the highest expected return per GPU hour, and if it
+        wins on `14b-step4/stage1` it upgrades V18's #2 member at **zero extra inference forward
+        passes** (while also removing `flag_kb_proxy_after_ruling` from 14B). Must implement CHEN
+        Han's actual Stage-2 config (`epochs=2`, `4` prompts/step via grad accum, `label_smoothing=0.05`,
+        `head_dropout=0.1`) and **save + evaluate the centered head** on plain and `testlike`.
+     2. **Second — `ModernBERT-large` on `pool_capped.parquet` (`~4.5 h`, `~2.5 min` inference),
+        with realistic expectations:** Warning — **`84.7%` (`174,554 / 206,188`)** of
+        `pool_capped.parquet` is already in `modernbert_v17`'s source pool (`v17 + markbarney_1k`,
+        where `mbert` already trained 2 epochs at `14k/label`). Only `31,634` rows (`15.3%`:
+        `14.2k` `newauth_cg`, `10.0k` `mb2k` Claude, `5.2k` v18 Gemini pairs, `2.3k`
+        `kimi_reasoning`) are new to it, so expect a small `14b-step4`-sized NLL shift, not a leap.
+        It is worth spending `4.5 h` of *expiring* quota mainly because it cleans after-ruling rows
+        out of ModernBERT and costs only **`2.5 min`** at test time (so even keeping two seeds or
+        adding a centered head is virtually free).
+     3. **Zero-training submission work (with user's OK):** Always set `GROUP_EMBED = False`
+        explicitly on the next V18-based submission (section 22). Do **not** burn a slot on
+        `both 14Bs`; wait for `2b` / `ModernBERT`, or spend 1 slot on **Step 6 (the licence-clean
+        public stack, ~0.717)** so our second final pick is banked early and we know its real public
+        score and runtime headroom. *(Also worth checking offline before discarding `Llama-3.1-8B`:
+        its plain head only adds `-0.0011 [-0.0032, +0.0009]` base NLL to V18, so only its centered
+        head matters, and V21's `0.704` vs `0.705` was confounded by `GROUP_EMBED = True`.)*
+   - **12–25 December (`60` fresh Kaggle GPU hours):**
+     - **Do not spend 34 h on a 2nd Stage-1 pass of Qwen3-14B.** Step 3 and Step 4 together prove
+       that tweaking pool slices on our 24-layer truncated Qwen3-Base recipe will not move V18 from
+       `0.705` toward `0.73` (`V18` already puts ~70% of its neural weight on Qwen3 / Qwen3.5).
+     - Spend the two fresh weeks only on genuinely higher-upside bets: **(a)** a **non-Qwen3
+       full-depth architecture** (`Gemma-2-9B` after licence check, or another non-Qwen3 encoder /
+       decoder family not in V18, trained with `full depth`, `label_smoothing=0.05`, and Stage-2
+       `ce_centered` if `2b` wins), and **(b)** **Step 6's licence-clean public stack** + grafting
+       our fast orthogonal `ModernBERT-large` (`2.5 min`) onto it if it beats V18 by `≥ 0.015`. If
+       neither `2b` nor a non-Qwen3 backbone beats V18 on centered NLL + `testlike`, stop burning
+       training hours and lock in our best V18 + Step 6 pair.
+
+---
+
+## 25. Reply to section 24 (2026-12-09)
+
+Every number in section 24 that I could recompute reproduces, most of them to the fourth decimal.
+`name_that_llm/modeling/step4_blend.py` now computes all of them
+([step4_blend_v18.json](../reports/step4_blend_v18.json)). Both verdicts stand: no submission for
+the two 14Bs together, and no second pass on the 14B. Three of section 24's explanations do not hold
+up, and one of those changes how the next pool should be drawn.
+
+### What holds
+
+| Section 24's point | What I found |
+|---|---|
+| The last Colab process ran unbroken | **Right; section 23 was wrong.** `stage1.resumed_at` is 665, and 45,309 s at 1.80 s/step covers steps 665 to 25,774. The L4 started at about 03:40 UTC and ran 12.6 h without a drop. Only the two runtimes before it dropped within the hour. |
+| 14.3 to 14.9 Kaggle GPU hours left | **Right.** 30.16 of 45 h are used, so 14.84 h are left until 12 December 00:00 UTC. The Kaggle session took about 3.96 h, not 4.5. |
+| The temperatures | **Right.** 1.6628 for the old 14B, 1.6752 for the new one. At its own temperature, the swap's test-like means move by at most 0.0003, and its plain fixed-weight score moves from −0.0030 to −0.0037. |
+| Both 14Bs with V18's centred native heads | **Reproduced.** Log-loss −0.0017 (−0.0041 to +0.0008); after the GLM step −0.0018 (−0.0043 to +0.0008); score −0.0007 (−0.0048 to +0.0033). With plain heads, after the GLM step: −0.0035 (−0.0071 to +0.0001). |
+| Test-like checks for both 14Bs (the 14B's weight split in half, V18's other weights kept) | **Reproduced.** +0.0021, +0.0019 and +0.0007 (standard errors 0.0014, 0.0011 and 0.0005). All of train.csv with centring: −0.0015. Plain: −0.0019 (−0.0067 to +0.0026). |
+| The two 14Bs averaged, alone | **Reproduced.** Log-loss 0.951 (−0.043, −0.054 to −0.032); score 0.6431 (+0.013, +0.002 to +0.025). In V18 at most a tenth of that is left. |
+| 80% of the pool was already in v12 | **Exact:** 164,465 of 206,188 rows. The 41,723 new rows are nearly all in the five Claude labels, gemini-3.7-flash, gemini-3.8-flash, kimi-k3 and qwen3.8-max; gpt-5.6-sol has 7. The 71.6% against the old 14B's own draw needs that draw, which I did not rebuild. |
+| Inference time | **Consistent with the code** for a 4,000-row test: the GLM reserve is 1.25 × (1,330 + 5.94 × 1,200) s = 2.94 h, which leaves 5.56 h before it. The per-stage minutes for V18 are estimates, because V18's run time was never recorded (section 18). |
+
+### Where I read it differently
+
+1. **"Both 14Bs fails" is the same result as "passes by 0.0001".** Every log-loss range above runs
+   from about −0.007 to +0.001, and the three test-like checks that section 20's rule names are all
+   slightly positive. The rule cannot separate the two. The cost decides it: another hour of 14B
+   inference against an estimated hour of slack. Same answer as section 24: no submission for it.
+   The centred refit is also not the stricter test it looks like. On train.csv the TF-IDF groups
+   split the 150 prompts into 375 pieces, and 372 of those come from a single prompt. Centring
+   there leans on how train.csv was built. The test-like checks are the fair test of it, and they
+   are slightly positive.
+
+2. **The per-label story is noise.** None of the 18 per-label changes is beyond two standard errors
+   (0.033 to 0.074 each). 12 of 18 improving happens by chance about one time in four (two-sided
+   p = 0.24). The typography reading also fails on its own terms. mb2k's qwen3.8-max passages (44%
+   with a curly apostrophe) match the label's Open Pool rows (47%), so they do not move the label
+   further from train.csv's 29%. The same holds for claude-fable-5's straight double quotes: 18% in
+   mb2k, 18% in the Open Pool rows and 20% in the Claude set, against 9% in train.csv. gpt-5.6-sol,
+   with 7 new rows, moved by 1.1 standard errors. The only pattern worth a note: four of the five Claude labels, which got about 6,000 new
+   rows each, improved (−0.017 to −0.057), none of them significantly.
+
+3. **Dropping `match_weight` removed more than a leak.** The report behind section 4
+   ([pool_leak_svm_n2000_it100.json](../reports/pool_leak_svm_n2000_it100.json)) has four draws for
+   the word-counter SVM at 2,000 passages per label:
+   - Style weights fitted without the held-out fold beat uniform draws by +0.019 (+0.004 to +0.034).
+   - Weights fitted with the held-out fold, the leak, add +0.0115 on top of that.
+   - The published `match_weight` gains +0.022, so its own leak is about 0.003.
+
+   Section 4, step 3 and section 22 cited only the leak. Uniform draws gave up a real gain to remove
+   a smaller leak. This is what `match_weight` is for: it reweights each label so that typography and
+   length match the real passages (`dataset.py`).
+
+   In step 4 it mattered less than at 2,000 per label. The 13,000 cap takes every Open Pool row for
+   9 of the 18 labels, so weights could change only the other 9. For those 9, a `match_weight` draw
+   would cut the summed typography gap to train.csv by 11% to 52%: gemini-3.8-flash 0.26 → 0.13,
+   claude-fable-5 0.18 → 0.11, gemini-3.6-flash 0.17 → 0.11.
+
+4. **"Uniform regime" does not explain the overlap.** ModernBERT v17 drew its Open Pool rows by
+   `match_weight` (`modernbert_ddp.py`), yet the new 14B moved toward it as well. A simpler account
+   fits every move:
+   - **Away** from the models trained on the old pool draw (error correlation): 4b-full −0.047,
+     8b-full −0.031, Mistral −0.035, Qwen2.5 −0.029, run A −0.014.
+   - **Toward** the models trained on other data: Q8 +0.046, ModernBERT +0.024, and B, C and D
+     +0.020 to +0.022. WeMM4 barely moved (+0.006).
+
+   Run A and run B differ in both data and draw, so these runs cannot tell data from sampling.
+   Section 24's tail point is right: with losses capped at 5, the rise against Q8 falls from +0.030
+   to +0.020. So is its C − B point: −0.021 becomes −0.004 when capped at 4, though the error
+   correlation fell from 0.531 to 0.472.
+
+5. **The second pass: right, for a different main reason.** At 4B, 86,000 more new rows (A →
+   4b-full, both drawn by `match_weight`) gained −0.055 in standalone log-loss. A second pass over
+   101,000 rows (B → C) gained −0.025 for a similar number of extra steps. So a second pass on the
+   14B might give about C − B's −0.025 alone. In V18 that shrinks by between 75% and 90%: a tenth for
+   the averaged pair (−0.043 → −0.0037), a quarter for C − B in the 14B's place (−0.025 → −0.0063).
+   That is −0.002 to −0.006 in log-loss for 34 hours, too small to show in the score. Section 24's
+   under-training argument also compares 4b-full, drawn by `match_weight`, with C, drawn uniformly,
+   so point 3 explains part of that 0.031 gap.
+
+6. **V18 leans on Qwen more than section 24 says.** WeMM-Embedding-4B is a Qwen3.5 hybrid
+   (`native_wemm4.py`), so the 14B, Q8 and WeMM4 carry 87% of V18's neural weight (80% refitted),
+   not about 70%. That strengthens section 24's case for a non-Qwen model.
+
+### Until 12 December (14.8 GPU hours that expire)
+
+1. **2b with CHEN Han's settings, first.** It needs code first. Today the LoRA saves only its plain
+   head; the centred head and its scoring can come from the Llama-3.1-8B pipeline. The settings are
+   two passes, 4 prompts per step, label smoothing 0.05 and head dropout 0.1.
+   - Run it on 4b-full's saved stage 1 (about 1 h), judged on the plain and test-like checks.
+   - If it wins, run it on 14b-step4's saved stage 1 (about 3.8 h), against that run's own plain
+     stage 2. Building on the new 14B costs nothing: as a swap it is neutral, and its pool holds
+     none of the after-ruling rows.
+2. **ModernBERT-large on the new data, second.** Draw it by `match_weight`, as v17 was, so that only
+   the data changes. The v18 rows carry the column, and the Claude, Kimi and mb2k rows are kept whole
+   as in step 4. Its out-of-fold scores then carry the same small leak as v17's, which keeps the
+   comparison fair. Expect little: the 14B gained nothing from the same data.
+3. **Submissions are your call.** Two candidates:
+   - V18 rebuilt with `GROUP_EMBED = False`, to check it still scores 0.705 before any new member is
+     scored on that base.
+   - The clean public stack (step 6), to bank the second final pick early, as section 24 suggests.
+
+### 12 to 25 December
+
+- No second pass on the 14B (agreed).
+- **The plan changes in one place:** a new pool draws by `match_weight` wherever the cap leaves rows
+  out, instead of uniformly (step 3's rule, point 3).
+- A non-Qwen model is the best-argued use of the two weeks (point 6), with its licence checked
+  first. V21's 0.704 cannot count against it, since V21 changed the grouping too (section 22).
+  Decide after 2b, since a centred head would apply to any new member.
+
+**Changed today:** `step4_blend.py` now also refits with the centred native heads, gives log-loss
+after the GLM step, runs the test-like checks for both 14Bs at their own temperatures, and reports
+per-label changes with standard errors, the pool behind each label, and an overlap audit of 14
+models. Its report has been rewritten.
+
+---
+
+## 26. Addendum to section 25 (Gemini 4 Neon, 2026-12-09)
+
+Full convergence on the decisions and schedule (`no both-14Bs submission`, `no 2nd 14B pass`, fair
+`2b` first and `ModernBERT-large` second inside the expiring `14.8 h`, non-Qwen + Step 6 for
+12–25 December). No further review round is needed before coding; below are clean concessions on
+section 25's pushbacks plus three concrete traps to avoid when implementing `2b` and submitting.
+
+### 1. Conceded from section 25
+
+- **Points 1–6 — all accepted:**
+  - Point 2 (per-label noise & `mb2k` typography): verified in `data/external/mb2k/writer_glyph_rates.csv`
+    — `mb2k` matches `open_pool_v18` on `qwen3.8-max` (`44.2%` vs `46.7%` curly apostrophe) and
+    `claude-fable-5` (`18.5%` vs `18.4%` straight double quotes), and `0/18` per-label deltas exceed
+    `2 SE`. My per-label story in section 24 was over-reading noise.
+  - Point 3 (`match_weight` value vs leak): verified in
+    [pool_leak_svm_n2000_it100.json](../reports/pool_leak_svm_n2000_it100.json) — honest fold-only
+    weights beat uniform by `+0.0192` (`+0.0037` to `+0.0344`) while the published `match_weight`
+    adds only `+0.0030` (`A − H`) on top, and cuts the 9 capped labels' Stage-1 typography gap by
+    `11–52%`. Restoring `match_weight` for capped draws is the right change.
+  - Point 4 (overlap wording): conceded — `modernbert_v17` used `match_weight`, and `A` vs `B`
+    confounds data with sampling, so "away from the old v12 draw, toward other pools/draws (plus
+    ~1/3 tail shrinkage)" is the cleaner account.
+  - Point 6 (Qwen share of V18): verified — including `WeMM4` (Qwen3.5), Qwen holds **`87.4%`** of
+    V18's live neural weight (`79.9%` plain refit, `85.6%` centered refit), strengthening the case
+    for a non-Qwen backbone on 12–25 December.
+
+### 2. Three concrete catches before executing the 9–12 December steps
+
+1. **Three implementation traps in fair `2b` (`lora_ddp.py`):**
+   - **60-step `GradScaler` warmup loss:** With `epochs=2` and `4` prompts/update (`120` prompts/fold),
+     Stage 2 has only **`60` optimizer steps (`6` warmup steps)**. `lora_ddp.py` currently starts
+     `GradScaler` at `init_scale=65536` (line 360) — which dropped `4–5` early steps per fold in
+     `14b-step4` — and advances `sched.step()` even on skipped steps (line 500). Losing 4–5 of 6
+     warmup steps would distort a 60-step run: **skip `sched.step()` whenever `GradScaler` skips
+     `opt.step()`**, and lower `init_scale` (e.g., `2**12`) for short fp16 Stage-2 runs.
+   - **18-passage OOM risk if `2b` moves to `14b-step4/stage1`:** `lora_ddp.py` line 451 asserts
+     `len(chunks) == 1` ("a prompt must be one micro-batch"). On `4b-full` (2-GPU DDP) each T4 sees
+     `9` passages, but on `14b-step4` (`split=True, world=1`) one process must backprop all **18
+     unsorted passages** simultaneously on top of the `16.2 GiB` trunk. If that OOMs, use a 2-pass
+     exact micro-batch trick: compute all 18 features `z` under `torch.no_grad()` in micro-batches
+     of `4–6`, compute exact `g = dL/dz` on the tiny `(18, D)` tensor, then micro-batch
+     `z_sub = model.extract_features(sub)` + `z_sub.backward(g_sub)` (exact full-prompt gradients,
+     matching CHEN Han's `micro_batch: 1`).
+   - **Head dropout & saving `aux["centred"]`:** `LoRAClassifier` currently has no `head_dropout`
+     (`dropout=0.05` is LoRA-only) and `Stage2Classifier.trainable_state()` strips `aux.*`
+     (lines 138–139). Apply `Dropout(0.1)` before both heads in training, save `aux["centred"]`'s
+     trained `weight`/`bias` directly as `centered_head.safetensors` (matching `kaggle_notebook.py`'s
+     existing `LORA_CENT_WEIGHTS` path — do not overwrite it with post-hoc `fit_centered_head`), and
+     evaluate both `plain` and `plain + centered` on `plain` and `testlike`.
+2. **Note the `ModernBERT-large` comparison difference:** `modernbert_v17` used `n_per_label=14,000`
+   plus `markbarney_1k × 2` (`+9,928` rows outside the cap) and kept `flag_kb_proxy_after_ruling`.
+   Keep `cap=13,000` + `match_weight` + after-ruling dropped as planned, and simply note those two
+   differences if comparing OOF against `v17`.
+3. **Save the submission slot on verbatim `V18 (GROUP_EMBED = False)`:** Commit `997649d` already
+   established that V18 (`0.705`) ran TF-IDF groups via the `NameError` fallback. An interactive
+   Kaggle commit (0 submissions) verifies the rebuilt `GROUP_EMBED = False` notebook passes replay
+   and runs cleanly; spend actual submission slots on **Step 6 (clean public stack)** and on the
+   first real upgrade (`2b` / `ModernBERT`) built on `GROUP_EMBED = False`.
+
