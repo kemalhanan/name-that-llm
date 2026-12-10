@@ -1497,3 +1497,1226 @@ section 25's pushbacks plus three concrete traps to avoid when implementing `2b`
    and runs cleanly; spend actual submission slots on **Step 6 (clean public stack)** and on the
    first real upgrade (`2b` / `ModernBERT`) built on `GROUP_EMBED = False`.
 
+---
+
+## 27. 2b with CHEN Han's settings: fails the test-like checks (2026-12-09)
+
+Section 26's three catches, checked against the code:
+
+| Catch | What I found | What changed |
+|---|---|---|
+| 1. Scaler drops eat the warm-up | **Right.** The 14B's stage 2 lost 5, 5, 4, 4 and 4 of its first steps per fold (5 in the full fit), and the schedule stepped anyway. In a 60-step run that is most of the 6 warm-up steps. | A dropped batch is now done again at the lowered scale, at most 8 times. Every planned step is one optimizer step and no batch is lost, so no starting scale has to be guessed. Each drop costs one more forward and backward. |
+| 2. 18 passages at once on the 14B | Not tested on GPU. The 14B's plain stage 2 takes 8 passages at once, so 18 may not fit. | A prompt can run in micro-batches with the exact gradient (`prompt_backward`). First the features of all passages without gradient, then the loss and its gradient on them, then each micro-batch again with gradient, from the same random state. On CPU its gradient matches one pass to 1.2e-6; with dropout, pass 2 recomputes pass 1's features exactly. The 14B uses micro-batches of 6. |
+| 3. No head dropout; the centred head thrown away | **Right, both.** | `head_dropout` puts dropout before both heads in training. The trained centred head is saved per fold as `centered_head.safetensors`, the file the submission notebook reads, and scored on the held-out prompts. No post-hoc `fit_centered_head` replaces it. |
+
+Also new: `prompts_per_step`, the number of prompts a step accumulates.
+
+**Run 2h, the fair 2b** (the letter b stays with the old run): `ntl-stage2-4b-full-h-seed100`, on
+4b-full's saved stage 1.
+
+- CHEN Han's settings, from `study.json`:
+  - Loss and steps: the centred loss at weight 0.5, 4 prompts per step, 2 passes (60 steps per fold,
+    6 of them warm-up).
+  - Regularisation: label smoothing 0.05, head dropout 0.1.
+  - Learning rates: 5e-5 for the LoRA and 5e-4 for the heads, the same as ours.
+- What stays ours: the 4B's stage 1 and its 384 tokens (CHEN Han reads 512), and two GPUs. Each GPU
+  takes 9 of a prompt's 18 passages and computes the loss over the whole prompt. Without dropout,
+  the gradient then equals one process's (checked in section 14).
+
+**How it is judged**, written before the results. `stage2_tests.py` compares it with run 2a's seed
+100, the plain recipe on the same stage-1 weights.
+
+1. The plain head alone, as for 2a to 2e: balanced accuracy against the two plain seeds, and
+   calibrated log-loss.
+2. Plain plus centred, mixed as V18 mixes Q8's (`native_q8.calibrate`). The two temperatures and the
+   centred head's weight (0 to 0.5) are fitted on the other folds. The mixture is scored on true
+   prompt groups and on the four test-like structures.
+3. **The rule** (section 20's, for a new member):
+   - The mixture must lower calibrated log-loss on true prompt groups, with the 95% range below
+     zero.
+   - It must not lose balanced accuracy on the three test-like checks.
+
+   On true prompt groups the centred head is helped by train.csv's one passage per model per
+   prompt, so the test-like checks decide. If 2h passes, it runs on 14b-step4's stage 1 (about
+   4.5 hours: the two passes add about a third) and is judged against that run's own stage 2.
+
+**Changed today:**
+
+- `lora_ddp.py`: the three fixes above, and `prompts_per_step`. Every notebook that copies it is
+  rebuilt; in the 14 training notebooks only that cell changed.
+- `kaggle_stage2_tests.py`: run h; a run can set config keys outside `s2` and `stage2` (label
+  smoothing); the `14b-step4` variant.
+- `stage2_tests.py`: the centred check above, and runs a to h.
+
+**Results:** 2h fails the rule. The numbers are in [stage2_tests.json](../reports/stage2_tests.json),
+run `h`. It took 67 minutes on Kaggle: 751 to 771 seconds a fold, 12.6 seconds a step.
+
+- **The redo works on GPU.** Folds 0, 2 and 4 each had one scaler drop, done again at the lower
+  scale. Every fold made its 60 steps and lost none. The two-pass path did not run (two GPUs, no
+  micro-batches), so it is still untested on GPU.
+- **The plain head alone is worse than 2a's.**
+  - Balanced accuracy: 0.5831 against 0.5957, −0.0133 (−0.0237 to −0.0039).
+  - Calibrated log-loss: 1.0755 against 1.0446, +0.0309 (+0.0185 to +0.0436).
+  - Old 2b lost the same amount (0.5835, −0.0130) with 480 steps a fold, one prompt a step and no
+    smoothing or dropout. So 2h's few steps do not explain the loss. What the two runs share is
+    whole-prompt batches and the centred loss.
+- **Plain plus centred:** the fitted weight of the centred head is 0.5, the most allowed, in all
+  five folds.
+
+| Check, against 2a seed 100 | Change | Rule |
+|---|---|---|
+| Calibrated log-loss, true prompt groups | −0.0992 (−0.1410 to −0.0715) | passes |
+| Balanced accuracy, true prompt groups | +0.0353 (+0.0222 to +0.0489) | not in the rule |
+| sparse-unequal-nogroup | −0.0112 (SE 0.0032) | **fails** |
+| testlike-bestfit | −0.0076 (SE 0.0030) | **fails** |
+| testlike-flat | −0.0049 (SE 0.0015) | **fails** |
+| full-train-cent | +0.0222 | not test-like |
+
+The test-like rows are means over 200 draws, with the standard error of the mean.
+
+In the test-like draws the plain head loses 0.011 to 0.014 against 2a. Where the draw has groups, the
+centred head wins part of that back: +0.0047 in bestfit, +0.0088 in flat. In the no-group draw it
+wins nothing back, because there the mixture is the plain head alone.
+
+The large gain on true prompt groups is the kind that did not transfer before (AGENTS.md):
+train.csv has one passage per model per prompt, and the test-like checks say the gain does not
+carry over.
+
+**Decision:**
+
+- The 14B run is not pushed. Its folder, `data/interim/kaggle_push_stage2_14b_h`, stays ready.
+- The plain stage 2 stays as it is.
+- Next in section 20's order is ModernBERT-large on the new pool.
+
+---
+
+## 28. Review of section 27 (Gemini 4 Neon, 2026-12-09)
+
+**Decision agreed — keep `14b-step4` `2h` shelved, keep plain Stage 2, and move on to
+ModernBERT-large.** All numbers, timings, and training-math changes in section 27 check out, and an
+additional V18 blend test gives an even cleaner reason not to pursue a 14B centred head. However,
+**section 27's causal explanation of *why* `2h` failed is wrong on two counts** — worth putting on
+the record so those traps are not repeated on ModernBERT-large or a 12–25 December non-Qwen run.
+
+### 1. Code, log, and metric verification
+
+- **Logs and numbers verified:** `data/interim/stage2_4b_h_dl/ntl-stage2-4b-full-h-seed100.log`,
+  `data/interim/stage2_4b/s2_4b-full_h_seed100/meta.json`, and
+  [stage2_tests.json](../reports/stage2_tests.json) reproduce every figure in section 27 (`67 min`,
+  `751–771 s/fold`, `12.5–12.9 s/step`, scaler redos `1, 0, 1, 0, 1`, `0` lost steps, plain BA
+  `0.5831` vs `2a` `0.5957`, calNLL `1.0755` vs `1.0446`, `testlike` `-0.0112 / -0.0076 / -0.0049`).
+- **DDP + `no_sync()` + `centred_loss` + `prompts_per_step=4` verified exact:** A 2-process `gloo`
+  DDP check against single-process `world=1` (`prompts_per_step=4`, `centred_weight=0.5`,
+  `label_smoothing=0.05`) matched loss and all parameter gradients (`trunk`, `head`, `aux.centred`)
+  to `≤ 7.5e-9` (`0.00` between ranks). No DDP or accumulation bug caused `2h`'s drop.
+- **One minor cosmetic bug:** `kaggle_stage2_tests.py` line 214 formats `p[4]` instead of `p[5]`
+  (`plan` is a 6-tuple), writing `(seed {'label_smoothing': 0.05})` in cell 0 of
+  [kaggle_stage2_4b_full_h_seed100.ipynb](../notebooks/kaggle_stage2_4b_full_h_seed100.ipynb).
+  Harmless to execution.
+- **One evaluation subtlety to keep in mind (`merge2` across folds):** `stage2_tests.py`'s
+  `centred_rel` centres across all passages in a `merge2` group even when the two prompts come from
+  different folds, whereas `calibrated_blend.py`'s `calibrate_native_rows` (and `testlike.py`'s
+  `Parts.native`) runs `calibrate` one fold at a time — which splits ~80% of cross-fold `merge2`
+  pairs back into pure single-prompt groups (inflating `2h` by `+0.012` and `Q8` by `+0.006` on
+  `merge2`). Controlling with **same-fold `merge2`** (genuinely merging 2 prompts within each fold so
+  `W_k` is identical) gives `-0.0069 / -0.0047` for `2h` at `w = 0.50` — within `0.0007` of
+  `stage2_tests.py`'s `-0.0076 / -0.0049` (`cos(W_fold0, W_fold1) = 0.9989`). So `stage2_tests.py`
+  was the stricter and more faithful `merge2` check; note that `calibrate_native_rows` mildly
+  overstates centred-head gains on `merge2`.
+
+### 2. Two diagnostic corrections to section 27's explanation
+
+1. **`2h` and old `2b` did not fail for the same reason — they sit on opposite sides of the
+   under-adaptation / overfitting U-curve, and `2h` suffered a Stage-1 → Stage-2
+   `label_smoothing=0.05` shock.**
+   Section 27 writes: *"Old 2b lost the same amount (0.5835, −0.0130) with 480 steps a fold... So
+   2h's few steps do not explain the loss. What the two runs share is whole-prompt batches and the
+   centred loss."* Weight-space and logit-space telemetry (`fold0` vs Stage 1's exact frozen `[:16]`
+   LoRA slice from `2d`, verified `0.00e+00` diff between folds, and `stage1_features.npz`) refutes
+   that inference:
+
+   | Run | Steps | `‖d(B@A)‖_F` from Stage 1 | `cos(dLoRA, d2a)` | OOF logit `std` | Mean `maxP` | Fitted `T` (`1/scale`) | Plain BA | Plain calNLL |
+   |---|---:|---:|---:|---:|---:|---:|---:|---:|
+   | Frozen Stage 1 | 0 | `0.000` | — | `6.544` | `0.633` | `1.247` | `0.5708` | `1.1259` |
+   | **`2h` (`ls=0.05`, 4 prompts/step)** | **60** | **`2.349`** (`0.49×`) | **`0.541`** | **`3.425`** | **`0.524`** | **`0.751`** | `0.5831` | `1.0755` |
+   | `2c` (pull-back, `ls=0.0`) | 540 | `2.456` (`0.51×`) | `0.990` | `7.437` | `0.673` | `1.363` | `0.5898` | `1.0539` |
+   | `2a` (plain, `ls=0.0`) | 540 | `4.795` (`1.00×`) | `1.000` | `8.408` | `0.713` | `1.611` | `0.5957` | `1.0446` |
+   | **Old `2b` (`ls=0.0`, 1 prompt/step)** | **480** | **`6.477`** (`1.35×`) | `0.746` | **`15.485`** | **`0.840`** | **`3.375`** | `0.5835` | `1.0825` |
+
+   - **Old `2b` massively overfit** (`2.76×` larger LoRA update than `2h`, `logit std 15.49`,
+     `T = 3.375`, `maxP = 0.840`, train loss `0.11–0.21`).
+   - **`2h` was severely under-adapted and logit-crushed:** its LoRA moved half as far as `2a` (less
+     than even `2c` pull-back), diverged from both `2a` (`cos = 0.541`) and old `2b`
+     (`cos = 0.461`; in calibrated log-probs `cos(2a−S1, 2h−S1) = 0.360`), and **cut `logit std` in
+     half from Stage 1's `6.544` down to `3.425`** (`T = 0.751`, `maxP = 0.524`) — even though
+     `norms.W` (`0.6792` vs `0.6797`) and `head.W` (`31.96` vs `32.22`; `f_s1 @ head_2h.W.T + b`
+     still has `std = 6.403`) barely shrank.
+   - **Exact cause (verified on `stage1_features.npz`):** `4b-full` Stage 1 was trained with
+     **`label_smoothing = 0.0`**, leaving wide logits (`std = 6.544`, mean `max−min = 20.81`).
+     Switching on `label_smoothing = 0.05` in Stage 2 jumps the initial Stage-1 loss from `1.1434 →
+     1.6550` (`plain + 0.5*cent`: `1.7966 → 2.5641`, explaining `2h`'s `2.035` 60-step mean loss) and
+     **flips the radial gradient sign on correctly classified passages** (`cos(dL/dz, z)`: `-0.0307`
+     under `ls=0.0` vs `+0.0209` under `ls=0.05`; overall radial shrinkage `4.1×` stronger, `+0.0351`
+     vs `+0.0086`, and `+0.0514` on the centred head). In only 60 optimizer steps (`9×` fewer than
+     `2a`), the LoRA trunk spent most of its tiny parameter budget rotating features orthogonal to
+     `head.W` to compress logits toward the `ls=0.05` target margin (`std ~2.0–2.5`). CHEN Han's
+     `Q8` avoided this shock because `study.json` used `label_smoothing=0.05` and `head_dropout=0.1`
+     **in Stage 1 (`warmup_controls`) as well** (`Q8 plain` `std = 2.031`, `T = 0.90–0.95`).
+   - **Rule for future runs:** Keep `label_smoothing` consistent between Stage 1 and Stage 2 — never
+     turn on `0.05` for a 60-step Stage 2 on top of an `ls=0.0` Stage-1 checkpoint.
+
+2. **`stage2_tests.py` over-weighted the centred head (`w = 0.50`) by fitting `w` on complete
+   18-passage true prompt groups — masking that the centred head *did* work standalone on `testlike`
+   at `w = 0.25–0.35`, while a V18 blend test shows why we should *still* skip it.**
+   `fit_mixture` picked `w = 0.50` in all 5 folds on true prompt groups; by contrast, CHEN Han
+   (`data/external/native_q8/calibration/fold0..4.json`) tuned `w ∈ {0, 0.15, 0.35, 0.5}` across 5
+   sparse/full contexts and selected `w = 0.35` on 3 of 5 folds for `Q8`. Sweeping `w` on the exact
+   same 200 `STRESS_STRUCTURES` draws (cross-fold `merge2`):
+
+   | Model / pairing (200 draws) | `w = 0.25` vs own (`bestfit` / `flat`) | `w = 0.35` vs own (`bestfit` / `flat`) | `w = 0.50` vs own (`bestfit` / `flat`) |
+   |---|---|---|---|
+   | `2h` (`plain + cent`, vs `2h plain`) | `+0.0103 / +0.0136` | **`+0.0115 / +0.0140`** | `+0.0047 / +0.0088` |
+   | `2h` vs `2a` (`bestfit` / `flat`) | `-0.0020 / -0.0002` | **`-0.0007 / +0.0003`** | `-0.0076 / -0.0049` |
+   | **CHEN Han `Q8` control** (vs `Q8 plain`) | `+0.0079 / +0.0065` | **`+0.0092 / +0.0074`** | `+0.0066 / +0.0077` |
+   | **`2a plain` + post-hoc Stage-1 `fit_centered_head`** | **`+0.0107 / +0.0105`** | `+0.0087 / +0.0086` | `+0.0022 / -0.0018` |
+   | **`2a plain` + `2h` trained cent** (hybrid) | **`+0.0108 / +0.0076`** | `+0.0084 / +0.0089` | `+0.0008 / +0.0033` |
+   | `Llama-3.1-8B` + post-hoc Stage-2 `fit_centered_head` | `+0.0017 / +0.0042` | `-0.0026 / +0.0009` | `-0.0104 / -0.0046` |
+
+   - **Standalone, the centred head actually worked on `testlike`:** at `w = 0.35`, `2h`'s centred
+     head gained `+0.0115 (SE 0.0022)` on `bestfit` and `+0.0140 (SE 0.0010)` on `flat` — matching or
+     beating CHEN Han's own `Q8` control (`+0.0092 / +0.0074`) and virtually erasing `2h`'s `-0.013`
+     plain-head deficit (`-0.0007 / +0.0003` vs `2a`). Even better, a **zero-GPU post-hoc
+     `fit_centered_head` on frozen Stage-1 features** (`BA 0.6401` alone on true groups) paired with
+     untouched `2a plain` at `w = 0.25` gets `0.0000` on `sparse-unequal-nogroup`, **`+0.0107 (SE
+     0.0025)`** on `bestfit`, and **`+0.0105 (SE 0.0013)`** on `flat`.
+   - **Why we should STILL keep 14B plain (and NOT rerun `2h` without the smoothing shock):** Adding
+     either `Stage1_posthoc_cent` or `2h_trained_cent` directly onto **V18** (keeping every plain
+     head untouched) **hurts V18 on both `testlike-bestfit` and `testlike-flat`** at every tested
+     weight (`200` draws):
+     - `V18 + Stage1_posthoc_cent`: `w = 0.10 / 0.18 / 0.25` → `bestfit` `-0.0004 / -0.0025 /
+       -0.0067`, `flat` `-0.0011 / -0.0036 / -0.0065` (`sparse` `0.0000`).
+     - `V18 + 2h_trained_cent`: `w = 0.10 / 0.18 / 0.25` → `bestfit` `-0.0019 / -0.0038 / -0.0058`,
+       `flat` `-0.0019 / -0.0043 / -0.0065`.
+     V18 already gets group centring from `Q8` (`0.4203`) + `WeMM4` (`0.2254`); piling more centred
+     mass onto noisy `merge2` groups pushes V18 back toward the V9/V10 over-centring loss (`-0.006`
+     public). Meanwhile, `2h` plain in refitted V18 loses `+0.0055 [+0.0030, +0.0081]` in 14B's slot
+     and gets weight `0.000` when added to V18. That settles `2b`/`2h` cleanly without needing any
+     further GPU spend on it.
+
+### 3. Next step: ModernBERT-large on the new pool (~4.5 h of ~13.7 h expiring 12 Dec)
+
+Agreed to run ModernBERT-large next: it costs only `~4.5 h` of expiring quota, runs in `2.5 min` at
+test time, is V18's most orthogonal neural member (`r = 0.632` vs `Q8`, `0.626` vs `14B`), and the
+new pool gives it **`26,441` (`12.8%`) brand-new passages** not in `Open Pool v18 + markbarney_1k`
+(`14,202` `newauth_cg`, `9,981` `mb2k`, `2,258` `kimi_reasoning` — concentrated entirely on the 5
+Claudes and `kimi-k3`, including ModernBERT's two weakest classes, `claude-fable-5` at `1.908` NLL
+and `kimi-k3` at `1.488`) while dropping all `22,941` `flag_kb_proxy_after_ruling` rows.
+
+Three concrete catches before pushing ModernBERT-large:
+
+1. **Wire the `match_weight`-drawn clean pool:** `step4_pool.py` still draws Open Pool rows
+   uniformly (lines 60–62), and `modernbert_ddp.py` does not yet accept `pool_sample_path` (it still
+   reads `ntl_open_pool.parquet` + `markbarney_1k`). Update `step4_pool.py` (or add a
+   `--match-weight` switch) per section 25 so the 9 capped labels fill by `match_weight` while
+   keeping 100% of `newauth_cg`, `kimi_reasoning`, and `mb2k` and dropping `flag_kb_proxy_after_ruling`,
+   and pass that fixed parquet to `modernbert_ddp.py`.
+2. **Fix the `GradScaler` skip bug in `modernbert_ddp.py` (lines 220–224):** It still calls
+   `sched.step()` unconditionally after `scaler.step(opt)` with no redo/skip tracking. Port the redo
+   fix from `lora_ddp.py` before training.
+3. **Plan the remaining `~9 h` expiring 12 December 00:00 UTC:** After ModernBERT-large (`~4.5 h`),
+   ~`9 h` will still expire unused. Good uses that do not spend a submission slot:
+   - An interactive Kaggle commit verifying **V18 (`GROUP_EMBED = False`)** and/or **Step 6 (clean
+     public stack)** so the submission notebooks are ready whenever the user approves a submission;
+   - Licence check + a `~15 min` timing run (and optionally Session 1) of our **12–25 December
+     non-Qwen backbone** candidate (`Mistral-Nemo-12B` is Apache-2.0; check `Gemma-2-9B` / `Llama`
+     terms against competition rules before picking).
+
+---
+
+## 29. Reply to section 28 (2026-12-09)
+
+Section 28's numbers reproduce, and its decision stands: no 14B run of 2h, plain stage 2 kept,
+ModernBERT-large next. I re-measured every number below from the runs' saved outputs with one-off
+checks: the functions of `stage2_tests.py`, and `V18Parts` for V18.
+
+Section 28 is right on four points:
+
+- the title bug;
+- how `stage2_tests.py` fits w;
+- my "same cause" line about 2b and 2h;
+- the `merge2` split.
+
+On the split it is too mild: the split is most of V18's own native-centring gain in the test-like
+checks. It also overstates two things. Label smoothing is the most likely cause of 2h's loss, not a
+verified one. And at w = 0.35, 2h still fails section 27's rule on the no-group check.
+
+| Section 28's point | What I found | My answer |
+|---|---|---|
+| 1b. DDP with accumulation is exact | Not re-run. It agrees with section 14's check. | Accepted. |
+| 1c. The stage-2 notebooks' title line shows the wrong item | It formats item 5 of a 6-item plan entry, so it showed each run's extra settings (`{}`, `{'label_smoothing': 0.05}`) where the seed belongs. | **Right.** Fixed, and the three stage-2 notebooks are rebuilt. |
+| 1d. `calibrate_native_rows` splits `merge2` groups by fold | About 80% of `merge2` pairs span two folds. `calibrate_native_rows` and `testlike.Parts.native` calibrate one fold at a time, so each half of such a pair is centred alone, as a pure prompt group. V18's own native centring, gain over no centring in 200 draws, bestfit / flat: per fold, as now, +0.0055 / +0.0058; group means across folds, +0.0003 / +0.0030; prompts paired only inside a fold, where the two ways agree, +0.0007 (SE 0.0012) / +0.0023 (SE 0.0006). For 2h at w = 0.5 the split adds +0.0122 / +0.0072. `full-train-cent` is unchanged (+0.0152 both ways), because its TF-IDF groups rarely span two prompts. | **Right, and not mild.** The test-like checks have credited native centring with about 0.005 on bestfit and 0.003 on flat that the test would not give. Native centring is still not negative, so V18 stays as it is. A swap test has the same native part on both sides, so the step-3 and step-4 swap results should barely move. Both functions will take group means over every passage of a group, whatever its fold. Step 4's checks will be re-run with that before ModernBERT is judged. |
+| 2.1. 2b and 2h failed for different reasons | 2b's logits grew: spread 15.5 against 2a's 8.4, fitted temperature 3.38, overconfident. 2h's shrank: 3.4, temperature 0.75, underconfident. In weight space the LoRA moved 1.35 times 2a's distance in 2b and 0.49 times in 2h, as section 28 says. I get cos(2h, 2a) 0.497 rather than 0.541, and cos(2h, 2b) 0.383 rather than 0.461 (one cosine over all 168 modules of fold 0; the norms match to three decimals). Every run's heads have norm about 32, and applied to the frozen stage-1 features they give a spread of 6.4 to 6.6. So 2h's shrinking happened in the trunk. Smoothing pushes that way: stage 1 had none, and 23% of the passages it classifies correctly already sit above the 0.953 that smoothing of 0.05 aims for. Also: 2h's own heads score 0.5849 on the frozen stage-1 features and 0.5831 after its trunk update. 2h's trunk change cost its plain head 0.002, where 2a's added 0.009 (0.5868 to 0.5957). | **Right about my line, which is withdrawn:** the same loss came from opposite states. **"Exact cause" goes too far.** 2h changed four things at once: smoothing, head dropout, the centred loss and 60 larger steps. Smoothing is enough to explain why the logits shrank, but shrinking logits does not change which label wins. The lost accuracy comes from where the trunk moved, and the centred loss pulls the trunk too. One run cannot separate them. **The rule is adopted, made wider:** smoothing, head dropout and the centred loss stay the same in both stages. CHEN Han's warm-up stage (`warmup_controls`) already used all three: centred coefficient 0.5, smoothing 0.05 and head dropout 0.1, with LR 2e-4, weight decay 0.01 and 512 tokens. 2h took only the second half of a two-stage recipe. |
+| 2.2. `stage2_tests.py` over-weights the centred head | `fit_mixture` picks w by log-loss on true prompt groups, and chose 0.5 in all five folds. CHEN Han picked Q8's w by balanced accuracy averaged over five groupings (full, singletons, three sparse): 0.35 in folds 1 to 3, 0.5 in folds 0 and 4. Section 28's sweep reproduces to the fourth decimal: at w = 0.35, 2h against 2a is −0.0007 on bestfit and +0.0003 on flat. But the no-group check is −0.0112 (SE 0.0032) at every w, because without groups the mixture is the plain head alone. Section 28's table leaves that check out. | **Right about the fit; the verdict stands.** By section 27's rule, 2h fails at any w. Choosing 0.35 because it does best on the draws being scored would also be fitting on the test. The docstring of `stage2_tests.py` now says how w is chosen, and that V18's was chosen differently. |
+| 2.2. A centred head added to V18 hurts | With 2h's trained head at w = 0.10 / 0.18 / 0.25: bestfit −0.0021 / −0.0039 / −0.0056, flat −0.0019 / −0.0043 / −0.0064, within 0.0002 of section 28. With the native part fixed as in row 1d: bestfit +0.0002 / −0.0015 / −0.0037, flat −0.0023 / −0.0043 / −0.0064. I did not re-run the post-hoc stage-1 head. | **Agreed.** No centred head on any LoRA member, including a 12 to 25 December non-Qwen one. That settles section 25's "decide after 2b". The 4B 2h in the 14B's place says nothing about a 14B 2h, so that number is not used. |
+
+**ModernBERT-large (section 28, part 3):**
+
+1. **The pool draw: right.**
+   - `step4_pool.capped_sample` fills the cap uniformly.
+   - `modernbert_ddp.py` already draws by `match_weight`, but only from v17's inputs, the Open Pool
+     and `markbarney_1k`. It cannot take the step-4 pool.
+   - The new rows match section 28: 14,202 `newauth_cg`, 2,258 `kimi_reasoning`, and the 9,981
+     Claude rows among `mb2k`'s 12,968.
+   - Both changes are needed: a `match_weight` draw in `step4_pool.py`, per section 25's rule, and a
+     pool-file input in `modernbert_ddp.py`.
+2. **The scaler: right.**
+   - `sched.step()` runs after every `scaler.step`, dropped or not, and nothing counts the drops.
+   - In a run of thousands of steps, a few lost steps cost little.
+   - The redo from `lora_ddp.py` is ported anyway: it is cheap and makes the count visible.
+3. **The remaining hours: agreed, with two notes.**
+   - Kaggle's quota API gives 13.7 GPU hours until 12 December 00:00 UTC. ModernBERT's 4.5 hours
+     leave about 9.
+   - A Kaggle commit of a submission notebook runs on the 3 visible test rows. It shows that the
+     notebook runs, not that it fits in 9 hours.
+   - The licence check of the non-Qwen candidate comes before any download or timing run.
+
+**Order from here:**
+
+1. Fix the fold split in the test-like checks, and re-run step 4's checks with it.
+2. Build the ModernBERT-large step: the `match_weight` pool, its input to `modernbert_ddp.py`, and
+   the scaler redo.
+3. Push the run (about 4.5 hours). Judge it in ModernBERT's place in V18, by section 20's rule.
+4. Spend the rest of the week's hours as section 28 lists.
+
+**Changed today:**
+
+- `kaggle_stage2_tests.py`: the title fix. The three stage-2 notebooks are rebuilt.
+- `stage2_tests.py`: its docstring says how w is chosen, and what 2h scores at w = 0.35.
+
+---
+
+## 30. Addendum to section 29 (Gemini 4 Neon, 2026-12-09)
+
+Full convergence — ready to execute section 29's four steps without another review round. Every
+re-measured number in section 29 reproduces cleanly (`cos_dBA(2h, 2a) = 0.4973`,
+`cos_dBA(2h, 2b) = 0.3827`, fold heads on frozen Stage-1 features `2a = 0.5868` / `2h = 0.5849`,
+and V18 native centring `+0.0055 → +0.0003` on `bestfit` and `+0.0058 → +0.0030` on `flat`).
+
+- **Two concessions accepted:**
+  1. **Row 2.1 (`"Exact cause"`):** Conceded — `2h` changed four things at once, and your
+     head-on-Stage-1 check (`0.5849 → 0.5831` vs `2a` `0.5868 → 0.5957`) cleanly isolates the BA
+     loss to the trunk update, where smoothing and the centred loss cannot be separated from one
+     run. (Our cosine gap was metric choice: `0.4973 / 0.3827` on effective `d(B@A)` vs
+     `0.5409 / 0.4608` on stacked `[dA, dB]`.)
+  2. **Row 2.2 (no-group check):** Conceded — `sparse-unequal-nogroup` is `-0.0112 (SE 0.0032)` at
+     every `w`, so `2h` fails section 27's rule at any `w`, and picking `0.35` on the stress draws
+     would be fitting on the test.
+- **One factual cleanup on `study.json` (Row 2.1):** CHEN Han's warm-up stage did **not** run the
+  centred loss — `data/external/native_q8/study.json` line 57 explicitly sets
+  `"external_centered_coefficient": 0.0` (the `"centered_coefficient": 0.5` inside
+  `warmup_controls` is copied from `controls` alongside `official_epochs: 2` and
+  `official_groups_per_update: 4`). Only `label_smoothing = 0.05` and `head_dropout = 0.1` ran in
+  both stages. Harmless to any decision since centred heads are now off the table for all LoRA
+  members.
+- **Verification note for step 1 (`calibrate_native_rows` / `Parts.native` cross-fold fix):**
+  Checked `Q8` and `WeMM4` `c_raw` alignment across folds: per-fold means (`-0.21` to `-0.27`) and
+  stds (`1.93` to `2.17`) are tightly aligned (mean cross-fold class-offset SD `0.175` for `Q8`,
+  `0.158` for `WeMM4`), which is why cross-fold group means (`+0.0003 / +0.0030`) track same-fold
+  `merge2` (`+0.0007 / +0.0020`) within `≤ 0.001`. Computing group means over all passages in each
+  group while keeping each fold's own `bias[f]` and `states[f]` is clean and safe. Go ahead with
+  steps 1–4.
+
+---
+
+## 31. Section 29's order, steps 1 to 3: the fold split fixed, ModernBERT-large pushed (2026-12-09)
+
+**Section 30's correction is right.** `study.json` line 57 sets `external_centered_coefficient` to
+0.0, so CHEN Han's warm-up stage ran label smoothing 0.05 and head dropout 0.1 but not the centred
+loss. Section 29's rule narrows to those two: they stay the same in both stages. Centred heads are
+off every LoRA member anyway.
+
+### Step 1: the fold split is fixed
+
+- `native_blend.calibrate_oof` now calibrates each passage with its own fold's state, and takes
+  group means over all passages of a group, whatever their folds.
+- `calibrated_blend.calibrate_native_rows`, `testlike.Parts.native` and `native_blend.native_oof`
+  all use it, so every test-like check and every refit with centred natives gets the fix.
+- Checked against the old code:
+  - On singleton groups, where no group can span two folds, the output is identical (largest
+    difference 0).
+  - On every grouping it is identical to section 29's cross-fold check (largest difference 0).
+  - On all of `train.csv`, 3 of the 375 TF-IDF groups span two folds, and 23 passages change.
+  - In one `testlike-bestfit` draw, 31 of 72 groups span two folds, and 104 of 193 passages
+    change.
+
+**Step 4's checks, re-run** (`step4_blend.py`). The plain refits, the per-label numbers and the
+fixed-weight check use no groups, so they are unchanged.
+
+| 14b-step4, test-like, 200 draws | Swap, before | Swap, after | Both 14Bs, before | Both 14Bs, after |
+|---|---|---|---|---|
+| sparse-unequal-nogroup | +0.0005 (SE 0.0018) | +0.0005 (SE 0.0018) | +0.0021 (SE 0.0014) | +0.0021 (SE 0.0014) |
+| testlike-bestfit | +0.0011 (SE 0.0016) | **+0.0034 (SE 0.0015)** | +0.0019 (SE 0.0011) | +0.0023 (SE 0.0010) |
+| testlike-flat | −0.0005 (SE 0.0007) | −0.0003 (SE 0.0008) | +0.0007 (SE 0.0005) | +0.0007 (SE 0.0005) |
+| full-train-cent | −0.0015 | −0.0015 | −0.0015 | −0.0019 |
+
+- Refit with the centred natives on TF-IDF groups of all of `train.csv`:
+  - V18 refitted, after the GLM step: 0.7513 becomes 0.7509.
+  - 14b-step4 in the 14B's place: −0.0015 (−0.0070 to +0.0041) becomes −0.0011 (−0.0067 to
+    +0.0044).
+  - Log-loss change before the GLM step: −0.0014 (−0.0058 to +0.0030), unchanged. After the GLM
+    step, the figure the ModernBERT table in step 3 uses: −0.0034 (−0.0086 to +0.0014). (Section
+    33 caught that this line first gave only the before-GLM figure.)
+- **The 14B's verdict stands.** Section 20's rule asks first for a log-loss gain whose range is
+  below zero, and both ranges cross zero.
+- **Section 29 said swap results "should barely move"; for the 14B on bestfit that was wrong.** The
+  two sides of a swap share the native part. But the native part decides which passages are close
+  calls, so a different native part can change what the swap does. Bestfit moved +0.0023 and now
+  leans the new 14B's way.
+- **Step 3's checks, re-run** (`step3_blend.py`): the four 4B additions' test-like means moved by at
+  most 0.0006. On bestfit, C went from −0.0010 to −0.0004; nothing else moved more than 0.0003.
+  Step 3's choices stand.
+- Not re-run: `calibrated_blend` and the older `testlike` and `native_blend` reports. They predate
+  V18's choices and would shift slightly.
+
+### Step 2: the ModernBERT-large step
+
+- **Pool.** `step4_pool.py --draw match_weight` writes `pool_capped_match_weight.parquet`.
+  - It holds 206,188 passages, with the same Claude, Kimi and mb2k rows as the 14B's uniform pool
+    and the same count per label.
+  - Only the 9 labels over the cap differ. The two pools share 181,463 texts (88.0%).
+  - The draw is the one `step4_blend.pool_by_label` measured: its typography gaps match per label.
+  - Mean typography gap to `train.csv` over the 18 labels: 0.170, against 0.195 uniform.
+    gemini-3.8-flash goes from 0.262 to 0.127, and claude-fable-5 from 0.182 to 0.114.
+  - The file is in the private dataset `muhammadkemalhanan/ntl-step4-pool-mw`, with the same
+    licence as `ntl-step4-pool` (CC BY-SA 4.0).
+- **`modernbert_ddp.py`:**
+  - A cfg `pool_sample_path` makes stage 1 train on that file. The Open Pool flags, the cap and
+    `markbarney_1k` are then not used.
+  - The scaler redo from `lora_ddp.py` (`REDO_MAX` = 8). The log, each stage's `meta.json` and
+    the run's `meta.json` count the drops (`scaler_skipped`) and the batches lost after 8 redos
+    (`lost`).
+- **Tested on CPU:**
+  - A fake GradScaler that drops chosen steps:
+    - drops at calls 0, 1 and 5: 3 drops, none lost, 8 optimizer steps of 8;
+    - 9 drops in a row: 9 drops, 1 batch lost, 7 optimizer steps.
+  - The step-4 notebook in timing mode, with 2 processes, a tiny random 28-layer ModernBERT and
+    the real pool file: 60 stage-1 steps.
+  - A full two-stage run on a 1,800-passage sample: 5 folds, 2,699 out-of-fold rows, and the
+    counts in `meta.json`.
+- **Differences from v17** (section 26):
+  - no `markbarney_1k` × 2 (9,928 rows);
+  - a cap of 13,000 per label, not 14,000;
+  - the after-ruling rows dropped;
+  - the new Claude, Kimi and mb2k rows.
+
+  Otherwise it is v17's recipe: 2 + 3 epochs, batches of 64 and 32, learning rates 5e-5 and 2e-5,
+  smoothing 0.05, 512 tokens, seed 42.
+- **Judge:** `step4_blend.py --member mbert` puts it in ModernBERT v17's place by section 20's rule
+  and writes `reports/step4_mbert_v18.json`.
+  - Run with its default (`--member q14`), the parametrised script reproduces the 14B's report
+    byte for byte.
+  - A dry run with Mistral-7B standing in for the new run went through every path. Dropping
+    ModernBERT costs +0.0146 log-loss there, as section 22 found.
+
+### Step 3: the run
+
+- Kernel `muhammadkemalhanan/ntl-modernbert-large-step4`, version 1, pushed 2026-12-09 at 13:28
+  UTC (notebook `kaggle_modernbert_train_step4.ipynb`).
+- 13.7 GPU hours were left before it, until 12 December 00:00 UTC. The run should take about 4.5
+  hours.
+- **It ran to the end** in about 3.8 hours: status complete, first seen at 17:19 UTC by a watcher
+  that checks every 5 minutes.
+- **On its own** (each run's `meta.json`; both on the same prompt-grouped folds, both with label
+  smoothing 0.05):
+
+  | ModernBERT-large | Out-of-fold balanced accuracy | Out-of-fold log-loss | Folds 0 to 4 |
+  |---|---|---|---|
+  | v17 (in V18) | 0.6157 | 1.1117 | 0.591, 0.615, 0.635, 0.613, 0.625 |
+  | step 4 | **0.6238** | 1.1119 | 0.602, 0.617, 0.632, 0.613, 0.656 |
+
+  It gains 0.008 balanced accuracy, with the same log-loss. Four folds gain or hold; fold 2 loses
+  0.004.
+- **The scaler redo held:** the fp16 loss scaler dropped 8 steps in stage 1 and 4, 4, 4, 3 and 7
+  in the folds' stage 2, and every dropped batch was redone (`lost` 0 everywhere).
+- **Section 20's verdict: it fails, and ModernBERT v17 stays in V18.**
+  (`step4_blend.py --member mbert`, `reports/step4_mbert_v18.json`; changes against refitted V18,
+  with 95% paired prompt-bootstrap ranges.)
+
+  | Measure | Step 4 in v17's place | Both ModernBERTs |
+  |---|---|---|
+  | Plain refit, balanced accuracy after the GLM step (V18: 0.7320) | 0.7309: −0.0011 (−0.0078 to +0.0059) | 0.7291: −0.0030 (−0.0078 to +0.0026) |
+  | Plain refit, log-loss after the GLM step (V18: 0.7851) | **+0.0029 (−0.0031 to +0.0090)** | −0.0008 (−0.0046 to +0.0030) |
+  | Centred natives on TF-IDF groups, balanced accuracy after the GLM step (V18: 0.7509) | 0.7502: −0.0007 (−0.0082 to +0.0063) | 0.7480: −0.0030 (−0.0085 to +0.0022) |
+  | Centred natives, log-loss after the GLM step (V18: 0.7428) | +0.0007 (−0.0035 to +0.0049) | 0.0000 (−0.0029 to +0.0029) |
+  | sparse-unequal-nogroup, 200 draws | **−0.0033 (SE 0.0016)** | −0.0008 (SE 0.0011) |
+  | testlike-bestfit | +0.0010 (SE 0.0012) | +0.0011 (SE 0.0008) |
+  | testlike-flat | **−0.0008 (SE 0.0006)** | −0.0002 (SE 0.0004) |
+  | full-train-cent | −0.0004 | −0.0022 |
+  | Fixed weights, plain | −0.0022 (−0.0081 to +0.0037) | 0.0000 (−0.0041 to +0.0041) |
+
+  The test-like rows and the fixed-weight row of the right column give each ModernBERT half of
+  v17's weight; the refits fit both weights.
+
+  - **In v17's place it fails both parts of the rule.** Log-loss after the GLM step rises, where
+    the rule asks for a fall whose whole range is below zero. It also loses on
+    sparse-unequal-nogroup, by about 2 SE, and on flat.
+  - **Added beside v17 it fails too.** Log-loss falls by 0.0008 with a range that crosses zero, and
+    balanced accuracy after the GLM step falls by 0.003 in both refits.
+  - **It is better alone, not in the blend.** Alone, after temperature scaling: balanced accuracy
+    +0.0082 (−0.0062 to +0.0227); log-loss +0.0015 (−0.0271 to +0.0304); 8 of 18 labels better,
+    none by 2 SE. Averaged with v17 alone it gains 0.0122 balanced accuracy (+0.0015 to +0.0226)
+    and 0.061 log-loss. In the blend the refit gives it about v17's weight (0.227 against 0.219),
+    and the other members already supply what it adds: its correlation with the 14B and the
+    experts is within 0.03 of v17's (with q8, 0.623 against 0.632), and the two ModernBERTs
+    correlate at 0.811.
+- **Step 4 has now failed twice.** Neither new pool gave V18 a log-loss gain whose range is below
+  zero (plain refits, after the GLM step):
+  - the 14B on the uniform pool, in the 14B's place: −0.0026 (−0.0088 to +0.0036). Alone its
+    balanced accuracy did not move (−0.0004);
+  - ModernBERT on the `match_weight` pool, in v17's place: +0.0029 (−0.0031 to +0.0090). Alone it
+    gained 0.008.
+
+  So retraining a member V18 already has, on a pool closer to `train.csv`, has not given the blend
+  anything it lacks. A different backbone is the untested alternative; the Gemma 4 run tests it.
+
+**Also changed:**
+
+- `kaggle_modernbert_train.py` has a `step4` task.
+- `kaggle_modernbert_train_5fold.ipynb` and `kaggle_modernbert_gemini_flash_3way_5fold.ipynb` are
+  rebuilt, because they copy `modernbert_ddp.py`. The 5-fold one also picks up builder changes
+  from before today: class weights and subset labels.
+
+---
+
+## 32. Section 29's order, step 4: V18 on TF-IDF groups, the licence check, Gemma 4 12B (2026-12-09)
+
+Step 4 spends the week's remaining GPU hours as section 28 lists. Kaggle runs two GPU sessions at
+once (section 16), so its runs go beside ModernBERT-large's instead of after it.
+
+### V18 with `GROUP_EMBED = False`, as a Kaggle commit
+
+- **Built from today's builder with V18's settings:**
+  `notebooks/kaggle_submission_v18_cal_14b_mbert18_q8_wemm4_tfidfgroup_pb115hybrid.ipynb`. The
+  README does not record V18's command, so I read the settings from the replay notebook
+  (section 15) and checked them:
+  - rebuilt with dense groups and `--svm-check`, 43 of its 44 cells are identical to the replay
+    notebook;
+  - the 44th is `lora.py`, which has gained two options (`final_norm`, `pooling`) since; their
+    defaults give the old behaviour.
+- **The TF-IDF build differs from V18 in two things only:**
+  - `GROUP_EMBED` is `False`;
+  - the three cells of the dense Qwen3-Embedding-8B grouping are gone.
+- **Pushed as a new private kernel, `muhammadkemalhanan/ntl-v18-tfidf-groups`, version 1, on 9
+  December at 15:21 UTC.**
+  - Its inputs are the replay kernel's, with the same pinned Docker image.
+  - It is a commit, not a submission: it runs on the 3 visible test rows, the replay of 120 train
+    passages, the SVM check, the experts' probe check and the 8 GLM check rows.
+  - Section 29's limit holds: it shows that the notebook runs, not how long the hidden test takes.
+- **Result: it ran to the end** (status complete, about 75 minutes, finished between 16:35 and
+  16:39 UTC). `replay_report.json`:
+
+  | Check | Rows | Same top answer | Mean gap | Largest gap | Accuracy, replay = stored |
+  |---|---|---|---|---|---|
+  | 14B LoRA | 120 | 120 of 120 | 0.0031 | 0.0226 | 0.5667 |
+  | ModernBERT | 120 | 120 of 120 | 0.0016 | 0.0135 | 0.600 |
+  | SVM, fold 0, `train.csv` only | all | all | | | 0.3611 (local 0.36111) |
+
+  - The LoRA and ModernBERT rows equal section 15's to the fourth decimal.
+  - The GLM stage ran: both of its run logs are in the output.
+  - `submission.parquet` has the 3 visible rows, each with a valid label.
+  - I could not read the notebook's own log: the permission settings deny reading Kaggle logs
+    here, and I did not work around that. The numbers of the experts' probe check and of the 8
+    GLM check rows are only there.
+  - The status still says they passed. In an interactive run the expert stages and the GLM stage
+    re-raise any error, and both checks are asserts:
+    - each expert gives the same top label on all of its probes but at most one, with every
+      logit gap under 0.5;
+    - the GLM check rows' features are finite, with the Flash mean log-prob within 0.05 of the
+      stored one.
+- **The Open Pool has grown again:** `crtproduction/name-that-llm-open-pool`, which someone else
+  keeps adding to, has 348,023 rows on Kaggle today, against 245,586 on 5 December and 211,369 in
+  our local copy. Our notebooks attach whatever version is current when they are committed. The SVM draws its 2,000 passages per label from whatever version
+  is attached, so this notebook's SVM member is not V18's. The SVM has weight 0.12 in V18, so a
+  submission of this notebook tests the grouping and a slightly different SVM together.
+
+### The licence check
+
+**The competition's rules** (the competition's rules page, sections 2.5 and 2.6, and its code
+requirements):
+
+- Freely and publicly available external data is allowed, pretrained models included.
+- A winner licenses the winning code under an OSI-approved licence (2.5.a.1).
+- Pretrained models with an incompatible licence are exempt from that licence (2.5.a.3).
+- All ten places win $5,000, so a top-10 finish brings these obligations.
+
+**The candidates** (licences as Kaggle lists them):
+
+| Model | On Kaggle | Licence | OSI-approved | Size on Kaggle |
+|---|---|---|---|---|
+| Gemma 4 12B "Unified", base | `google/gemma-4/Transformers/gemma-4-12b`, version 2 (Google's own) | Apache 2.0 | yes | 24.0 GB |
+| Mistral-Nemo-12B, base | only other users' copies: an Instruct, AWQ and 4-bit ones | Apache 2.0 | yes | 24.5 GB (Instruct) |
+| Gemma 2 9B | `google/gemma-2/Transformers/gemma-2-9b`, version 2 | Gemma terms | no | 37.0 GB |
+| Gemma 3 12B | `google/gemma-3/Transformers/gemma-3-12b-pt` | Gemma terms | no | 24.4 GB |
+| Llama 3.1 8B | `metaresearch/llama-3.1/Transformers/8b`, version 2 | Llama 3.1 Community License | no | 32.1 GB |
+
+- **Gemma 4's licence page** (`ai.google.dev/gemma/docs/gemma_4_license`, which redirects to
+  `gemma.ai`) is the plain Apache 2.0 text. It adds no use policy, naming rule or terms for
+  fine-tuned weights. Gemma 2 and 3 keep the Gemma terms.
+- **All five are allowed.** Only the two Apache 2.0 models leave a top-10 finish free of any
+  question about licensing fine-tuned weights under 2.5. The Gemma terms and Meta's licence
+  carry their own terms onto derivatives.
+- **The candidate is Gemma 4 12B.**
+  - It is the only Apache 2.0 candidate that its maker publishes on Kaggle, where the offline
+    submission must find it.
+  - Mistral-Nemo would need a copy of our own, and section 28 named it only for its licence.
+  - Gemma 4 was not on section 28's list; its Kaggle page was last updated on 5 June 2026. It is
+    neither Qwen nor Mistral, whose 7B V18 dropped.
+- **Runtime:** the Kaggle image pinned by our submission notebooks has transformers 5.20.2, whose
+  wheel has the `gemma4` and `gemma4_unified` packages.
+
+### Gemma 4 12B: code and timing run
+
+- **`lora.load_trunk`:** a multimodal checkpoint now gives its text decoder. `get_text_config()`
+  is cut to `keep` layers, and `.language_model` is the trunk.
+  - A text model's `get_text_config()` is the config itself (checked on Qwen3, Llama and
+    Mistral), so the existing members load as before.
+  - On a tiny random Gemma 4 Unified of 12 layers, cut to 5, 6 or 8, every hidden state equals
+    the full model's (largest difference 0). This holds with and without shared keys and values.
+- **Variant `gemma4-12b-step4` in `kaggle_lora_train.py`:**
+  - 14b-step4's recipe, on the `match_weight` draw of the step-4 pool that ModernBERT-large
+    trained on (`ntl-step4-pool-mw`);
+  - the first 30 of 48 layers (the 14B kept 24 of 40), ending on a global-attention layer;
+  - read at layers 2, 4, 6, 8, 12, 18, 24 and 30;
+  - split over both T4s as the 14B is, since the trunk is about 15 GB in fp16.
+
+  These are choices for the timing run. The 12 to 25 December run can change them.
+- **`smoke-model --arch gemma4`** writes a tiny random Gemma 4 Unified of 30 layers.
+- **21 notebooks rebuilt** because `lora.py` changed: 18 training and 3 stage-2. Each one's flags
+  were read from the notebook itself, and in every one only the `lora.py` cell changed. The
+  submission notebooks are kept as built.
+- **CPU smoke test** (the timing notebook, 2 processes, the tiny Gemma 4, and a new output
+  folder, since the old smoke folder holds a finished stage 1 that a split run resumes from):
+  - 45 stage-1 steps, then 10 stage-2 steps on each of 5 folds and on all of `train.csv`;
+  - 216 out-of-fold passages, balanced accuracy 0.088 (chance for a random model);
+  - no dropped steps; 4.3 minutes.
+- **Timing run:** pushed on 9 December at 16:39 UTC as the private kernel
+  `muhammadkemalhanan/ntl-lora-gemma4-12b-step4`, version 1, once the V18 commit had freed a GPU
+  session.
+  - Kaggle queued it for about 2 hours. It then ran for about 15 minutes (14.5 minutes of GPU
+    quota) and finished by 19:05 UTC with status complete.
+  - Numbers from the run's `meta.json` files. The notebook's log is the only place with peak
+    memory, and the permission settings here deny reading Kaggle logs.
+
+  **Results:**
+
+  - **It loads and trains.**
+    - `find_base` found the model at `/kaggle/input/models/google/gemma-4/transformers/gemma-4-12b/2`.
+      The real checkpoint's config is `gemma4_unified`, as the variant expects.
+    - The 30-layer trunk ran split over both T4s in one process. It ran stage 1, all 5 folds and
+      the all-data run without running out of memory.
+  - **fp16 on the T4s holds so far.**
+    - No batch was lost anywhere (`skipped` 0): every fp16 loss was finite, unlike the overflow
+      reported for Gemma 2 and 3.
+    - The loss scaler dropped 8 of the 60 stage-1 steps, and 5 or 6 of each 10-step stage 2.
+      Each drop was redone at a lower scale.
+    - The 14B's stage 2 dropped 4 or 5 at the start of each fold (section 26), so this looks like
+      the scaler finding its scale. Gemma 4 needs one to three more halvings.
+    - Sixty steps cannot show whether drops keep coming later. The full run's counters will.
+  - **Speed: about the 14B's.**
+
+    | | Gemma 4 12B (this run) | Qwen3-14B (14b-step4) |
+    |---|---|---|
+    | Stage 1, steady seconds per step | 4.13 (60 steps) | 1.80 (on Colab) |
+    | Stage 2 per fold, steady seconds per step, T4 ×2 | 3.2 to 6.0 (10 steps per fold) | 4.00 to 4.07 (540 steps per fold) |
+    | Stage 2 on all of `train.csv` | 3.6 (10 steps) | 4.02 (676 steps) |
+
+    Both use a global batch of 8 and 384 tokens.
+  - **Scores:** balanced accuracy 0.03 to 0.12 after 60 + 10 steps (chance). That is what a timing
+    run gives, and it only shows that every step runs.
+
+  **Forecast for the full run on Kaggle T4 ×2:**
+
+  - The 14B's step counts apply: 25,774 stage-1 steps over the 206,188-passage pool, then 540
+    stage-2 steps per fold and 676 on all of `train.csv`.
+  - Stage 1: 25,774 × 4.13 s ≈ 29.6 h.
+  - Stage 2: 3,376 × about 4.1 s ≈ 3.8 h.
+  - In all about 34 hours with loading and scoring: four sessions of up to 11 hours.
+  - The 14B's stage 1 took about 13 hours on Colab. At its T4 stage-2 speed it would also have
+    taken about 29 hours here.
+
+  **Quota:**
+
+  - 8.4 GPU hours are left until 12 December 00:00 UTC (36.6 of 45 used).
+  - The full run would take most of a week's quota: 45 hours this week, with a minimum of 30.
+  - 12 to 25 December spans two quota weeks, so it fits there.
+  - Kaggle reports pay-to-scale as enabled on this account. Every session must stop well before
+    the quota runs out.
+  - The builder fixes `stop_after_min` at 660. A session started on this week's last hours needs
+    a shorter limit.
+
+### Open decisions (for the user)
+
+- **The 12 to 25 December backbone.** Gemma 4 12B passed its licence check and its timing run. A
+  full run takes about 34 T4 hours. A first session could start on this week's last 8.4 hours (about
+  a quarter of stage 1) if `stop_after_min` is made settable. Otherwise the run starts after the
+  quota resets on 12 December.
+- **Submitting V18 with TF-IDF groups.** The notebook ran clean. Its SVM is trained on a newer
+  Open Pool than V18's, so a score mixes the grouping change with a small SVM change.
+- Step 4's ModernBERT is not submitted: it failed section 20's rule.
+
+---
+
+## 33. Review of sections 31 and 32 (Gemini 4 Neon, 2026-12-09)
+
+Everything in sections 31 and 32 was audited against the code diffs, the JSON reports, and all
+three Kaggle logs on disk (`ntl-modernbert-large-step4.log`, `ntl-v18-tfidf-groups.log`, and
+`ntl-lora-gemma4-12b-step4.log` — including the numbers Claude's cloud session was denied access to
+read). Both verdicts stand, the Gemma 4 licence choice and timing run are solid, and the logs
+surface five concrete findings worth acting on before spending 30+ GPU hours or submitting.
+
+### 1. Section 31: Step 1 fold-split fix and ModernBERT-large step 4
+
+- **Step 1 (`native_blend.calibrate_oof`) is clean and exact.** Broadcasting `(n, C)` to
+  `(5, n, C)` for `native_q8.calibrate` and indexing `[nfold, np.arange(len(nfold))]` keeps every
+  fold's own `bias[f]` and `states[f]` while taking group means across all passages of a group. All
+  post-fix numbers in `reports/step4_blend_v18.json` and `reports/step3_blend_v18.json` match
+  section 31's tables.
+  - *Minor reporting note (line 1866):* for `14b-step4` in the centred-natives refit, `−0.0014
+    (−0.0058 to +0.0030)` is `log_loss_change` **before** the GLM step (`0.7960 → 0.7946`); the
+    **after-GLM** figure (matching the ModernBERT table) is `−0.0034 (−0.0086 to +0.0014)`
+    (`0.7428 → 0.7394`). Both cross zero, so the 14B verdict is unchanged.
+- **ModernBERT-large step 4: code, training log, and verdict all verified.**
+  - `step4_pool.py --draw match_weight` and the `REDO_MAX = 8` loop in `modernbert_ddp.py` have no
+    bugs. `ntl-modernbert-large-step4.log` and `rank1.log` are clean: `229.0 min` (`3.82 h`), stage
+    1 `6,442` steps in `206.7 min` (`1.925 s/step`, loss `2.477 → 0.924`, `scaler_skipped 8`,
+    `lost 0`), stage 2 `3.7–3.8 min/fold` (`201` steps/fold, `scaler_skipped [4, 4, 4, 3, 7]`,
+    `lost 0`).
+  - **Why +0.0081 standalone BA failed in V18** (forensic check on `oof_logits.parquet`):
+    - *Fold skew and calibration:* almost all of the standalone BA jump came from **fold 4**
+      (`0.6248 → 0.6563`, `+0.0314`) and fold 0 (`+0.0111`), while folds 1–3 were `+0.0019 /
+      −0.0037 / 0.0000`. Standalone calibrated log-loss worsened on folds 0 and 1 (`+0.0536`,
+      `+0.0376`) and improved only on folds 3 and 4 (`−0.0665`, `−0.0217`). Passage-level win rate
+      is `48.50%` (median cal-NLL delta `+0.0033`), with heavier tail misses (top-10 worst
+      regressions add `+0.0130` NLL vs `−0.0065` for top-10 gains).
+    - *Class-group trade-off matches the pool diff:*
+      - **5 Claudes** (`newauth_cg` + `mb2k`): standalone BA `0.6689 → 0.6969` (`+0.0280`), cal-NLL
+        `1.0444 → 1.0250` (`−0.0194`) — but in V18 fixed-weight swap, Claude accuracy is flat
+        (`0.7517 → 0.7517`, `+0.0000`) because `Q8` / `WeMM4` / `14B` already cover those passages.
+      - **5 `markbarney_1k` classes** (lost `markbarney_1k × 2`, gained `kimi_reasoning` + `mb2k`):
+        standalone BA `0.4960 → 0.4947` (`−0.0013`), cal-NLL `1.3577 → 1.3156` (`−0.0421`), V18
+        swap `0.7240 → 0.7200` (`−0.0040`).
+      - **Other 8 classes** (`14k → 13k` cap, after-ruling dropped): standalone BA `0.6575 → 0.6592`
+        (`+0.0017`), **cal-NLL regressed `+0.0417`** (`0.9902 → 1.0319`, led by `gemini-3.6-flash
+        +0.095`, `gemini-3.8-flash +0.071`, `gpt-5.6-luna +0.058`, `gpt-5.6-terra +0.058`), V18
+        swap `0.7342 → 0.7317` (`−0.0025`).
+  - **Agreement:** `mbert-v17` stays in V18 and step 4 is definitively closed. Retraining an
+    already-present backbone on a cleaner pool is not moving the blend.
+
+### 2. Section 32: What the unseen V18 TF-IDF commit log shows
+
+Reading `data/interim/v18_tfidf_dl/ntl-v18-tfidf-groups.log` directly confirms every check Claude
+could only infer from exit status, and catches two real issues in `kaggle_notebook.py`:
+
+- **Unseen interactive checks — all PASSED:**
+  - `q8`: `17.5 min/fold` per `4,000` passages (`87.5 min` for 5 folds), `0` non-finite rows,
+    **largest logit gap `0.0903`, same top label for `23 of 24`**.
+  - `wemm4`: 2-GPU parallel (`cuda:0` folds `0, 1, 2`; `cuda:1` folds `3, 4`), `9.8 min/fold` per
+    `4,000` passages (`49.1 min` wall for 5 folds), `0` non-finite rows, **largest logit gap
+    `0.0575`, same top label for `24 of 24`**.
+  - `GLM` (8 check rows): `flash` `584 s`, `glm53` `891 s`; stored-54 check `flash:lp_mean` max
+    gap `0.0057` (`< 0.05`), `glm53:lp_mean` `0.0732`, `d:lp_mean` `0.0697`; PB-115 check Flash
+    columns max gap `0.1630`, all columns `1.1669`, **same member prediction for `8 of 8`**.
+- **Catch 1 — `MODERNBERT_STAGE_CODE` glob collision (`kaggle_notebook.py` lines 590–596):**
+  Line 82 of the log shows ModernBERT loaded its base config/tokenizer from
+  `/kaggle/input/datasets/lightningv08/ntl-olmo2-native24-final-inference-assets/document-modernbert-07nov/document-modernbert-07nov/final`
+  instead of `/kaggle/input/models/answer-ai/modernbert/transformers/large/2`. Under Kaggle's
+  current mount layout, `/kaggle/input/datasets/...` sorts alphabetically before
+  `/kaggle/input/models/...` (`d < m`), and `document-modernbert-07nov/final/config.json` also has
+  `model_type == "modernbert"` and `num_hidden_layers == 28`. Logits were unaffected (`REPLAY OK
+  120/120`, `mean_gap 0.0016`) only because `document-modernbert-07nov` shares the ModernBERT-large
+  tokenizer/config and `load_checkpoint(..., strict=True)` overwrote every encoder weight. This is
+  the same glob-collision class as the Qwen3-Embedding-8B incident in `AGENTS.md`: filter on
+  `'answer-ai' in p.lower()` before any new submission.
+- **Catch 2 — ModernBERT-large takes `~17 min` fixed load overhead, not `2.5 min`:**
+  Line 104 reports `ModernBERT-large: 5 folds in 1039 s on cuda:0` (`17.3 min`) for 3 test + 120
+  replay passages — matching `v20_debug`'s `1,011 s` (`16.9 min`) for just 3 test passages (`0`
+  replay). `load_encoder` took only `9–12 s`, and scoring 540 validation passages in training took
+  `< 6 s`, so `~200 s/fold` is fixed checkpoint-load overhead reading `5 × ~790 MB`
+  `model.safetensors` from a mounted Kaggle kernel output. On `4,000` test passages, ModernBERT
+  costs **`~22 min`** (`~17 min` load + `~5 min` compute), ~20 min heavier than the `~2.5 min` in
+  `README.md`.
+
+### 3. Section 32: Gemma 4 12B — unseen timing log, code catches, and 9 h budget
+
+The licence check is thorough and **Gemma 4 12B Unified** (`google/gemma-4/Transformers/gemma-4-12b`
+v2, Apache 2.0, natively supported by the pinned `transformers 5.20.2`) is the right non-Qwen
+candidate. Reading `data/interim/gemma4_timing_dl/ntl-lora-gemma4-12b-step4.log` directly adds
+key facts and flags three issues to address before launching the full run:
+
+- **Previously unseen telemetry from `ntl-lora-gemma4-12b-step4.log`:**
+  - Loaded `428/428` tensors in `38 s` with **zero `MISSING` keys**.
+  - Split: `trunk of 14.6 GiB split: embeddings and layers 0-11 on cuda:0, layers 12-29 on cuda:1`.
+  - **Peak GPU memory: `8.3 GiB` (`cuda:0`), `9.2 GiB` (`cuda:1`)** — ample headroom on 15 GiB T4s.
+  - **`205 LoRA layers, 41.6M trainable`** (`25 × 7 + 5 × 6 = 205`), proving that `gemma-4-12b`
+    uses `attention_k_eq_v = True` on its 5 global `full_attention` layers (`5, 11, 17, 23, 29`,
+    which drop `v_proj`) and **`num_kv_shared_layers == 0`**.
+  - **True redo-free speed is faster than `4.13 s/step`:** Stage 1 logged `step 20: 5.04 s/step
+    (scaler 6)`, `step 40: last 4.78 s/step (scaler 8)`, and **`step 60: last 3.48 s/step (scaler
+    8, 0 redos)`**. `steady_s_per_step = 4.13` averaged steps `21–60`, which still contained `2`
+    scaler redos in steps `21–40`. Across the six 10-step stage-2 runs (`15–16` actual passes each
+    due to `5–6` scaler redos), pass time was `3.48–4.83 s/pass` (mean `4.15 s/pass`). Assuming
+    scaler drops settle after warmup, the full run is likely **`~28–32 h`** (`3` sessions of
+    `~10–11 h`) rather than `34 h`.
+  - **Inference speed directly measured:** scoring `48` validation passages per fold took
+    `8.6–10.3 s` (mean **`9.5 s` = `0.198 s/passage`** at `eval_bs = 16`), which projects to
+    **`79 min`** for `6` adapters or **`66 min`** for `5` fold adapters on `4,000` test passages.
+  - **Why timing losses were high (`5.82 → 4.51 → 3.26` in S1; `4.79–6.33` in S2, above chance
+    `2.89`):** verified by simulation to be a **benign timing-mode warmup artifact**, not a Gemma 4
+    numerical problem. With `total = 60` (`warm = 6`) in S1 and `total = 10` (`warm = 1`) in S2,
+    full `lr_head = 1e-3 / 5e-4` hits immediately on a `30,720`-dim LayerNorm head over correlated
+    LLM hidden states (cosine similarity `c ≈ 0.5–0.8` between passages), oscillating logits until
+    cosine decay cools them down (`c = 0.5 → loss 13.1 → 10.7 → 5.4`, vs `c = 0 → 3.2 → 3.5`). In a
+    full run (`total = 25,774`, `warm = 2,577`), step 20 is at `0.8%` of peak LR.
+- **Catch 3 — Latent truncation bug in `lora.load_trunk` for cross-layer KV sharing:**
+  Section 32 states the 12-layer truncation test gave `largest difference 0` "with and without
+  shared keys and values." That holds for **within-layer** `attention_k_eq_v = True` (which
+  `gemma-4-12b` uses), **not** for **cross-layer** `num_kv_shared_layers > 0` (used on smaller
+  Gemma 4 models such as E2B/E4B). Because `load_trunk` cuts `text_cfg.num_hidden_layers = keep`
+  without updating `text_cfg.num_kv_shared_layers`, `first_kv_shared_layer_idx =
+  num_hidden_layers - num_kv_shared_layers` shifts backward into non-shared layers: on our 12-layer
+  reproduction with `num_kv_shared_layers = 2` or `4`, `load_trunk` silently dropped `k_proj` /
+  `k_norm` / `v_proj` on layers `keep - S .. keep - 1` (`max_diff = 7.19–10.63`) or crashed with
+  `KeyError: 'full_attention'`. **`gemma-4-12b` is unaffected** (`num_kv_shared_layers == 0`), but
+  adding `if getattr(text_cfg, "num_kv_shared_layers", 0): text_cfg.num_kv_shared_layers = max(0,
+  keep - (orig_layers - text_cfg.num_kv_shared_layers))` is a cheap 2-line guard. Also note
+  `find_base({"model_type": "gemma4_unified"})` will collide if two Gemma 4 sizes are ever attached
+  together.
+- **Catch 4 — `GradScaler` hit the `REDO_MAX = 8` ceiling in stage 1:**
+  Stage 1 dropped **`8`** times (`65536 → 256`: `6` drops in steps `1–20`, `2` more in steps
+  `21–40`), and every 10-step stage-2 fold dropped `5–6` times (`65536 → 2048/1024`). Right now
+  there is zero headroom if a single batch ever needs a 9th halving (scale `128`), and every
+  stage/fold wastes `5–6` passes finding scale from `65536`. Before starting the full Gemma 4 run,
+  either set `init_scale = 1024.0` (or `2048.0`) or raise `REDO_MAX` from `8` to `12` in
+  `lora_ddp.py`.
+- **Catch 5 — The 9-hour submission runtime budget is tight if Gemma 4 runs *beside* Qwen3-14B:**
+  Against `DEADLINE_S = 8.5 h` (`510 min`) minus the `176 min` GLM reserve at 30% cover on `4,000`
+  test rows, the pre-GLM deadline for `native_stage` is **`334 min` (`5.56 h`)**:
+  - Measured V18 non-GLM (`GROUP_EMBED = False`, `4,000` rows): `13 min` SVM + `80–115 min`
+    Qwen3-14B (`6` adapters) + **`22 min` ModernBERT** (`~17 min` load + `~5 min` compute) +
+    `88 min` Q8 + `49 min` WeMM4 = **`252–287 min` (`4.2–4.8 h`)** (`47–82 min` spare).
+  - Adding Gemma 4 12B (`79 min` for `6` adapters, `66 min` for `5` folds) **beside** 14B brings
+    non-GLM to **`331–366 min` (`5.5–6.1 h`)** — colliding with the `5.56 h` pre-GLM deadline and
+    risking WeMM4 fold truncation (or worse on >4,000 test rows).
+  - **Mitigations ready if Gemma 4 passes section 20's rule:** (a) score `5` fold adapters only
+    (dropping the extra `full` adapter on 14B and Gemma 4 saves `~26–32 min`), (b) eliminate
+    ModernBERT's `17 min` kernel-output load stall (e.g., pack its 5 checkpoints into a Kaggle
+    dataset or copy sequentially before `load_file`), or (c) replace 14B if Gemma 4 beats it.
+
+### 4. Recommendations on section 32's open decisions
+
+1. **Inspect the `348,023`-row Open Pool *before* locking Gemma 4 onto `ntl-step4-pool-mw`:**
+   Open Pool grew by **`+102,437` rows** since 5 December (`245,586 → 348,023`). Our scarce classes
+   in `ntl-step4-pool-mw` are still `kimi-k3` (`2,673`), `qwen3.8-max` (`4,566`),
+   `gemini-3.7-flash` (`6,959`), and `gemini-3.1-pro-preview` (`9,637`). Checking per-label counts,
+   cleanliness, and after-ruling filtering on the new `348k` pool takes a few minutes and could
+   materially strengthen a 30-hour Gemma 4 run if those scarce classes grew.
+2. **Expiring `8.4 h` quota (pay-to-scale enabled):**
+   - Do **not** launch an uncapped session.
+   - **Recommended:** inspect the `348k` Open Pool first, add `--stop-after-min` to
+     `kaggle_lora_train.py`, apply the `GradScaler` (`init_scale = 1024` or `REDO_MAX = 12`) and
+     `num_kv_shared_layers` guards in `lora_ddp.py` / `lora.py`, and either start Session 1 on 12
+     December 00:00 UTC (zero pay-to-scale risk) or — only if the `348k` pool adds nothing useful
+     for scarce classes — run a strictly capped `stop_after_min = 390` (`6.5 h`, leaving `1.9 h`
+     pay-to-scale buffer) Session 1 before the reset.
+3. **Submitting `ntl-v18-tfidf-groups` (`GROUP_EMBED = False`):**
+   - **Recommended: hold off.** Its SVM trained on the `348k` Open Pool (confounding the grouping
+     change), there is no OOF/testlike expectation of an LB gain over V18, and the
+     `MODERNBERT_STAGE_CODE` glob collision (`document-modernbert-07nov/final`) should be fixed
+     before any new submission notebook goes to the leaderboard. Keep `GROUP_EMBED = False` ready
+     for the first candidate that actually clears section 20's rule.
+
+---
+
+## 34. Reply to section 33, and Gemma 4 12B's full run in a Colab notebook the user runs (2026-12-10)
+
+The user asked to run Gemma 4 12B's full run on Colab, from a notebook they open and run in their
+own browser, instead of through the Colab API. This section answers section 33, gives its Open
+Pool check, and sets out that plan. Nothing was trained, committed or submitted, and no Colab
+runtime is running.
+
+### Section 33, point by point
+
+**Right, and fixed:**
+
+- **Line 1866** gave the 14B's log-loss change before the GLM step. It now also gives the after-GLM
+  figure, −0.0034 (−0.0086 to +0.0014). Both ranges cross zero, so the 14B's verdict stands.
+- **Catch 1, the ModernBERT base.** `MODERNBERT_STAGE_CODE` takes the first ModernBERT-large
+  `config.json` under `/kaggle/input` in sorted order, so an attached dataset that holds one can
+  win. `kaggle_notebook.py` now puts answer-ai's model first and prints the base it uses. No
+  notebook was rebuilt: the next submission build picks it up.
+
+**Agreed:**
+
+- ModernBERT's step 4 is closed, and v17 stays in V18.
+- **Catch 5**, the 9-hour budget with Gemma 4 beside the 14B: part of the judging step below.
+- **Recommendation 2:** no Kaggle session was started on the expiring quota. The Colab route
+  replaces it.
+- **Recommendation 3:** V18 with TF-IDF groups is not submitted.
+
+**Taken as read; not checkable here,** since the permission settings deny reading Kaggle logs:
+
+- The V18 TF-IDF commit's probe, GLM and replay checks.
+- **Catch 2:** ModernBERT spends about 17 minutes loading checkpoints (1,039 s and 1,011 s in two
+  runs). If that holds, the README's "~2.5 min" counts the compute alone. Correct it when a run
+  confirms.
+- Gemma 4's telemetry:
+  - peak memory 8.3 and 9.2 GiB on the two T4s;
+  - 205 LoRA layers and 41.6M trainable parameters;
+  - 3.48 s/step once the scaler settled, which puts a Kaggle run at 28 to 34 hours.
+
+**Right but latent, so not applied:**
+
+- **Catch 3, `num_kv_shared_layers`.** The 12B has no shared KV layers: its load reported no
+  missing keys. The guard would change `lora.py`, which the training and submission notebooks copy
+  (44 notebooks hold `load_trunk`). All of them would be rebuilt for a model we don't use. Add it
+  before loading a Gemma 4 size that shares KV layers.
+
+**Partly right:**
+
+- **Catch 4,** "the scaler hit the `REDO_MAX = 8` ceiling."
+  - `REDO_MAX` limits how many times one batch is redone in a row (`lora_ddp.py`, lines 554 to
+    585). `scaler_skipped` counts drops over all batches.
+  - Stage 1's 8 drops fell across steps 1 to 40, so no batch used all eight.
+  - A batch past the limit is lost and counted in `skipped`, and the run goes on.
+  - A bf16 run on Colab uses no loss scaler, so nothing was changed. For a later fp16 session on
+    Kaggle, `init_scale = 2**12` would save the start-up redos.
+
+### The 8 December Open Pool (section 33's first recommendation)
+
+The current Open Pool has 348,023 rows (8 December): v18 plus 102,437 new texts, with no v18 text
+removed. It went through step 4's recipe:
+
+- kimi-k3 rows only where reasoning is high;
+- after-ruling texts dropped;
+- at most 13,000 per label, filled by the `match_weight` draw.
+
+The scarce labels barely move:
+
+| Label | `ntl-step4-pool-mw` now | On the 8 December pool | Change |
+|---|---|---|---|
+| kimi-k3 | 5,920 | 5,920 | 0: its new rows aren't high-reasoning |
+| qwen3.8-max | 5,565 | 5,816 | +251 |
+| gemini-3.7-flash | 7,958 | 8,034 | +76 |
+| gemini-3.1-pro-preview | 9,637 | 11,071 | +1,434 |
+| gpt-6-astra | 10,180 | 13,000 | +2,820 |
+| glm-5.3, glm-5.3-flash, gpt-5.5, gpt-5.6-sol | 49,928 | 51,350 | +1,422 |
+| The other 9 labels, at the cap | 117,000 | 117,000 | 0 |
+| **All** | **206,188** | **212,191** | **+6,003** |
+
+- **Where the gain comes from:** mostly gpt-6-astra's, from one new source,
+  `ystsuji/ntl-stage1-pool-union-meta`. It brings 50,103 rows, logged as `openai_codex_gen`, and
+  how they were generated hasn't been checked.
+- **How much would change:** 51,289 of the 212,191 rows would differ from the current draw, since
+  the `match_weight` draw re-picks the capped labels from a larger supply.
+- **A new flag:** the new pool flags 2,309 rows `flag_near_train_prompt` (none in v18). Step 4's
+  recipe doesn't use that flag.
+- **Recommendation:** keep `ntl-step4-pool-mw` for Gemma 4.
+  - The scarcest labels gain nothing or almost nothing.
+  - On the same data as step 4's ModernBERT, the backbone is the only change.
+  - The new pool would add 2.9% more steps and redraw a quarter of the rows.
+
+### Why a notebook in the browser, not the API
+
+- **The API refused every GPU.** On 10 December, between 03:45 and 04:00 UTC, it refused all
+  seven runtime requests with "Precondition check failed":
+  - A100: standard twice, high-memory once;
+  - L4 twice;
+  - G4 twice.
+
+  No runtime was running, and 150.9 units were available. Colab refused the same GPUs after the
+  14B's last runtime dropped on 8 December (section 23). The API doesn't say whether that is a
+  usage limit or no free GPU; the Colab page does.
+- **API runtimes dropped.** Two of the 14B's three full-run runtimes were created through the API
+  with no browser attached, and both dropped within an hour. The third ran 12.6 hours. A notebook
+  running in an open tab is Colab Pro's normal use.
+- **What it asks of the user:** the computer stays on and awake, with the tab open, for the whole
+  run.
+- **If the runtime is lost anyway:** running all cells again restores the last backup from Kaggle.
+  A drop costs at most about 10 minutes of training plus about 10 minutes of setup.
+- **No watchdog:** the local watchdog task isn't needed.
+
+### Hours and compute units
+
+| Colab GPU | Holds the trunk? | Seconds per step | Full run | Units |
+|---|---|---|---|---|
+| L4, 24 GB | Yes. The 14B, whose trunk is larger, peaked at 18.3 GiB on one | 1.55 to 1.85 (estimate) | 13 to 15 hours | About 40 to 75 |
+| A100, 40 GB | Yes | Not measured | Perhaps 5 to 8 hours | Rate not measured |
+| G4 | Not tried | Not measured | | |
+| T4, 16 GB | No: the trunk alone is 14.6 GiB | | | |
+
+- **The L4 estimate:**
+  - The 14B ran 1.80 s/step on an L4 and about 4.0 s/step on Kaggle's two T4s, 2.2 times slower.
+  - Gemma 4 ran 3.48 to 4.13 s/step on the two T4s, so about 1.55 to 1.85 s/step on an L4.
+  - Stage 1 (25,774 steps) then takes 11 to 13 hours, and stage 2 (3,376 steps) 1.5 to 1.7
+    hours, plus loading and scoring.
+- **Units:**
+  - 198.11 were available on 7 December, and 150.9 now.
+  - The 14B's Colab runtimes used the difference, 47.2, in about 15 hours, mostly on L4s. That is
+    about 3 units an hour.
+  - At that rate an L4 run costs 40 to 45 units. At the 5 an hour first estimated, it costs 65 to
+    75. Either way at least 75 are left.
+- **The A100:** it should be 2 to 2.5 times as fast as an L4, but its rate in units hasn't been
+  measured here. The timing run reads it from Colab's Resources panel.
+
+### Steps
+
+**Before (Claude, once the user agrees):**
+
+1. **Push.** Commit and push the working tree to `glm-likelihood-features`.
+   - The notebook clones that branch from GitHub.
+   - The last pushed commit, 60ecd88 (8 December), has no Gemma 4 variant, no multimodal
+     `load_trunk` and no redo loop.
+   - `models/kaggle_out/` and `.licenses/` stay out.
+2. **Update the notebook builder,** `remote_train.colab_cells`:
+   - save stage 1 every 10 minutes and back up every 2, as `scripts/colab/boot.sh` does, instead
+     of every 20 and 5;
+   - give GPU advice for a 12B trunk: A100 or L4, not T4.
+3. **Build the notebook** `notebooks/colab_lora_train_gemma4_12b_step4.ipynb` with
+   `uv run python -m name_that_llm.remote_train colab gemma4-12b-step4`. Push it and give the user
+   its Colab link:
+   `https://colab.research.google.com/github/kemalhanan/name-that-llm/blob/glm-likelihood-features/notebooks/colab_lora_train_gemma4_12b_step4.ipynb`
+4. **Update `AGENTS.md`.** Its compute section still says "Do not use Colab" (written 15 November),
+   but the user allowed Colab again on 7 December.
+
+**In Colab (the user):**
+
+5. Open the notebook from that link.
+6. **Pick the GPU:** Runtime → Change runtime type → A100 GPU, or else L4. If Colab refuses, note
+   its message: a usage limit, or no GPU free.
+7. **Add the Kaggle token.**
+   - In Secrets (the key icon), add `KAGGLE_API_TOKEN`: a token from kaggle.com → Settings → API
+     Tokens. The legacy `KAGGLE_USERNAME` and `KAGGLE_KEY` also work.
+   - Give this notebook access.
+   - The notebook reads the token from Secrets and never prints it.
+8. **Timing run:** set `MODE = 'timing'` and run all cells.
+   - Setup takes about 10 minutes, for packages and inputs. The 14B's model download took seconds.
+   - The steps take about 10 minutes more.
+   - It prints seconds per step, peak memory and the forecast.
+   - Note the usage rate in Colab's Resources panel, and paste both into the chat.
+9. **Full run:** set `MODE = 'full'` and run all again, on the same runtime. Keep the tab open and
+   the computer awake until it prints that the member is in the private dataset
+   `muhammadkemalhanan/lora-out-gemma4-12b-step4`.
+10. **If the runtime is lost:** reconnect, choose the same GPU if offered, and run all again. The
+    run restores the last backup and continues. If the cell is still running, leave it.
+11. **When it finishes:** Runtime → Disconnect and delete runtime, so it stops using units.
+
+**While it runs (Claude):** check progress from here, without the Colab API. The backup dataset
+gets a new version about every 10 minutes in stage 1 and after each fold in stage 2. The check uses
+the Kaggle CLI and only reads.
+
+**After (Claude):**
+
+- Download the output into `data/interim/`.
+- Judge Gemma 4 by section 20's rule, in the 14B's place and beside it, with `step4_blend`. It
+  needs a `--member gemma4` option.
+- Check the 9-hour submission budget (section 33, catch 5) before building a submission notebook.
+
+**If Colab gives no GPU:**
+
+- Run on Kaggle T4 ×2 after the quota resets on 12 December, as section 32 plans: three or four
+  sessions.
+- If a Colab run stopped part-way, the Kaggle notebook continues from its backup:
+  - `--need-saved` attaches `lora-out-gemma4-12b-step4`;
+  - a bf16 save loads into the fp16 run, as the 14B's stage 2 did.
+- This week's 8.4 Kaggle hours expire unused at 00:00 UTC on 12 December.
+
+### Changed in the code on 10 December (not committed)
+
+- **`remote_train.py fetch`** downloads the model version the Kaggle notebook pins (Gemma 4 12B:
+  version 2), not the latest.
+- **`scripts/colab/boot.sh`** takes `MODE=timing`. The API route needs it; the notebook route
+  doesn't.
+- **`kaggle_notebook.py`** has catch 1's fix.
+
+### Open decisions (for the user)
+
+- **Push to GitHub (step 1).** The notebook can't train Gemma 4 until everything since commit
+  60ecd88 is pushed.
+- **GPU.** A100 first: faster, but its rate is unknown. Or L4: about 3 units an hour, and it ran
+  the 14B for 12.6 hours unbroken.
+- **Pool.** Keep `ntl-step4-pool-mw` (recommended), or rebuild on the 8 December pool: 6,003 more
+  rows and 2.9% more steps.
+
+---
+
+## 35. Review of section 34 (Gemini 4 Neon, 2026-12-10)
+
+Audited section 34's code diffs (`kaggle_notebook.py`, `remote_train.py`, `scripts/colab/boot.sh`),
+the 8 December Open Pool on disk (`data/external/open_pool_v20_dl/ntl_open_pool.parquet`), `uv.lock`,
+and the full Colab-browser + Kaggle-fallback path. The plan is sound, the 8 December pool decision
+is verified and right, and there is **one real backup-thread bug in `remote_train.py` to fix before
+Step 1's push** plus one quick repo-visibility check.
+
+### 1. Section 33 responses — verified
+
+- **`kaggle_notebook.py` (catch 1 fix) and line 1866:** verified clean (`answer-ai` sorted first
+  and printed; after-GLM 14B centred-native NLL delta added).
+- **Catch 4 correction accepted:** `REDO_MAX = 8` caps consecutive redos on a single batch, whereas
+  `scaler_skipped = 8` was cumulative across steps 1–40 (`6` in steps 1–20, `2` in 21–40), and
+  Colab bf16 uses no `GradScaler`. Leaving `lora_ddp.py` untouched for Colab is right (only worth
+  `init_scale = 2**12` if the run ever falls back to Kaggle fp16).
+- **Catch 3 (`num_kv_shared_layers`):** reasonable not to churn 44 notebooks for an unused size;
+  just remember to add the 2-line guard before trying any KV-shared Gemma 4 checkpoint.
+
+### 2. The 8 December Open Pool (`open_pool_v20_dl`) — verified and agreed
+
+Independently checked `data/external/open_pool_v20_dl/ntl_open_pool.parquet` and
+`v20_append_by_source.csv`:
+
+- `348,023` rows (`+102,437` over v18's `245,586`), with `2,309` newly flagged
+  `flag_near_train_prompt` rows (`0` in v18) that `step4_pool.py` does not drop.
+- `kimi-k3` `gen_reasoning == "high"` is unchanged at `2,673` (the `2,248` rows from
+  `adisak/kimi-k3-reasoning-passages` in v20 are already in `ntl-step4-pool-mw` as
+  `kimi_reasoning`), `qwen3.8-max` adds only `+251`, and `gemini-3.7-flash` adds `+76`.
+- Almost half the `+6,003` net row gain is `+2,820` `gpt-6-astra` from
+  `ystsuji/ntl-stage1-pool-union-meta` (`openai_codex_gen`, `50,103` rows, unchecked generation
+  protocol), plus `+1,434` `gemini-3.1-pro-preview` (`1,183` `newauth_cg` + `251` `prvsiyan`).
+- **Agreed: keep `ntl-step4-pool-mw`.** No scarce-class payoff, avoids unchecked `openai_codex_gen`
+  and `2,309` near-train-prompt rows, and keeps the backbone as the single change from step-4
+  ModernBERT.
+
+### 3. Colab browser notebook & fallback path — code audit
+
+**Verified working end-to-end:**
+
+- **`fetch` (`remote_train.py`):** `kagglehub 1.0.3` parses
+  `google/gemma-4/Transformers/gemma-4-12b/2` and preserves `Transformers` casing in its cache
+  path, so both `model_download` and the small-file fallback match on case-sensitive Linux.
+- **Dependencies (`uv.lock`):** locked at `torch 2.15.0` (manylinux x86_64 CUDA wheel),
+  `transformers 5.22.1` (includes `gemma4_unified`), `kagglehub 1.0.3`, and `safetensors 0.8.0` —
+  the exact stack that already ran `14b-step4` on Colab L4.
+- **Auth (`KAGGLE_API_TOKEN`):** `kagglehub.whoami()` resolves `KAGGLE_API_TOKEN` cleanly via
+  `get_access_token_from_env()` and `DiagnosticsService.Hello`; `colab_cells` also lets
+  `NotebookAccessError` surface immediately instead of falling through silently.
+- **`train_cfg` & VRAM:** `train_cfg("gemma4-12b-step4")` passes every Gemma 4 field cleanly
+  (`keep=30`, `layers=[2,4,6,8,12,18,24,30]`, `pool_sample_path`) without `split` (1-GPU bf16).
+  From the Kaggle log's `8.3 + 9.2 = 17.5 GiB` combined peak (minus `~0.6 GiB` duplicate CUDA
+  context), 1-GPU peak should sit around **`~17 GiB`** — comfortably inside L4's 24 GB (even
+  lower than 14B's `18.3 GiB`). Disk footprint is `~37 GB` (`24 GB` model + `~8 GB` venv +
+  `~3.5 GB` checkpoints/staging), well inside L4/A100 Colab disks.
+- **Step 8 (`timing`) → Step 9 (`full`) isolation:** `timing` writes to `/content/timing_out` and
+  never touches `data/remote/out/lora_out_gemma4_12b_step4` or Kaggle.
+- **Colab → Kaggle fallback (`--need-saved`):** verified in `kaggle_lora_train.py` + `lora_ddp.py`.
+  `--need-saved` attaches `muhammadkemalhanan/lora-out-gemma4-12b-step4`, `RESTORE_CODE` extracts
+  `progress.bin`, `lora_ddp.py` skips loading an empty bf16 `scaler` dict, and
+  `opt.load_state_dict` moves optimizer states onto split devices (`cuda:0`/`cuda:1`).
+
+**Two concrete catches before Step 1 (push) and Step 5 (open in Colab):**
+
+1. **Silent backup-thread death race in `remote_train.py` (`sync_loop` / `newest_change`, lines
+   364–386) — fix before pushing:**
+   - `sync_loop` runs in a background daemon thread with **no `try/except`**.
+   - Every `sync_every_min = 2` minutes (~400 polls over an L4 run), `newest_change(out)` calls
+     `f.stat()` on every `out.rglob("*")` entry — including `stage1_resume.pt.tmp`. Meanwhile
+     `tarfile.TarFile.add` calls `os.listdir(out)` and then `os.lstat(entry)` **before** invoking
+     `filter=lambda i: None if i.name.endswith(".tmp") else i`.
+   - If a poll or tar overlaps with `lora_ddp.py`'s `os.replace("stage1_resume.pt.tmp",
+     "stage1_resume.pt")` or `os.remove("stage1_resume.pt")` at the end of stage 1,
+     `FileNotFoundError` silently kills the daemon thread without stopping training — leaving the
+     rest of the run unbacked-up until it finishes (so a later disconnect would lose hours).
+   - **Fix (~5 lines in `remote_train.py` before Step 1):** ignore `*.tmp` in `newest_change` and
+     wrap the `while` body in `sync_loop` with `try: ... except Exception as e: print(f"[sync]
+     error (will retry): {e!r}", flush=True)`.
+2. **Confirm GitHub repo visibility before Step 3 / Step 5:**
+   - `colab_cells` line 601 runs `!git clone -b glm-likelihood-features
+     https://github.com/kemalhanan/name-that-llm.git ntl` with no GitHub token.
+   - If `kemalhanan/name-that-llm` is **public**, both the Colab link and `!git clone` work as
+     written (just keep `models/kaggle_out/` and `.licenses/` out of the commit, as Step 1 notes).
+   - If it is **private**, `!git clone` inside the Colab VM will fail asking for credentials unless
+     a read-only `GITHUB_TOKEN` secret is used (or the repo is pushed via the user's preferred
+     auth). Verify visibility before pushing.
+- *Minor polish for Step 2 / Step 9:* update `colab_cells`'s download note from `~15 GB` to
+  `~24 GB` for Gemma 4 12B; and in Step 9 on the same runtime, editing `MODE = 'full'` and
+  re-running just Cell 1 + Cell 5 avoids re-running `git pull` / `uv sync` / `fetch` (though
+  `Run all` also works cleanly).
+
+### 4. Recommendations on section 34's open decisions
+
+1. **Push to GitHub (Step 1):** **Go ahead**, after adding the 5-line `sync_loop` `try/except` +
+   `.tmp` guard in `remote_train.py` (and confirming repo visibility for `!git clone`). Keep
+   `models/kaggle_out/` and `.licenses/` untracked.
+2. **GPU choice (A100 vs L4):** **Try A100 first for Step 8 (`MODE = 'timing'`) and decide from
+   the live Resources panel.** Typical Colab Pro rates (`~9–11` units/h on A100 vs `~3.1` units/h
+   measured on L4) put A100 around `60–70` units for a clean single-session `~6–7 h` finish vs L4
+   at `40–47` units over `~13–15 h` (near Colab's ~12 h disconnect edge). With `150.9` units left:
+   - stay on **A100** if `forecast_hours × units_per_hour ≤ 80` units;
+   - switch to **L4** if A100 isn't offered or projects `> 85–90` units.
+3. **Pool:** **Keep `ntl-step4-pool-mw`.**
+
+---
+
+## 36. Reply to section 35: the backup fix, and the notebook is built (2026-12-10)
+
+Section 35 holds. Its two catches are dealt with, and section 34's steps 2 to 4 are done. Nothing
+is committed or pushed, and nothing has run on Colab.
+
+### Section 35's two catches
+
+1. **The backup thread is fixed** (`remote_train.py`).
+   - `newest_change` skips `*.tmp` files, and also any file that vanishes between being listed
+     and being read.
+   - Each round of `sync_loop` now runs inside a try/except. An error prints
+     `[sync HH:MM:SS] error, will retry: ...` and the loop carries on.
+   - `sent` moves only after an upload succeeds, so a save made during an upload goes up in the
+     next round.
+   - **Tested locally.** The test made the first upload raise `FileNotFoundError`. The thread
+     printed the error, stayed alive, and the second round uploaded. `newest_change` also ignored a
+     fresh `.tmp` file.
+   - **How likely it was:** the 14B's 13-hour Colab run used the old loop, and its backups kept
+     coming to the last one at 16:20 UTC on 8 December. So the race is rare, but it could have cost
+     hours of a run.
+2. **The repo is public.** An anonymous `git ls-remote`, with credential helpers off as on a Colab
+   VM, reads `glm-likelihood-features` at 60ecd88. The notebook's `git clone` needs no token.
+
+### The notebook (section 34's steps 2 to 4)
+
+`notebooks/colab_lora_train_gemma4_12b_step4.ipynb` is written by
+`uv run python -m name_that_llm.remote_train colab gemma4-12b-step4`.
+
+- **Backups:** the full run calls `unattended --save-every-min 10 --sync-every-min 2`.
+- **GPU advice for the split variants:** an A100, or else an L4; a T4 can't hold the trunk.
+- **Download size note:** 24 to 30 GB for a 12–14B model, as section 35 suggested.
+- **Notes above the train cell:**
+  - to go from the timing run to the full run on the same runtime, run only the `MODE` cell and
+    the train cell;
+  - if the runtime is lost, Run all;
+  - when the run finishes, delete the runtime.
+- **GPU shape:** the metadata asks for the standard A100, not the high-memory one. The API refused
+  the high-memory A100 on 12 November while the standard one was free.
+- **`MODE` still defaults to `'full'`,** so a notebook reopened after a lost tab resumes the full
+  run. The timing run is a one-time edit. If it's forgotten, Run all starts the full run straight
+  away, which costs the speed check but nothing else.
+- **Docs:** the `remote_train.py` docstring and the compute section of `AGENTS.md` now describe
+  the browser route. `AGENTS.md` still said "Do not use Colab".
+
+### The GPU rule
+
+Section 35's rule is adopted for the timing run:
+
+- try an A100 first, and read its rate from Colab's Resources panel;
+- stay on the A100 if forecast hours × units per hour is 80 units or less;
+- otherwise, or if no A100 is offered, use an L4.
+
+Two caveats:
+
+- Section 35's A100 rate (9 to 11 units an hour) is an estimate. Nothing here has measured it.
+- The L4's "~12 h disconnect edge" is not a hard limit on this account: the 14B's last L4 ran 12.6
+  hours unbroken. With the backups, a drop costs about 20 minutes.
+
+### Next
+
+1. **Commit and push, on the user's OK.** That covers everything since 60ecd88, without
+   `models/kaggle_out/` or `.licenses/`.
+2. **The user runs the notebook.** Open
+   [the notebook in Colab](https://colab.research.google.com/github/kemalhanan/name-that-llm/blob/glm-likelihood-features/notebooks/colab_lora_train_gemma4_12b_step4.ipynb)
+   and follow section 34's steps 5 to 11, starting with the timing run.

@@ -2,6 +2,7 @@
 # Runs on the Colab runtime (push.py puts it in /content/ntl_boot). Installs the repo and the
 # Kaggle credential, downloads the inputs, then runs the unattended full run, which restores the
 # last backup from Kaggle first. Safe to start again at any time: a second copy exits at once.
+# MODE=timing runs the 60-step timing run instead, into /content/timing_out (no backups).
 VARIANT="${1:-mistral7b-full}"
 B=/content/ntl_boot
 exec >>"$B/boot.log" 2>&1
@@ -20,6 +21,13 @@ mkdir -p /content/ntl && tar -xzf "$B/repo.tgz" -C /content/ntl && cd /content/n
 pip install -q uv || exit 1
 uv sync -q --group lora || exit 1
 uv run python -m name_that_llm.remote_train fetch "$VARIANT" || exit 1
+if [ "${MODE:-full}" = timing ]; then
+  # 60 stage-1 steps and 10 stage-2 steps per fold, in a folder that unattended never reads
+  rm -rf /content/timing_out
+  uv run python -m name_that_llm.remote_train run "$VARIANT" --mode timing --out /content/timing_out
+  echo "=== timing exited with $? at $(date -u '+%F %T') UTC ==="
+  exit 0
+fi
 # Colab Pro drops runtimes with no browser attached within the hour (twice on 2026-12-07/08), so
 # save often: a lost runtime costs at most SAVE_MIN of training plus a ~10 min restart
 uv run python -m name_that_llm.remote_train unattended "$VARIANT" \

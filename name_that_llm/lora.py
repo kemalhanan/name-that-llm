@@ -105,14 +105,21 @@ def load_trunk(
     """The first ``keep`` decoder layers of the base model, frozen, final norm switched off
     (kept with ``final_norm``: an embedding model's output is read after it).
 
+    A multimodal checkpoint (Gemma 4 12B "Unified") gives its text decoder: its text config is
+    cut, and the image and audio inputs are dropped. A text model's ``get_text_config()`` is
+    the config itself, so Qwen, Llama and Mistral load as before.
+
     With ``device2`` (inference only), a trunk too large for ``device`` is split over the two
     (``split_trunk``): the 24-layer Qwen3-14B trunk is ~19 GB in fp16, a T4 holds 15 GB."""
     cfg = AutoConfig.from_pretrained(base_dir)
-    cfg.num_hidden_layers, cfg.use_cache = keep, False
-    if getattr(cfg, "layer_types", None) is not None:
-        cfg.layer_types = cfg.layer_types[:keep]
+    text_cfg = cfg.get_text_config()
+    text_cfg.num_hidden_layers, text_cfg.use_cache = keep, False
+    if getattr(text_cfg, "layer_types", None) is not None:
+        text_cfg.layer_types = text_cfg.layer_types[:keep]
     kw = {"attn_implementation": attn_implementation} if attn_implementation else {}
     trunk = AutoModel.from_pretrained(base_dir, config=cfg, dtype=dtype, **kw)
+    if text_cfg is not cfg:
+        trunk = trunk.language_model
     # .to(dtype) too: transformers before 4.56 ignores ``dtype=`` and would load fp32
     trunk = trunk.to(dtype=dtype)
     if not final_norm:

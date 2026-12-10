@@ -33,6 +33,13 @@ Needs ``data/interim/lora14b_step4/oof_logits.parquet`` (from the Kaggle kernel
     uv run python -m name_that_llm.modeling.step4_blend
 
 Writes ``reports/step4_blend_v18.json``.
+
+With ``--member mbert`` it judges step 4's ModernBERT-large the same way, in ModernBERT v17's place:
+``data/interim/modernbert_step4/oof_logits.parquet`` from the Kaggle kernel
+``ntl-modernbert-large-step4`` (``modernbert_step4_out/``), trained on
+``step4_pool.py --draw match_weight``. Writes ``reports/step4_mbert_v18.json``.
+
+    uv run python -m name_that_llm.modeling.step4_blend --member mbert
 """
 
 import json
@@ -62,7 +69,27 @@ from name_that_llm.step4_pool import KEEP_ALL, available
 
 app = typer.Typer()
 
-NEW = "14b-step4"
+# the V18 member step 4 replaces -> its run, step 4's run, and the names and report used for them
+CANDIDATES = {
+    "q14": {
+        "old_run": "lora14b_full",
+        "new_run": "lora14b_step4",
+        "old": "old 14b-full",
+        "new": "14b-step4",
+        "both": "14Bs",
+        "place": "the 14B's place",
+        "report": "step4_blend_v18.json",
+    },
+    "mbert": {
+        "old_run": "modernbert_v17",
+        "new_run": "modernbert_step4",
+        "old": "old mbert-v17",
+        "new": "mbert-step4",
+        "both": "ModernBERTs",
+        "place": "ModernBERT's place",
+        "report": "step4_mbert_v18.json",
+    },
+}
 # for the overlap audit: folder, and how its stage-1 pool was drawn
 OTHERS = {
     "4b-full": ("lora4b_full", "match_weight"),
@@ -156,25 +183,34 @@ def pool_by_label(labels: list[str], train: pd.DataFrame) -> dict:
 
 
 @app.command()
-def main(draws: int = 2000, stress_draws: int = 200):
+def main(
+    draws: int = 2000,
+    stress_draws: int = 200,
+    member: str = typer.Option("q14", help="The V18 member step 4 replaces: q14 or mbert."),
+):
+    spec = CANDIDATES[member]
+    new_name, old_name = spec["new"], spec["old"]
     v = V18Parts()
     rows = np.arange(len(v.y))
     ba = lambda p: balanced_accuracy(v.y, p, v.k)
     boot = make_prompt_bootstrap(v.prompt, draws)
-    new = load_run(v, "lora14b_step4")
-    old = load_run(v, "lora14b_full")
+    new = load_run(v, spec["new_run"])
+    old = load_run(v, spec["old_run"])
     avg = log_softmax((old + new) / 2)
     t_old, t_new = 1 / fit_temperature(old, v.y), 1 / fit_temperature(new, v.y)
-    out = {"temperature": {"old 14b-full": round(t_old, 4), NEW: round(t_new, 4)}}
+    out = {"temperature": {old_name: round(t_old, 4), new_name: round(t_new, 4)}}
 
-    # each 14B alone, and the two averaged
+    # each run alone, and the two averaged
     cal_old, cal_new, cal_avg = (calibrated_rows(v, x) for x in (old, new, avg))
     out["alone"] = {
-        "old 14b-full": {
+        old_name: {
             "plain": round(ba(old.argmax(1)), 4),
             "cal_log_loss": round(cal_old.mean(), 4),
         },
-        NEW: {"plain": round(ba(new.argmax(1)), 4), "cal_log_loss": round(cal_new.mean(), 4)},
+        new_name: {
+            "plain": round(ba(new.argmax(1)), 4),
+            "cal_log_loss": round(cal_new.mean(), 4),
+        },
         "both averaged": {
             "plain": round(ba(avg.argmax(1)), 4),
             "cal_log_loss": round(cal_avg.mean(), 4),
@@ -223,12 +259,12 @@ def main(draws: int = 2000, stress_draws: int = 200):
     logger.info(f"per label: {out['per_label_summary']}")
 
     # refitted V18: swap, add, drop; plain native heads, then V18's centred ones on TF-IDF groups
-    members[NEW] = new
+    members[new_name] = new
     sets = {
         "V18 refitted": V18_MEMBERS,
-        f"{NEW} in the 14B's place": [m if m != "q14" else NEW for m in V18_MEMBERS],
-        f"+ {NEW} (both 14Bs)": V18_MEMBERS + [NEW],
-        "q14 dropped": [m for m in V18_MEMBERS if m != "q14"],
+        f"{new_name} in {spec['place']}": [m if m != member else new_name for m in V18_MEMBERS],
+        f"+ {new_name} (both {spec['both']})": V18_MEMBERS + [new_name],
+        f"{member} dropped": [m for m in V18_MEMBERS if m != member],
     }
     out["refit"] = refit(v, members, sets, boot)
     groups = prompt_groups(v.text)
@@ -260,21 +296,23 @@ def main(draws: int = 2000, stress_draws: int = 200):
         except (AssertionError, FileNotFoundError, KeyError) as e:  # other folds, or not here
             logger.warning(f"overlap: skipping {name} ({type(e).__name__}: {e})")
     cal = {m: calibrated_rows(v, lps[m]) for m in lps}
-    others = ["q8", "wemm4", "mbert", "svm", *(n for n in OTHERS if n in lps)]
+    others = ["q8", "wemm4", *(m for m in ("mbert", "q14") if m != member), "svm"]
+    others += [n for n in OTHERS if n in lps]
     out["overlap"] = {
         a: {b: overlap(v, lps, cal, a, b) for b in others if b != a}
-        for a in ("q14", NEW, "4b-B", "4b-C")
+        for a in (member, new_name, "4b-B", "4b-C")
     }
-    out["overlap"]["q14 vs " + NEW] = overlap(v, lps, cal, "q14", NEW)
+    out["overlap"][f"{member} vs {new_name}"] = overlap(v, lps, cal, member, new_name)
     out["overlap_sampling"] = {name: s for name, (_, s) in OTHERS.items()}
     logger.info(
-        f"overlap, {NEW} vs q8: {out['overlap'][NEW]['q8']}; q14 vs q8: {out['overlap']['q14']['q8']}"
+        f"overlap, {new_name} vs q8: {out['overlap'][new_name]['q8']}; "
+        f"{member} vs q8: {out['overlap'][member]['q8']}"
     )
 
-    # test-like checks: V18's weights kept; the 14B swapped, or half its weight moved to the new one
+    # test-like checks: V18's weights kept; the member swapped, or half its weight moved to the new one
     new_lp = log_softmax(new / t_new)
-    w = V18["q14"][0]
-    variants = {"swap": 1.0, "both 14Bs, half each": 0.5}
+    w = V18[member][0]
+    variants = {"swap": 1.0, f"both {spec['both']}, half each": 0.5}
     out["testlike"] = {}
     for st in STRESS_STRUCTURES:
         n_draws = 1 if (st.base >= 1.0 and st.sigma == 0.0) else stress_draws
@@ -285,7 +323,7 @@ def main(draws: int = 2000, stress_draws: int = 200):
             nat = v.native_lp(rs, grp, st.native_cent)
             b = balanced_accuracy(v.y[rs], v.predict(rs, nat), v.k)
             for name, f in variants.items():
-                extra = f * w * (new_lp[rs] - v.lp["q14"][rs])
+                extra = f * w * (new_lp[rs] - v.lp[member][rs])
                 d[name].append(balanced_accuracy(v.y[rs], v.predict(rs, nat, extra), v.k) - b)
         out["testlike"][st.name] = {
             name: {
@@ -301,13 +339,13 @@ def main(draws: int = 2000, stress_draws: int = 200):
     base_pred = v.predict(rows, native)
     out["fixed_weights_plain"] = {
         name: paired_ci(
-            v.y, v.predict(rows, native, f * w * (new_lp - v.lp["q14"])), base_pred, v.k, boot
+            v.y, v.predict(rows, native, f * w * (new_lp - v.lp[member])), base_pred, v.k, boot
         )
         for name, f in variants.items()
     }
     logger.info(f"fixed weights, plain: {out['fixed_weights_plain']}")
 
-    path = REPORTS_DIR / "step4_blend_v18.json"
+    path = REPORTS_DIR / spec["report"]
     path.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
     logger.info(f"wrote {path}")
 

@@ -593,7 +593,10 @@ if MBERT_WEIGHT > 0:
             and json.load(open(p)).get('num_hidden_layers') == 28
         ]
         assert m_bases, 'attach answer-ai/modernbert/Transformers/large/2'
-        m_base = m_bases[0]
+        # answer-ai's model first: an attached dataset can hold another ModernBERT-large config
+        # (lightningv08's document-modernbert-07nov/final sorted first in V18 TF-IDF's run)
+        m_base = sorted(m_bases, key=lambda p: 'answer-ai' not in p.lower())[0]
+        print(f'ModernBERT base: {m_base}', flush=True)
     else:
         m_root = f'../data/interim/{MBERT_DIR}'
         m_base = os.environ.get('NTL_MBERT_BASE', '../data/interim/tiny_modernbert')

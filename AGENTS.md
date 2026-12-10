@@ -31,7 +31,7 @@ name_that_llm/              the package
   kaggle_notebook.py          builds the submission notebook
   kaggle_lora_train.py        builds the LoRA training notebooks (VARIANTS)
   kaggle_glm_features.py      builds the GLM-likelihood-on-train.csv notebooks (GPU or --tpu)
-  remote_train.py             LoRA training off Kaggle (no longer used, see Compute below)
+  remote_train.py             LoRA training off Kaggle: Colab, and its browser notebook (see Compute)
   modeling/                   out-of-fold measurement: train, blend, lora_blend, glm_blend,
                               native_blend, testlike (test-like validation), glm_compare
 notebooks/                  GENERATED Kaggle notebooks (+ 1.0-eda.ipynb)
@@ -39,7 +39,7 @@ reports/                    metrics JSON/CSV per run, figures
 references/                 design notes and plans, one per step
 gui/                        static browser GUI explaining the blend (build_data.py -> data.js)
 gui3d/                      three.js explorer of the V18 model; chapters in gui3d/js/chapters/
-scripts/colab/              Colab runtime helpers (no longer used)
+scripts/colab/              Colab API runtime helpers (unused since 2026-12-10, see Compute)
 data/, models/*.joblib      not tracked: raw data, Open Pool, interim logits, trained models
 ```
 
@@ -147,10 +147,15 @@ Rules for these files:
 
 ## Compute and storage (user preferences)
 
-- **Train on Kaggle only (since 2026-11-15).** Training notebooks run on Kaggle GPU T4 ×2 (built by
-  `kaggle_lora_train.py`), and the weekly GPU quota may be spent freely. Do not use Colab: the
-  Colab path (`remote_train.py`, `notebooks/colab_lora_train_*.ipynb`, `scripts/colab/`) is kept
-  only as history. Submission notebooks run offline on Kaggle GPU T4 ×2.
+- **Train on Kaggle, and on Colab for long runs.** Training notebooks run on Kaggle GPU T4 ×2
+  (built by `kaggle_lora_train.py`), and the weekly GPU quota may be spent freely. Colab was off
+  from 2026-11-15 and is allowed again since 2026-12-07 for long runs (the step-4 14B's stage 1
+  ran there). Since 2026-12-10 the user runs Colab notebooks in their own browser: the Colab API
+  refused every GPU, and its runtimes with no tab dropped within the hour.
+  - `remote_train.py colab <variant>` writes the notebook. It clones the pushed
+    `glm-likelihood-features` branch, so push before the user opens it.
+  - Colab Pro's compute units are scarce: ask before a full run.
+  - Submission notebooks run offline on Kaggle GPU T4 ×2.
 - **Never use Google Drive.** Back up run state and outputs to **private Kaggle datasets**.
 - Push notebooks with the Kaggle CLI, for example `uvx --with six kaggle kernels push -p <dir>`.
 - **In a Claude Code cloud session, reach Kaggle through its HTTP API, not the Kaggle MCP connector or

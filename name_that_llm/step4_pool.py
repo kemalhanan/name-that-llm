@@ -21,7 +21,16 @@ rows kept). Writes ``data/interim/step4/pool_capped.parquet`` (text, model, sour
 training notebooks read from a private Kaggle dataset (cfg ``pool_sample_path``), and
 ``reports/step4_pool_counts.json``.
 
+With ``--draw match_weight`` the rest of each label's cap is filled by ``match_weight`` instead
+(weighted sampling without replacement, keys ``u ** (1 / w)``), as ModernBERT v17 drew its Open
+Pool rows in ``modernbert_ddp.build_stage1_dataframe``. This is ModernBERT-large's pool for step 4
+(plan sections 25 and 29): only the data changes from v17, not how it is drawn. The KEEP_ALL rows,
+the cap, the seed and the after-ruling drop are the same, so the two pools differ only in which
+Open Pool rows fill the 9 capped labels. Writes ``pool_capped_match_weight.parquet`` and
+``reports/step4_pool_counts_match_weight.json``; ``step4_blend.pool_by_label`` makes the same draw.
+
     uv run python -m name_that_llm.step4_pool
+    uv run python -m name_that_llm.step4_pool --draw match_weight
 """
 
 import json
@@ -37,6 +46,7 @@ app = typer.Typer()
 
 MB2K = EXTERNAL_DATA_DIR / "mb2k" / "passages.csv"
 KEEP_ALL = ("newauth_cg", "kimi_reasoning", "mb2k")
+DRAWS = ("uniform", "match_weight")
 OUT = INTERIM_DATA_DIR / "step4"
 
 
@@ -51,35 +61,51 @@ def available(labels: set[str]) -> tuple[pd.DataFrame, int]:
     return d[~drop].reset_index(drop=True), int(drop.sum())
 
 
-def capped_sample(d: pd.DataFrame, cap: int, seed: int) -> pd.DataFrame:
-    """Per label: every KEEP_ALL row, then Open Pool rows drawn uniformly up to ``cap``."""
+def capped_sample(d: pd.DataFrame, cap: int, seed: int, draw: str = "uniform") -> pd.DataFrame:
+    """Per label: every KEEP_ALL row, then Open Pool rows up to ``cap``, drawn uniformly or, with
+    ``draw="match_weight"``, by ``d.match_weight`` (missing weights count as 1)."""
+    assert draw in DRAWS, draw
     parts = []
     for i, (label, g) in enumerate(d.groupby("model")):
         keep = g[g.source.isin(KEEP_ALL)]
         assert len(keep) <= cap, f"{label}: {len(keep)} kept rows exceed the cap {cap}"
         rest = g[~g.source.isin(KEEP_ALL)]
         rng = np.random.default_rng([seed, i])
-        parts += [keep, rest.iloc[rng.permutation(len(rest))[: cap - len(keep)]]]
-    return pd.concat(parts, ignore_index=True)
+        if draw == "uniform":
+            order = rng.permutation(len(rest))
+        else:
+            w = rest.match_weight.fillna(1.0).clip(lower=1e-6).to_numpy()
+            order = np.argsort(-(rng.random(len(rest)) ** (1.0 / w)))
+        parts += [keep, rest.iloc[order[: cap - len(keep)]]]
+    return pd.concat(parts, ignore_index=True)[["text", "model", "source"]]
 
 
 @app.command()
-def main(cap: int = 13_000, seed: int = 12):
+def main(
+    cap: int = 13_000,
+    seed: int = 12,
+    draw: str = typer.Option("uniform", help="uniform or match_weight"),
+):
     train = pd.read_csv(RAW_DATA_DIR / "train.csv")
     labels, train_texts = set(train.model), set(train.text.str.strip())
 
     d, n_dropped = available(labels)
-    s = capped_sample(d, cap, seed)
+    if draw == "match_weight":
+        mw = pd.read_parquet(NEW_POOL, columns=["text", "match_weight"]).drop_duplicates("text")
+        d = d.merge(mw, on="text", how="left")
+    s = capped_sample(d, cap, seed, draw)
     assert not s.text.str.strip().isin(train_texts).any(), "the pool holds train.csv text"
     assert set(s.model) == labels and s.text.is_unique
     assert s.model.value_counts().max() <= cap
 
     OUT.mkdir(parents=True, exist_ok=True)
-    path = OUT / "pool_capped.parquet"
+    suffix = "" if draw == "uniform" else f"_{draw}"
+    path = OUT / f"pool_capped{suffix}.parquet"
     s.to_parquet(path, index=False)
     report = {
         "cap_per_label": cap,
         "seed": seed,
+        "draw": draw,
         "after_ruling_texts_dropped": n_dropped,
         "rows": len(s),
         "per_label": s.model.value_counts().sort_index().to_dict(),
@@ -90,7 +116,7 @@ def main(cap: int = 13_000, seed: int = 12):
             "per_source": d.source.value_counts().to_dict(),
         },
     }
-    rpath = PROJ_ROOT / "reports" / "step4_pool_counts.json"
+    rpath = PROJ_ROOT / "reports" / f"step4_pool_counts{suffix}.json"
     rpath.write_text(json.dumps(report, indent=1) + "\n")
     print(f"cap {cap}: {len(s):,} of {len(d):,} rows ({n_dropped:,} after-ruling texts dropped)")
     print(f"-> {path}; counts in {rpath}")

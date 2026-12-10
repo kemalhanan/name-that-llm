@@ -31,11 +31,10 @@ import typer
 from name_that_llm.config import EXTERNAL_DATA_DIR, INTERIM_DATA_DIR, RAW_DATA_DIR, REPORTS_DIR
 from name_that_llm.glm_member import GLM_LABELS, fit_member, glm_mass
 from name_that_llm.modeling.glm_blend import MEMBERS, likelihood_matrix, oof_member
-from name_that_llm.modeling.native_blend import NATIVE_DIR
+from name_that_llm.modeling.native_blend import NATIVE_DIR, calibrate_oof
 from name_that_llm.modeling.postprocess import balanced_accuracy, sinkhorn
 from name_that_llm.modeling.testlike import V10, V11, log_softmax
 from name_that_llm.native_member import prompt_groups
-from name_that_llm.native_q8 import calibrate
 
 app = typer.Typer()
 
@@ -129,22 +128,17 @@ def load_native_expert(expert_dir: Path, ids: np.ndarray, model_key: str):
 
 
 def calibrate_native_rows(expert: dict, rows: np.ndarray, groups: np.ndarray, use_cent: bool):
-    """Calibrate a native expert on ``rows`` using ``groups``, one fold at a time."""
-    k = len(expert["classes"])
-    out = np.zeros((len(rows), k), dtype=np.float64)
-    nf = expert["nfold"][rows]
-    for f in range(5):
-        m = nf == f
-        if m.any():
-            out[m] = calibrate(
-                expert["plain"][rows][m][None],
-                expert["cent"][rows][m][None],
-                expert["bias"][f : f + 1],
-                groups[m],
-                [expert["states"][f]],
-                use_cent,
-            )[0]
-    return out
+    """Calibrate a native expert on ``rows`` using ``groups``: each passage with its own fold's
+    state, each group centred over all of its passages whatever their folds (``calibrate_oof``)."""
+    return calibrate_oof(
+        expert["plain"][rows],
+        expert["cent"][rows],
+        expert["nfold"][rows],
+        expert["bias"],
+        expert["states"],
+        groups,
+        use_cent,
+    )
 
 
 def load_pb115_matrix(pb115_dir: Path, ids: np.ndarray) -> tuple[np.ndarray, list[str]] | None:

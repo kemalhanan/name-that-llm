@@ -6,10 +6,18 @@ Imports ``modernbert`` as a sibling module when copied into a Kaggle notebook.
 Pipeline:
   * Stage 1: 2 epochs on Open Pool v17 (excluding near-train prompts & contaminated gemini-3.7)
     + Mark Barney's 5-model 1k dataset (999 clean Vertex gemini-3.7-flash, 989 kimi-k3 high,
-    glm-5.3, glm-5.3-flash, qwen3.8-max), length-bucketed DDP across 2x T4.
+    glm-5.3, glm-5.3-flash, qwen3.8-max), length-bucketed DDP across 2x T4. With
+    ``pool_sample_path`` in the cfg, stage 1 trains on that parquet's rows instead, drawn
+    beforehand: step 4 of references/2026-12-02-top10-zero-budget-plan.md uses
+    ``step4_pool.py --draw match_weight`` (206,188 passages, at most 13,000 per label).
   * Stage 2: From Stage-1 weights, fine-tune 5 prompt-grouped folds (``GroupKFold(5)`` by
     ``prompt_id`` on ``train.csv``) and score each held-out fold to build ``oof_logits.parquet``.
   * Saves ``stage1/``, ``fold0..4/``, ``oof_logits.parquet``, and ``meta.json`` under ``cfg["out"]``.
+  * When the GradScaler finds inf/NaN gradients, it lowers its scale and drops the optimizer step.
+    Since 9 December the same batch is then done again at the lower scale, up to ``REDO_MAX`` times,
+    as in ``lora_ddp.py``. The log and the meta files count the drops (``scaler_skipped``) and the
+    batches lost after ``REDO_MAX`` redos (``lost``). Before, a dropped batch was lost, the schedule
+    stepped anyway, and nothing counted the drops (plan section 28).
 """
 
 import gc
@@ -57,6 +65,7 @@ except ImportError:  # inside this package
     )
 
 RANK = 0
+REDO_MAX = 8  # times a batch is done again after the GradScaler drops its step (65536 -> 256)
 
 
 def log(msg: str):
@@ -65,8 +74,14 @@ def log(msg: str):
 
 
 def build_stage1_dataframe(cfg: dict, labels: list[str]) -> pd.DataFrame:
-    """Load and clean Open Pool v17 + Mark Barney 1k for Stage 1 pre-training."""
+    """Stage 1's passages: a sample drawn beforehand (cfg ``pool_sample_path``), or Open Pool v17
+    cleaned and drawn by ``match_weight`` plus Mark Barney 1k."""
     label_set = set(labels)
+    if cfg.get("pool_sample_path"):
+        df = pd.read_parquet(cfg["pool_sample_path"], columns=["text", "model"])
+        df = df[df["model"].isin(label_set) & df["text"].notna()].reset_index(drop=True)
+        log(f"Stage 1: fixed pool sample {cfg['pool_sample_path']}: {len(df):,} rows")
+        return df
     pool = pd.read_parquet(cfg["pool_path"])
     n_raw = len(pool)
     pool = pool[pool["model"].isin(label_set)].copy()
@@ -173,7 +188,8 @@ def train_epochs(
     tag: str = "train",
     class_weight: torch.Tensor | None = None,
 ):
-    """Run DDP fp16 training with length-bucketed batches and gradient accumulation."""
+    """Run DDP fp16 training with length-bucketed batches and gradient accumulation; returns the
+    seconds taken, the steps made and the GradScaler's drops."""
     lengths = np.array([len(x) for x in ids], dtype=np.int32)
     per_rank_bs = global_bs // world
     assert global_bs % world == 0 and per_rank_bs % micro_bs == 0, (global_bs, world, micro_bs)
@@ -186,7 +202,7 @@ def train_epochs(
     criterion = nn.CrossEntropyLoss(weight=class_weight, label_smoothing=label_smoothing)
 
     model.train()
-    step = 0
+    step, scaler_skipped, lost = 0, 0, 0
     t0 = time.time()
     loss_sum, loss_n = 0.0, 0
     for ep in range(epochs):
@@ -196,31 +212,41 @@ def train_epochs(
             if max_steps > 0 and step >= max_steps:
                 break
             my_idx = b_idx[rank::world]
-            opt.zero_grad(set_to_none=True)
-            step_loss = 0.0
-            for a in range(accum):
-                sub = my_idx[a * micro_bs : (a + 1) * micro_bs]
-                if len(sub) == 0:
-                    continue
-                inp, att, yb = collate_batch([ids[i] for i in sub], pad_id, y[sub])
-                inp = inp.to(device, non_blocking=True)
-                att = att.to(device, non_blocking=True)
-                yb = yb.to(device, non_blocking=True)
-                sync_ctx = (
-                    model.no_sync()
-                    if (isinstance(model, DDP) and a < accum - 1)
-                    else torch.enable_grad()
-                )
-                with sync_ctx:
-                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                        logits = model(inp, att)
-                        loss = criterion(logits, yb) / accum
-                    scaler.scale(loss).backward()
-                    step_loss += float(loss.detach().cpu())
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(opt)
-            scaler.update()
+            for attempt in range(REDO_MAX + 1):
+                opt.zero_grad(set_to_none=True)
+                step_loss = 0.0
+                for a in range(accum):
+                    sub = my_idx[a * micro_bs : (a + 1) * micro_bs]
+                    if len(sub) == 0:
+                        continue
+                    inp, att, yb = collate_batch([ids[i] for i in sub], pad_id, y[sub])
+                    inp = inp.to(device, non_blocking=True)
+                    att = att.to(device, non_blocking=True)
+                    yb = yb.to(device, non_blocking=True)
+                    sync_ctx = (
+                        model.no_sync()
+                        if (isinstance(model, DDP) and a < accum - 1)
+                        else torch.enable_grad()
+                    )
+                    with sync_ctx:
+                        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                            logits = model(inp, att)
+                            loss = criterion(logits, yb) / accum
+                        scaler.scale(loss).backward()
+                        step_loss += float(loss.detach().cpu())
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scale = scaler.get_scale() if scaler.is_enabled() else 0.0
+                scaler.step(opt)
+                scaler.update()
+                # the scaler lowers its scale exactly when it found inf/NaN gradients and skipped
+                # opt.step(); DDP has averaged the gradients, so every rank agrees
+                if scaler.is_enabled() and scaler.get_scale() < scale:
+                    scaler_skipped += 1
+                    if attempt < REDO_MAX:
+                        continue  # this batch again, at the lowered scale
+                    lost += 1
+                break
             sched.step()
             step += 1
             loss_sum += step_loss
@@ -230,12 +256,13 @@ def train_epochs(
                 log(
                     f"[{tag}] ep {ep + 1}/{epochs} step {step}/{total_steps} "
                     f"loss={loss_sum / max(1, loss_n):.4f} lr={sched.get_last_lr()[0]:.2e} "
-                    f"({dt / step:.3f} s/step, elapsed {dt / 60:.1f} min)"
+                    f"({dt / step:.3f} s/step, elapsed {dt / 60:.1f} min) "
+                    f"scaler_skipped {scaler_skipped} lost {lost}"
                 )
                 loss_sum, loss_n = 0.0, 0
         if max_steps > 0 and step >= max_steps:
             break
-    return time.time() - t0, step
+    return time.time() - t0, step, {"scaler_skipped": scaler_skipped, "lost": lost}
 
 
 def run(cfg_path: str):
@@ -305,7 +332,7 @@ def run(cfg_path: str):
                 model, device_ids=[local_rank] if use_cuda else None, find_unused_parameters=True
             )
         max_steps = int(cfg.get("timing_steps", 60)) if cfg["mode"] == "timing" else 0
-        dt, steps = train_epochs(
+        dt, steps, drops1 = train_epochs(
             model,
             ids1,
             y1,
@@ -336,8 +363,10 @@ def run(cfg_path: str):
                 dist.destroy_process_group()
             return
         if rank == 0:
-            save_checkpoint(model, s1_dir, {"labels": labels, "cfg": cfg, "stage": "stage1"})
-            log(f"Saved Stage 1 checkpoint to {s1_dir} ({dt / 60:.1f} min)")
+            save_checkpoint(
+                model, s1_dir, {"labels": labels, "cfg": cfg, "stage": "stage1", "scaler": drops1}
+            )
+            log(f"Saved Stage 1 checkpoint to {s1_dir} ({dt / 60:.1f} min, scaler {drops1})")
         del model, enc, ids1, df1
         gc.collect()
         if use_cuda:
@@ -379,7 +408,7 @@ def run(cfg_path: str):
 
         tr_ids_f = [ids_tr[i] for i in tr_idx]
         y_tr_f = y_train[tr_idx]
-        dt, _ = train_epochs(
+        dt, _, drops = train_epochs(
             model,
             tr_ids_f,
             y_tr_f,
@@ -417,10 +446,16 @@ def run(cfg_path: str):
             save_checkpoint(
                 model,
                 f_dir,
-                {"labels": labels, "cfg": cfg, "fold": f, "holdout_balanced_accuracy": ba},
+                {
+                    "labels": labels,
+                    "cfg": cfg,
+                    "fold": f,
+                    "holdout_balanced_accuracy": ba,
+                    "scaler": drops,
+                },
             )
             np.savez(holdout_npz, idx=va_idx_all, logits=va_logits)
-            log(f"[fold {f}] done in {dt / 60:.1f} min | holdout BA={ba:.4f}")
+            log(f"[fold {f}] done in {dt / 60:.1f} min | holdout BA={ba:.4f} | scaler {drops}")
         del model, enc
         gc.collect()
         if use_cuda:
@@ -442,9 +477,15 @@ def run(cfg_path: str):
         oof_df.insert(0, "prompt_id", train["prompt_id"].to_numpy())
         oof_df.insert(0, "id", train["id"].astype(str).to_numpy())
         oof_df.to_parquet(out_dir / "oof_logits.parquet", index=False)
+        scaler_counts = {}
+        for d in ["stage1"] + [f"fold{f}" for f in range(len(full_splits))]:
+            m = out_dir / d / "meta.json"
+            if m.exists():  # saves made before 9 December have no counts
+                scaler_counts[d] = json.loads(m.read_text()).get("scaler")
         meta = {
             "labels": labels,
             "cfg": cfg,
+            "scaler": scaler_counts,
             "fold_balanced_accuracies": fold_bas,
             "oof_balanced_accuracy": oof_ba,
             "oof_nll": oof_nll,

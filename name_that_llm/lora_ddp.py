@@ -10,13 +10,15 @@ notebook's working folder, so it imports ``lora`` as a sibling module there.
 * Stage 2: from the stage-1 weights, once per fold leaving that fold out (its held-out logits make
   ``oof_logits.parquet``), then once on all of train.csv.
 * A batch whose fp16 loss is not finite on any GPU is skipped on all of them, so no GPU waits
-  forever for another one's gradients. The log's ``skipped`` counts these batches and also the steps
-  the GradScaler drops itself (finite loss, inf/NaN gradients, so the scale is lowered and the
-  optimizer step does not happen); ``scaler_skipped`` is the second kind alone. Before 7 December
-  only the first kind was counted (section 18 of references/2026-12-02-top10-zero-budget-plan.md).
-  The scheduler still steps on a skipped batch, so the schedule stays tied to the step count; that
-  is why PyTorch warns that ``lr_scheduler.step()`` ran before ``optimizer.step()`` when the very
-  first step is dropped at the scaler's starting scale.
+  forever for another one's gradients; the log's ``skipped`` counts the batches lost this way.
+* When the GradScaler finds inf/NaN gradients (the loss is finite), it lowers its scale and drops
+  the optimizer step. Since 9 December the same batch is then done again at the lower scale, up to
+  ``REDO_MAX`` times. Every planned step therefore makes one optimizer step, and the schedule moves
+  only with real steps. ``scaler_skipped`` counts the scaler's drops. Before 9 December the dropped
+  batch was lost and the schedule stepped anyway. The 14B's stage 2 lost 4 to 5 of its first steps
+  per fold that way (section 26 of references/2026-12-02-top10-zero-budget-plan.md), and PyTorch
+  warned that ``lr_scheduler.step()`` ran before ``optimizer.step()``. Before 7 December the
+  scaler's drops were not counted at all (section 18).
 * Without a GPU it runs on CPU with the gloo backend (the local smoke test).
 * With ``"save_every_min"`` in cfg.json (remote_train.py sets it), a run can resume after the
   machine goes away: stage 1 saves its weights, optimizer and position every that many minutes
@@ -53,9 +55,19 @@ of step 2 of references/2026-12-02-top10-zero-budget-plan.md are switches in cfg
   the submission notebook with cfg r and alpha, as any other.
 * ``lab_weight`` (2e): an extra linear head guesses which lab wrote the passage; its loss is added
   with this weight. It is not saved.
-* ``centred_weight`` (2b): each batch is one prompt's 18 answers, split over the GPUs; a second
-  linear head reads the features minus their mean over that prompt, and its loss is added with this
-  weight. It is not saved either, so test-time scoring is unchanged.
+* ``centred_weight`` (2b): each batch is whole prompts, each prompt's 18 answers split over the
+  GPUs. A second linear head reads the features minus their mean over the prompt, and its loss is
+  added with this weight. Since 9 December the trained centred head is kept:
+  - It is saved next to each fold's checkpoint as ``centered_head.safetensors``, in the format
+    ``fit_centered_head`` writes and the submission notebook reads.
+  - It is scored on the held-out prompts (``oof_centered_raw.parquet``, ``centered_bias.npy``).
+
+  Before 9 December it was dropped. Three more switches go with it (CHEN Han's settings, section 18
+  of the plan):
+  - ``prompts_per_step``: how many prompts a step accumulates (CHEN Han: 4, so 72 passages).
+  - ``head_dropout``: dropout on the features before both heads, while training (CHEN Han: 0.1).
+  - ``micro_bs`` below a prompt's size, with one process (a split trunk): a prompt runs in two
+    passes that give the exact gradient (``prompt_backward``).
 * ``save_features`` (2g): write the frozen stage-1 features of train.csv before stage 2.
 * ``skip_full`` / ``seed``: leave out the final fit on all of train.csv; another random seed.
 
@@ -118,13 +130,17 @@ except ImportError:  # inside this package
 
 
 LAB_OF = ("claude", "gemini", "glm", "gpt", "kimi", "qwen")  # a label starts with its lab's name
+REDO_MAX = 8  # times a batch is done again after the GradScaler drops its step (65536 -> 256)
 
 
 class Stage2Classifier(LoRAClassifier):
-    """``LoRAClassifier`` plus training-only heads (``aux``), which are never saved."""
+    """``LoRAClassifier`` plus training-only heads (``aux``) and dropout before the heads.
 
-    def add_aux(self, n_labs: int = 0, centred: bool = False):
+    ``aux`` is never in the checkpoint; the centred head is saved on its own."""
+
+    def add_aux(self, n_labs: int = 0, centred: bool = False, head_dropout: float = 0.0):
         self.aux = nn.ModuleDict()
+        self.head_drop = nn.Dropout(head_dropout)  # used by centred_loss only
         dim, dev = self.head.in_features, self.head.weight.device
         if n_labs:
             self.aux["lab"] = nn.Linear(dim, n_labs).to(dev)
@@ -174,10 +190,12 @@ def freeze_old_rank(model, r: int):
             p.register_hook(mask_b)
 
 
-def prompt_batches(groups: np.ndarray, rng) -> list[np.ndarray]:
-    """One batch per prompt: all its passages, in random order; prompts in random order."""
+def prompt_batches(groups: np.ndarray, rng, per_step: int = 1) -> list[list[np.ndarray]]:
+    """Steps of ``per_step`` prompts (the last one may have fewer). A prompt is all its passages
+    in random order, and the prompts come in random order."""
     out = [rng.permutation(np.flatnonzero(groups == g)) for g in np.unique(groups)]
-    return [out[i] for i in rng.permutation(len(out))]
+    out = [out[i] for i in rng.permutation(len(out))]
+    return [out[i : i + per_step] for i in range(0, len(out), per_step)]
 
 
 def centred_loss(model, feats, y_mine, world, rank, class_w, weight, smoothing):
@@ -206,7 +224,58 @@ def centred_loss(model, feats, y_mine, world, rank, class_w, weight, smoothing):
         out.float(), ys, weight=class_w, label_smoothing=smoothing
     )
     cent = full - full.mean(0, keepdim=True)
-    return ce(model.head(full)) + weight * ce(model.aux["centred"](cent))
+    drop = model.head_drop  # its own mask for each head
+    return ce(model.head(drop(full))) + weight * ce(model.aux["centred"](drop(cent)))
+
+
+def rng_state():
+    """The CPU and every GPU's random state (dropout draws from both)."""
+    return torch.get_rng_state(), (
+        torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    )
+
+
+def set_rng_state(state):
+    torch.set_rng_state(state[0])
+    if state[1] is not None:
+        torch.cuda.set_rng_state_all(state[1])
+
+
+def prompt_backward(fwd, tok, ids, rows, mbs: int, device, amp_dtype, use_amp, loss_of, scale):
+    """One prompt in micro-batches of ``mbs`` passages, with the gradient of a single pass.
+
+    For one process holding a trunk too large to backprop a whole prompt at once (the 14B, split
+    over two GPUs). Pass 1 computes the features of every passage without gradient. The loss on
+    them gives the heads their gradient and the features theirs, ``g``. Pass 2 runs each
+    micro-batch again with gradient and pushes its rows of ``g`` into the trunk. Each micro-batch
+    starts pass 2 from the random state it started pass 1 with, so the LoRA dropout masks match.
+    Returns the loss; when it is not finite nothing is backpropagated."""
+    subs = [rows[i : i + mbs] for i in range(0, len(rows), mbs)]
+    states, zs = [], []
+    for sub in subs:
+        states.append(rng_state())
+        input_ids, mask = collate(tok, ids, sub, device, None)
+        with (
+            torch.no_grad(),
+            torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp),
+        ):
+            zs.append(fwd(input_ids, mask, want_features=True).float())
+    z = torch.cat(zs).requires_grad_(True)
+    loss = loss_of(z)
+    if not torch.isfinite(loss):
+        return loss
+    scale(loss).backward()  # the heads' gradients, and z.grad
+    after = rng_state()  # the heads' dropout drew after pass 1; go on from there
+    start = 0
+    for sub, state in zip(subs, states):
+        set_rng_state(state)
+        input_ids, mask = collate(tok, ids, sub, device, None)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            z_sub = fwd(input_ids, mask, want_features=True)
+        z_sub.float().backward(z.grad[start : start + len(sub)])
+        start += len(sub)
+    set_rng_state(after)
+    return loss
 
 
 def sample_pool(pool: pd.DataFrame, n_per_label: int, seed: int) -> pd.DataFrame:
@@ -323,6 +392,7 @@ def train_stage_ddp(
     each label) and ``anchor`` (stage-1 weights by name), switches the stage-2 changes on."""
     s2 = s2 or {}
     by_prompt = s2.get("centred_weight", 0) > 0
+    per_step = int(s2.get("prompts_per_step", 1))
     pull = float(s2.get("pull_back", 0))
     rank, world, xla = comm.rank, comm.world, comm.xla
     device = model.head.weight.device
@@ -332,7 +402,9 @@ def train_stage_ddp(
     counts = np.bincount(y, minlength=n_classes).astype(np.float32)
     class_w = torch.tensor(counts.sum() / (n_classes * np.maximum(counts, 1)), device=device)
 
-    per_epoch = len(np.unique(groups)) if by_prompt else math.ceil(len(ids) / bs)
+    per_epoch = (
+        math.ceil(len(np.unique(groups)) / per_step) if by_prompt else math.ceil(len(ids) / bs)
+    )
     total = math.ceil(epochs * per_epoch)
     if max_steps is not None:
         total = min(total, max_steps)
@@ -362,6 +434,44 @@ def train_stage_ddp(
     min_batch = bs if xla else world
     # the steps after the first few (and, on XLA, after most compiling) give the steady s/step
     warm_steps = min(20, total // 2)
+
+    def piece_loss(sub, w_c):
+        """Forward and backward of one piece of a step (a micro-batch, or one prompt), its loss
+        weighted by ``w_c``; returns the loss. A loss that is not finite is not backpropagated."""
+        target = torch.as_tensor(y[sub]).to(device)
+        if by_prompt:
+            loss_of = lambda z: centred_loss(
+                model, z, target, world, rank, class_w, float(s2["centred_weight"]),
+                label_smoothing,
+            )  # fmt: skip
+            if micro_bs and micro_bs < len(sub):
+                assert world == 1, "a prompt in micro-batches needs one process"
+                return prompt_backward(
+                    fwd, tok, ids, sub, micro_bs, device, amp_dtype, use_amp, loss_of,
+                    lambda loss: scaler.scale(loss * w_c),
+                )  # fmt: skip
+        input_ids, mask = collate(tok, ids, sub, device, None)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            if by_prompt or lab_idx is not None:
+                z = fwd(input_ids, mask, want_features=True)
+            else:
+                logits = fwd(input_ids, mask)
+        if by_prompt:
+            loss = loss_of(z.float())
+        else:
+            if lab_idx is not None:
+                logits = model.head(z.float())
+            loss = nn.functional.cross_entropy(
+                logits.float(), target, weight=class_w, label_smoothing=label_smoothing
+            )
+            if lab_idx is not None:
+                lab_logits = model.aux["lab"](z.float()).float()
+                loss = loss + float(s2["lab_weight"]) * nn.functional.cross_entropy(
+                    lab_logits, lab_idx[target]
+                )
+        if torch.isfinite(loss):
+            scaler.scale(loss * w_c).backward()
+        return loss
 
     step, skipped, scaler_skipped, resumed_at = 0, 0, 0, 0
     if resume and os.path.exists(resume):
@@ -402,18 +512,27 @@ def train_stage_ddp(
     run_loss = torch.zeros((), device=device) if xla else 0.0
     while step < total:
         epoch_rng, epoch_first_step = copy.deepcopy(rng.bit_generator.state), step
-        plan = prompt_batches(groups, rng) if by_prompt else batches(ids, bs, True, rng)
+        plan = prompt_batches(groups, rng, per_step) if by_prompt else batches(ids, bs, True, rng)
         for idx in plan:  # same list on every rank
             if step >= total:
                 break
-            if len(idx) < min_batch:  # the last batch of an epoch; the same on every rank
+            if by_prompt:  # a prompt shared out over the ranks needs a passage for each
+                idx = [p for p in idx if len(p) >= min_batch]
+            # the last batch of an epoch, or no prompt left; the same on every rank
+            if len(idx) < (1 if by_prompt else min_batch):
                 continue
             if step < resumed_at:  # done before the restart (the schedule was restored)
                 step += 1
                 continue
-            mine = idx[rank::world]
-            mbs = micro_bs if (micro_bs and not xla and micro_bs < len(mine)) else len(mine)
-            chunks = [mine[i : i + mbs] for i in range(0, len(mine), mbs)]
+            if by_prompt:  # one piece per prompt, its passages shared out over the ranks
+                pieces = [(p[rank::world], 1.0 / len(idx)) for p in idx]
+            else:
+                mine = idx[rank::world]
+                mbs = micro_bs if (micro_bs and not xla and micro_bs < len(mine)) else len(mine)
+                pieces = [
+                    (mine[i : i + mbs], min(mbs, len(mine) - i) / len(mine))
+                    for i in range(0, len(mine), mbs)
+                ]
             opt.zero_grad(set_to_none=True)
             if xla:
                 length = static_len(ids, idx, max_len)
@@ -432,55 +551,25 @@ def train_stage_ddp(
                 run_loss = run_loss + loss.detach()
                 run_n += 1
             else:
-                batch_ok = True
-                batch_loss = 0.0
-                for ci, sub in enumerate(chunks):
-                    input_ids, mask = collate(tok, ids, sub, device, None)
-                    target = torch.as_tensor(y[sub]).to(device)
-                    no_sync = world > 1 and ci < len(chunks) - 1 and hasattr(fwd, "no_sync")
-                    ctx = fwd.no_sync() if no_sync else torch.enable_grad()
-                    with ctx:
-                        with torch.autocast(
-                            device_type=device.type, dtype=amp_dtype, enabled=use_amp
-                        ):
-                            if by_prompt or lab_idx is not None:
-                                z = fwd(input_ids, mask, want_features=True)
-                            else:
-                                logits = fwd(input_ids, mask)
-                        if by_prompt:
-                            assert len(chunks) == 1, "a prompt must be one micro-batch"
-                            sub_loss = centred_loss(
-                                model, z.float(), target, world, rank, class_w,
-                                float(s2["centred_weight"]), label_smoothing,
-                            )  # fmt: skip
-                        else:
-                            if lab_idx is not None:
-                                logits = model.head(z.float())
-                            sub_loss = nn.functional.cross_entropy(
-                                logits.float(),
-                                target,
-                                weight=class_w,
-                                label_smoothing=label_smoothing,
-                            )
-                            if lab_idx is not None:
-                                sub_loss = sub_loss + float(
-                                    s2["lab_weight"]
-                                ) * nn.functional.cross_entropy(
-                                    model.aux["lab"](z.float()).float(), lab_idx[target]
-                                )
+                for attempt in range(REDO_MAX + 1):
+                    if attempt:
+                        opt.zero_grad(set_to_none=True)
+                    batch_ok, batch_loss = True, 0.0
+                    for ci, (sub, w_c) in enumerate(pieces):
+                        no_sync = world > 1 and ci < len(pieces) - 1 and hasattr(fwd, "no_sync")
+                        with fwd.no_sync() if no_sync else torch.enable_grad():
+                            sub_loss = piece_loss(sub, w_c)
                         if not torch.isfinite(sub_loss):
                             batch_ok = False
                             break
-                        weight_c = len(sub) / len(mine)
-                        scaler.scale(sub_loss * weight_c).backward()
-                        batch_loss += sub_loss.item() * weight_c
-                ok = torch.tensor(float(batch_ok), device=device)
-                if world > 1:
-                    dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-                if ok.item() < 1:
-                    opt.zero_grad(set_to_none=True)
-                    skipped += 1  # fp16 overflow on some GPU; every GPU drops this batch
-                else:
+                        batch_loss += sub_loss.item() * w_c
+                    ok = torch.tensor(float(batch_ok), device=device)
+                    if world > 1:
+                        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+                    if ok.item() < 1:
+                        opt.zero_grad(set_to_none=True)
+                        skipped += 1  # fp16 overflow on some GPU; every GPU drops this batch
+                        break
                     scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(lora + rest, 1.0)
                     scale = scaler.get_scale() if scaler.is_enabled() else 0.0
@@ -489,14 +578,18 @@ def train_stage_ddp(
                     # the scaler lowers its scale exactly when it found inf/NaN gradients and
                     # skipped opt.step(); DDP has averaged the gradients, so all ranks agree
                     if scaler.is_enabled() and scaler.get_scale() < scale:
-                        skipped += 1
                         scaler_skipped += 1
+                        if attempt < REDO_MAX:
+                            continue  # this batch again, at the lowered scale
+                        skipped += 1
+                        break
                     if pull:
                         with torch.no_grad():
                             for p, p0 in anchors:
                                 p.lerp_(p0, pull)
                     run_loss += batch_loss
                     run_n += 1
+                    break
             sched.step()
             step += 1
             if step == warm_steps:
@@ -576,7 +669,9 @@ def build_model(comm, C: dict, n_classes: int):
         )
         if cls is Stage2Classifier:
             model.add_aux(
-                len(LAB_OF) if s2.get("lab_weight") else 0, bool(s2.get("centred_weight"))
+                len(LAB_OF) if s2.get("lab_weight") else 0,
+                bool(s2.get("centred_weight")),
+                float(s2.get("head_dropout", 0.0)),
             )
         if fresh:
             freeze_old_rank(model, C["r"])
@@ -637,6 +732,40 @@ def run(index, C: dict):
     comm.close()
 
 
+def centred_head_arrays(model) -> tuple[np.ndarray, np.ndarray]:
+    """Weight and bias of the centred head trained with the centred loss."""
+    head = model.aux["centred"]
+    return (
+        head.weight.detach().float().cpu().numpy(),
+        head.bias.detach().float().cpu().numpy(),
+    )
+
+
+def write_centred(train, labels, folds, fold_of, oof_c_raw, c_biases, out, meta, y_train):
+    """``oof_centered_raw.parquet`` (the held-out raw projections ``f @ W.T``) and
+    ``centered_bias.npy`` (one bias per fold). Puts the balanced accuracy of centring each
+    held-out prompt's rows in ``meta``."""
+    frame = pd.DataFrame(oof_c_raw, columns=labels)
+    frame.insert(0, "id", train.id.to_numpy())
+    frame.insert(1, "model", train.model.to_numpy())
+    frame.insert(2, "fold", fold_of)
+    frame.to_parquet(f"{out}/oof_centered_raw.parquet", index=False)
+    np.save(f"{out}/centered_bias.npy", c_biases)
+    pred = np.zeros(len(train), dtype=np.int64)
+    for k, (_, hold_idx) in enumerate(folds):
+        _, inv, cnt = np.unique(
+            train.prompt_id.iloc[hold_idx].to_numpy(), return_inverse=True, return_counts=True
+        )
+        means = np.zeros((len(cnt), len(labels)), dtype=np.float32)
+        np.add.at(means, inv, oof_c_raw[hold_idx])
+        means /= cnt[:, None]
+        pred[hold_idx] = (oof_c_raw[hold_idx] - means[inv] + c_biases[k]).argmax(1)
+    done = fold_of >= 0
+    meta["oof_centered_balanced_accuracy"] = float(
+        balanced_accuracy_score(y_train[done], pred[done])
+    )
+
+
 def write_oof(train, labels, oof, fold_of, out, meta, y_train):
     """``oof_logits.parquet`` and ``meta.json`` of a run without the fit on all of train.csv."""
     done = fold_of >= 0
@@ -649,8 +778,10 @@ def write_oof(train, labels, oof, fold_of, out, meta, y_train):
     frame.insert(1, "model", train.model.to_numpy())
     frame.insert(2, "fold", fold_of)
     frame.to_parquet(f"{out}/oof_logits.parquet", index=False)
-    log0(f"out-of-fold balanced accuracy {meta['oof_balanced_accuracy']:.4f}; per fold "
-         f"{[round(f['balanced_accuracy'], 4) for f in meta['folds']]}")  # fmt: skip
+    cent = meta.get("oof_centered_balanced_accuracy")
+    log0(f"out-of-fold balanced accuracy {meta['oof_balanced_accuracy']:.4f}"
+         + (f", centred head {cent:.4f}" if cent is not None else "")
+         + f"; per fold {[round(f['balanced_accuracy'], 4) for f in meta['folds']]}")  # fmt: skip
 
 
 def train_all(comm, C: dict):
@@ -857,7 +988,9 @@ def train_all(comm, C: dict):
             os.remove(s1_resume)  # stage1/ now holds the finished stage
 
     s2_steps = 10 if timing else None
-    fit_cent = bool(C.get("fit_centered_head")) and not timing and not comm.xla
+    # a centred head: the one trained with the centred loss, or else one fitted afterwards
+    trained_cent = "centred" in getattr(model, "aux", {})
+    fit_cent = (trained_cent or bool(C.get("fit_centered_head"))) and not timing and not comm.xla
     oof = np.zeros((len(train), len(labels)), np.float32)
     oof_c_raw = np.zeros((len(train), len(labels)), np.float32) if fit_cent else None
     c_biases = np.zeros((len(folds), len(labels)), np.float32) if fit_cent else None
@@ -920,22 +1053,26 @@ def train_all(comm, C: dict):
                     max_len=C["max_len"],
                     amp_dtype=amp,
                 )
-                _, tr_f = predict_features(
-                    model,
-                    tok,
-                    train.text.iloc[fit_idx],
-                    bs=eval_bs,
-                    max_len=C["max_len"],
-                    amp_dtype=amp,
-                )
-                w_c, b_c = fit_centered_head(
-                    tr_f,
-                    y_train[fit_idx],
-                    train.prompt_id.iloc[fit_idx].to_numpy(),
-                    len(labels),
-                    device,
-                    label_smoothing=float(C.get("label_smoothing", 0.05)),
-                )
+                if trained_cent:
+                    w_c, b_c = centred_head_arrays(model)
+                else:
+                    _, tr_f = predict_features(
+                        model,
+                        tok,
+                        train.text.iloc[fit_idx],
+                        bs=eval_bs,
+                        max_len=C["max_len"],
+                        amp_dtype=amp,
+                    )
+                    w_c, b_c = fit_centered_head(
+                        tr_f,
+                        y_train[fit_idx],
+                        train.prompt_id.iloc[fit_idx].to_numpy(),
+                        len(labels),
+                        device,
+                        label_smoothing=float(C.get("label_smoothing", 0.05)),
+                    )
+                    del tr_f
                 c_raw = (va_f.astype(np.float32) @ w_c.T).astype(np.float32)
                 c_bias = b_c.astype(np.float32)
                 oof_c_raw[hold_idx] = c_raw
@@ -958,7 +1095,7 @@ def train_all(comm, C: dict):
                     {"weight": torch.from_numpy(w_c), "bias": torch.from_numpy(b_c)},
                     f"{out}/fold{k}/centered_head.safetensors",
                 )
-                del va_f, tr_f
+                del va_f
             else:
                 z = predict_logits(
                     model,
@@ -1008,6 +1145,10 @@ def train_all(comm, C: dict):
 
     if s2_cfg.get("skip_full"):  # the test runs need only the out-of-fold logits
         if rank == 0:
+            if fit_cent:
+                write_centred(
+                    train, labels, folds, fold_of, oof_c_raw, c_biases, out, meta, y_train
+                )
             write_oof(train, labels, oof, fold_of, out, meta, y_train)
         comm.barrier("done")
         return
@@ -1041,49 +1182,34 @@ def train_all(comm, C: dict):
         if fit_cent:
             from safetensors.torch import save_file
 
-            if device.type == "cuda":
-                gc.collect()
-                torch.cuda.empty_cache()
-            _, all_f = predict_features(
-                model,
-                tok,
-                train.text,
-                bs=C.get("eval_bs", 2 * C["bs"]),
-                max_len=C["max_len"],
-                amp_dtype=amp,
-            )
-            w_all, b_all = fit_centered_head(
-                all_f,
-                y_train,
-                train.prompt_id.to_numpy(),
-                len(labels),
-                device,
-                label_smoothing=float(C.get("label_smoothing", 0.05)),
-            )
+            if trained_cent:
+                w_all, b_all = centred_head_arrays(model)
+            else:
+                if device.type == "cuda":
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                _, all_f = predict_features(
+                    model,
+                    tok,
+                    train.text,
+                    bs=C.get("eval_bs", 2 * C["bs"]),
+                    max_len=C["max_len"],
+                    amp_dtype=amp,
+                )
+                w_all, b_all = fit_centered_head(
+                    all_f,
+                    y_train,
+                    train.prompt_id.to_numpy(),
+                    len(labels),
+                    device,
+                    label_smoothing=float(C.get("label_smoothing", 0.05)),
+                )
+                del all_f
             save_file(
                 {"weight": torch.from_numpy(w_all), "bias": torch.from_numpy(b_all)},
                 f"{out}/centered_head.safetensors",
             )
-            c_frame = pd.DataFrame(oof_c_raw, columns=labels)
-            c_frame.insert(0, "id", train.id.to_numpy())
-            c_frame.insert(1, "model", train.model.to_numpy())
-            c_frame.insert(2, "fold", fold_of)
-            c_frame.to_parquet(f"{out}/oof_centered_raw.parquet", index=False)
-            np.save(f"{out}/centered_bias.npy", c_biases)
-            oof_c_pred = np.zeros(len(train), dtype=np.int64)
-            for k, (_, hold_idx) in enumerate(folds):
-                _, inv_v, cnt_v = np.unique(
-                    train.prompt_id.iloc[hold_idx].to_numpy(),
-                    return_inverse=True,
-                    return_counts=True,
-                )
-                m_v = np.zeros((len(cnt_v), len(labels)), dtype=np.float32)
-                np.add.at(m_v, inv_v, oof_c_raw[hold_idx])
-                m_v /= cnt_v[:, None]
-                oof_c_pred[hold_idx] = (oof_c_raw[hold_idx] - m_v[inv_v] + c_biases[k]).argmax(1)
-            oof_c_bacc = float(balanced_accuracy_score(y_train[done], oof_c_pred[done]))
-            meta["oof_centered_balanced_accuracy"] = oof_c_bacc
-            del all_f
+            write_centred(train, labels, folds, fold_of, oof_c_raw, c_biases, out, meta, y_train)
         # the full fit sits at the top of the output folder, like the single-GPU runs
         save_checkpoint(model, out, meta)
         frame = pd.DataFrame(oof, columns=labels)
