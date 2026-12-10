@@ -44,8 +44,15 @@ class LoRALinear(nn.Module):
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x):
-        delta = self.drop(x).to(self.lora_A.dtype) @ self.lora_A.T @ self.lora_B.T
-        return self.base(x) + (delta * self.scale).to(x.dtype)
+        # In x's dtype (fp16 under a T4's autocast), scaled at the rank-r bottleneck. Until
+        # 10 December the input went to fp32 and autocast cast it straight back, and the scale
+        # ran over the full output width: about 60 GB of memory traffic per 14B step. The fp16
+        # numbers are the same but for a rare last bit where the LoRA product falls below fp16's
+        # normal range (6e-5): 1 output in 230,400 with trained-size weights on a CPU test, more
+        # while B is still near zero; none in bf16.
+        a, b = self.lora_A.to(x.dtype), self.lora_B.to(x.dtype)
+        delta = nn.functional.linear(nn.functional.linear(self.drop(x), a) * self.scale, b)
+        return self.base(x) + delta
 
 
 def add_lora(model: nn.Module, r: int, alpha: float, dropout: float) -> int:
@@ -75,7 +82,12 @@ def _to_device(x, device):
 def split_trunk(trunk: nn.Module, device, device2) -> int:
     """Put the embeddings and the first decoder layers on ``device`` and the other layers on
     ``device2``, about half of the weights on each; returns how many layers stay on ``device``.
-    Each moved layer first brings its inputs (hidden states, mask, rotary tables) to its device."""
+    Each moved layer first brings its inputs (hidden states, mask, rotary tables) to its device.
+
+    The last layer on ``device`` sends its output on to ``device2`` itself. Gradient
+    checkpointing saves and restores the random state only of the devices that hold a layer's
+    positional inputs, so before 10 December the first layer on ``device2``, whose hidden states
+    still arrived on ``device``, drew new dropout masks when it was recomputed in backward."""
     size = lambda m: sum(q.numel() * q.element_size() for q in m.parameters())
     half, used, first = size(trunk) / 2, size(trunk.embed_tokens), 0
     for layer in trunk.layers:
@@ -90,6 +102,10 @@ def split_trunk(trunk: nn.Module, device, device2) -> int:
                 lambda mod, args, kwargs: (_to_device(args, device2), _to_device(kwargs, device2)),
                 with_kwargs=True,
             )
+    if first < len(trunk.layers):
+        trunk.layers[first - 1].register_forward_hook(
+            lambda mod, args, output: _to_device(output, device2)
+        )
     return first
 
 
@@ -160,7 +176,10 @@ class LoRAClassifier(nn.Module):
         assert pooling in ("mean", "last"), pooling
         self.trunk, self.layers, self.pooling = trunk, list(layers), pooling
         self.n_lora = add_lora(trunk, r, alpha, dropout)
-        if ckpt:  # recompute activations in backward: far less memory for ~30% more time
+        # Gradient checkpointing recomputes each layer's forward in backward: far less memory,
+        # but +50% work, since a frozen trunk's backward is one forward's worth (6P instead of 4P
+        # FLOPs a token). lora_ddp.CheckpointPlan switches it off layer by layer where it fits.
+        if ckpt:
             trunk.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )

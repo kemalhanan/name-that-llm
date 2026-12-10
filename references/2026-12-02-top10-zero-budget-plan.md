@@ -2720,3 +2720,163 @@ Two caveats:
 2. **The user runs the notebook.** Open
    [the notebook in Colab](https://colab.research.google.com/github/kemalhanan/name-that-llm/blob/glm-likelihood-features/notebooks/colab_lora_train_gemma4_12b_step4.ipynb)
    and follow section 34's steps 5 to 11, starting with the timing run.
+
+---
+
+## 37. Gemma 4 12B starts on Kaggle: Colab offered only a T4 (2026-12-10)
+
+**Colab offered only a T4** (High-RAM) when the user opened the notebook. A T4 can't train this
+model:
+
+- the 30-layer trunk alone is 14.6 GiB, on a GPU of 15 GB;
+- the Kaggle timing run used about 17.5 GiB, across two T4s;
+- High-RAM adds system memory, not GPU memory.
+
+**The user chose to start on Kaggle now, on this week's last GPU hours.**
+
+- Kaggle's quota API: 36.6 of 45 hours used, so 8.4 hours left until 12 December 00:00 UTC.
+  Nothing else was running.
+- Pay-to-scale is on, so the session stops itself well before the quota runs out.
+
+**Changed today:**
+
+- **`kaggle_lora_train.py --stop-after-min`** (split variants only; default 660, as before).
+  - With the default, the notebooks build as before: 14b-step4's full `--need-saved` notebook is
+    identical, and Gemma 4's timing notebook differs only in its random cell ids.
+- **`remote_train.py from-kaggle <variant> --user <user>`** puts a paused Kaggle session's saved
+  state in the backup dataset `lora-out-<variant>`, as `progress.bin`.
+  - It downloads only the session's output folder, into a new folder, and refuses a finished
+    run or a folder with no saved state.
+  - The next session restores from that dataset: on Kaggle with `--need-saved`, or in the Colab
+    notebook, unchanged.
+  - Tested offline in five cases with a fake CLI and upload: nothing downloaded, a finished
+    run, no saved state, a dry run, an upload.
+  - Tested against Kaggle: the file pattern fetched only `meta.json` from the timing run's
+    output folder.
+
+**Session 1:** kernel `muhammadkemalhanan/ntl-lora-gemma4-12b-step4`, version 2.
+
+- Pushed on 10 December at 06:00 UTC. It was running at once, with no queue.
+- `MODE = 'full'`, `stop_after_min = 420`, saves every 20 minutes. The clock includes loading the
+  model.
+- Expected end: about 13:10 to 13:20 UTC, about 70 minutes inside the quota.
+- At 4.13 s a step it should reach about 6,000 of stage 1's 25,774 steps (23%).
+
+**Next:**
+
+1. When session 1 ends, run
+   `uv run python -m name_that_llm.remote_train from-kaggle gemma4-12b-step4 --user muhammadkemalhanan`.
+   The first upload creates the private dataset `lora-out-gemma4-12b-step4`.
+2. Session 2, after the quota resets: build with
+   `kaggle_lora_train main --mode full --variant gemma4-12b-step4 --need-saved --push-dir data/interim/kaggle_push_gemma4_s2`
+   (11 hours). Push it only once the dataset's new version is ready.
+   - Or on Colab, if an A100 or L4 is offered: `MODE = 'full'` restores from the same dataset.
+   - That direction is untested: the 14B went from Colab (bf16, one GPU) to Kaggle (fp16, split).
+     The code covers it: the saved state loads to the CPU first, and a bf16 run skips the fp16
+     scaler's state.
+3. Run `from-kaggle` after each session. About 27 hours remain after session 1: three Kaggle
+   sessions, finished around 14 to 15 December if Kaggle doesn't queue them long.
+
+**Session 1's result (13:25 UTC):**
+
+- It ended `COMPLETE` at 13:06:53 UTC, after 7 h 6 min. Its last save is stamped 13:02 UTC; then
+  it stopped itself, as planned.
+- **It reached step 6,280 of stage 1's 25,774 (24.4%).** The counters in `stage1_resume.pt`, read
+  without unpickling it:
+  - `step` 6,280, and the scheduler's `last_epoch` 6,280;
+  - no batches skipped; 11 steps skipped by the fp16 scaler, whose scale is 128 after 690 steps
+    without an overflow.
+- The 7 hours include loading the model, so a step took 4.0 s at most. 19,494 stage-1 steps
+  remain: about 21.7 hours at that speed, before stage 2.
+- **Quota:** session 1 used 7.06 hours. 43.6 of 45 hours are used (157,095 s of 162,000 s), so
+  1.36 hours are left until 12 December 00:00 UTC.
+- **The backup is ready.** `from-kaggle` ran at 13:13 UTC. It created the private dataset
+  `muhammadkemalhanan/lora-out-gemma4-12b-step4` at 13:17:29 UTC, with one `progress.bin` of
+  499,660,800 bytes: the tar of the 499,652,429-byte `stage1_resume.pt`. Its status is `ready`.
+- **Section 38's changes keep this state loadable.** They leave the resume code, the optimizer and
+  scheduler construction, the data order and the seeds as they were. `LoRALinear` keeps its
+  parameters' names, shapes and dtype and casts them only where it uses them, so the saved
+  weights match by name (the load is `strict=False`, which would skip a renamed one silently).
+  Session 2 resumes from step 6,280 with either build.
+  - The loss scale resumes at the saved 128, not at section 38's new start of 4,096.
+
+Step 1 of Next is done. Session 2 waits for the quota reset and for section 38's timing run, which
+decides its build.
+
+## 38. A faster training step for Gemma 4's sessions 2 to 4 (2026-12-10)
+
+Gemini reviewed training speed; the reply and its addendum are in
+[2026-12-10-training-speed-review-reply.md](2026-12-10-training-speed-review-reply.md). Step 2 of
+that reply is built, and nothing has been pushed yet:
+
+- **The changes:**
+  - `LoRALinear` without the fp32 round trip;
+  - checkpointing chosen per batch (`lora_ddp.CheckpointPlan`: the last layers on each GPU run
+    unchecked where the batch leaves memory, and a step that runs out of memory is redone
+    checkpointed);
+  - the GradScaler starts at 4,096;
+  - a fix for split runs, where the first layer on the second GPU drew new dropout masks when it
+    was recomputed.
+- **Tests on the CPU:**
+  - gradients are bitwise equal with any set of layers checkpointed;
+  - the smoke test's logits are bitwise equal to the 9 December run's.
+- **Before session 2:** a timing run under its own kernel, `ntl-lora-gemma4-12b-step4-ckpt-timing`,
+  in `data/interim/kaggle_push_gemma4_ckpt_timing/` (about 15 minutes of GPU).
+  - It does not touch session 1's kernel, whose output `from-kaggle` reads.
+- **If it is at least 10% faster** (stage 1's steps 41 to 60 against 3.48 s, and its
+  `steady_s_per_pass` against 3.93 s) **with 1 GiB free on each T4,** build session 2 as in
+  section 37.
+- **Otherwise,** build session 2 with `--no-partial-ckpt`.
+
+**Result (13:07 to 13:20 UTC): the gate passes, and session 2 is built with partial checkpointing
+on.** The full numbers are in the reply's last section.
+
+- **The timing run:** version 1 of `ntl-lora-gemma4-12b-step4-ckpt-timing`.
+  - It was pushed once session 1 had ended, with `-t 2700` as a cap.
+  - It ran for 10.5 minutes and used 652 s of the quota.
+- **Stage 1** ran the same batches as the first timing run:
+  - steps 41 to 60: 2.65 s/step, against 3.48 (23.9% faster);
+  - steps 21 to 60: 2.93 s a pass, against 3.93 (25.6% faster);
+  - the scaler dropped 2 times, not 8;
+  - 44% of the layer passes ran unchecked;
+  - the loss at steps 20, 40 and 60 is within 0.01 of the first run's.
+- **Memory:** no step ran out of memory in any of the seven stages. Each T4 kept at least 1.29 GiB
+  free; stage 1 peaked at 13.0 and 13.1 GiB of 14.4.
+- **The notebook's forecast** for a whole run fell from 33.4 to 23.7 hours of training.
+- **Quota:**
+  - After the timing run, 157,622 s of 162,000 s are used.
+  - That leaves 73 minutes until 12 December 00:00 UTC.
+  - Section 37's 157,095 s was read while the timing run was going.
+  - Nothing is running.
+- **Session 1's state fits the new code.** Loaded with torch's weights-only loader,
+  `stage1_resume.pt` holds 428 tensors (41.6M values). They have the same names and shapes as the
+  trainable weights the timing run saved.
+- **Session 2 is built** in `data/interim/kaggle_push_gemma4_s2/`, with
+  `kaggle_lora_train main --mode full --variant gemma4-12b-step4 --need-saved --push-dir data/interim/kaggle_push_gemma4_s2`.
+  - It is a new version of `ntl-lora-gemma4-12b-step4`: `MODE = 'full'`, `NEED_SAVED = True`,
+    11 hours (`stop_after_min = 660`).
+  - It attaches `ntl-step4-pool-mw` and `lora-out-gemma4-12b-step4`.
+  - Its code cells are identical to the timing run's, which passed the gate. Only `MODE` and
+    `NEED_SAVED` differ.
+  - `notebooks/kaggle_lora_train_gemma4_12b_step4.ipynb` is the same notebook.
+- **Forecast:** about 18.5 hours remain, plus loading and scoring, against about 27 before.
+  - 19,494 stage-1 steps remain.
+  - Session 1 ran 3% under the first timing run's steady speed. With or without that ratio, a
+    step takes 2.84 to 2.93 s, so stage 1 needs 15.4 to 15.9 hours.
+  - Stage 2 needs about 2.75 hours: by the notebook's forecast, 132 minutes for the folds and 33
+    for all data.
+  - That makes two more sessions instead of three:
+    - session 2 (11 hours) should take stage 1 to about step 19,800 to 20,200;
+    - session 3 (about 8 hours) should finish the run.
+
+**Next:**
+
+1. After 12 December 00:00 UTC, push session 2:
+   `uvx --with six kaggle kernels push -p data/interim/kaggle_push_gemma4_s2`.
+2. In its log:
+   - find "resuming at step 6280/25774";
+   - check that the loss at step 6,400 is near 1.4. A fresh start would read about 2.9, as at
+     session 1's step 200;
+   - look for "out of GPU memory with layers unchecked". These are the fallback's redos.
+3. When it ends, run `from-kaggle` again. Push session 3 from the same folder once the dataset's new
+   version is ready.

@@ -42,6 +42,12 @@ timing run), with the Kaggle token from Colab Secrets::
 
     uv run python -m name_that_llm.remote_train colab gemma4-12b-step4
 
+The same backup joins Kaggle sessions to each other and to Colab. A split variant's Kaggle session
+stops itself, saved (``kaggle_lora_train --stop-after-min``); ``from-kaggle`` puts what it saved
+into the backup, which the next session restores, on Kaggle (``--need-saved``) or on Colab::
+
+    uv run python -m name_that_llm.remote_train from-kaggle gemma4-12b-step4 --user <kaggle user>
+
 The fixed-pool variants (``4b-step3*``, ``14b-step4``) fetch their sample from its private dataset
 instead of the Open Pool. On one A100 the 14B trunk fits without ``split``, so ``run`` trains it in
 one process, in bf16::
@@ -476,6 +482,41 @@ def restore(
     shutil.rmtree(got)
     print(f"restored {ref} into {out}: {sorted(p.name for p in out.iterdir())}")
     return "restored"
+
+
+@app.command("from-kaggle")
+def from_kaggle(
+    variant: str,
+    user: str = typer.Option(..., help="Your Kaggle username (owner of notebook and dataset)."),
+    version: int | None = typer.Option(None, help="The notebook version; default the latest."),
+    dry_run: bool = typer.Option(False, help="Download and check, but do not upload."),
+) -> None:
+    """Put the state a paused Kaggle session saved into the private backup dataset.
+
+    A split variant's Kaggle session stops itself, saved (``kaggle_lora_train --stop-after-min``).
+    This downloads that session's output folder into a new folder and uploads it as
+    ``progress.bin``, the backup the next session restores, whether that runs on Kaggle
+    (``kaggle_lora_train --need-saved``) or in the Colab notebook (``unattended``)."""
+    v = VARIANTS[variant]
+    kernel = f"{user}/ntl-lora-{variant}" + (f"/{version}" if version else "")
+    dest = REMOTE_DIR / "from_kaggle" / time.strftime("%Y%m%d_%H%M%S")
+    dest.mkdir(parents=True)  # new and empty: only the download goes in it
+    r = kaggle_cli("kernels", "output", kernel, "-p", str(dest), "--file-pattern", f"^{v['out']}/")
+    out = dest / v["out"]
+    names = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
+    if not names:
+        raise SystemExit(
+            f"no {v['out']}/ in the output of {kernel}:\n{(r.stdout + r.stderr)[-600:]}"
+        )
+    if (out / "oof_logits.parquet").exists():
+        raise SystemExit(f"{kernel} finished the run: download its output for the blend instead")
+    if not ((out / "stage1_resume.pt").exists() or (out / "stage1" / "meta.json").exists()):
+        raise SystemExit(f"no saved state in the output of {kernel}: {names}")
+    print(f"downloaded {kernel} into {out}: {names}")
+    if dry_run:
+        return
+    note = f"from Kaggle {kernel}: {', '.join(names)}"[:200]
+    raise SystemExit(0 if upload(variant, user, out, note, progress=True) else 1)
 
 
 STATE_FILE = REMOTE_DIR / "state.txt"  # one line: where the unattended run is

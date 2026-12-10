@@ -18,7 +18,15 @@ notebook's working folder, so it imports ``lora`` as a sibling module there.
   batch was lost and the schedule stepped anyway. The 14B's stage 2 lost 4 to 5 of its first steps
   per fold that way (section 26 of references/2026-12-02-top10-zero-budget-plan.md), and PyTorch
   warned that ``lr_scheduler.step()`` ran before ``optimizer.step()``. Before 7 December the
-  scaler's drops were not counted at all (section 18).
+  scaler's drops were not counted at all (section 18). Since 10 December the scaler starts at
+  2**12, not 65536: Gemma 4's timing run found its level at 256 in stage 1 and 1,024 to 2,048 in
+  stage 2, and every halving on the way there costs a step.
+* With one process on GPUs (a split trunk, or one GPU on Colab), gradient checkpointing is chosen
+  per batch since 10 December (``CheckpointPlan``; ``"partial_ckpt": false`` in cfg.json turns it
+  off): the last layers on each GPU run unchecked, as many as the batch's tokens leave memory
+  for, which saves the recompute (+50% work) on them. A step that still runs out of memory is done
+  again with every layer checkpointed. Several processes keep every layer checkpointed: one of
+  them cannot redo a step alone.
 * Without a GPU it runs on CPU with the gloo backend (the local smoke test).
 * With ``"save_every_min"`` in cfg.json (remote_train.py sets it), a run can resume after the
   machine goes away: stage 1 saves its weights, optimizer and position every that many minutes
@@ -79,6 +87,7 @@ With ``"pool_sample_path"`` in cfg.json (step 3 of the same plan), stage 1 train
 rows (text, model) as they are, instead of drawing its own sample from the Open Pool.
 """
 
+import contextlib
 import copy
 from datetime import timedelta
 import gc
@@ -130,7 +139,8 @@ except ImportError:  # inside this package
 
 
 LAB_OF = ("claude", "gemini", "glm", "gpt", "kimi", "qwen")  # a label starts with its lab's name
-REDO_MAX = 8  # times a batch is done again after the GradScaler drops its step (65536 -> 256)
+REDO_MAX = 8  # times a batch is done again after the GradScaler drops its step (4096 -> 16)
+INIT_SCALE = 2.0**12  # the GradScaler's first scale (its default, 65536, is 4-8 halvings too high)
 
 
 class Stage2Classifier(LoRAClassifier):
@@ -351,6 +361,318 @@ class Comm:
             dist.destroy_process_group()
 
 
+class _CudaMemory:
+    """The CUDA caching allocator's counters for a device (a test passes its own)."""
+
+    allocated = staticmethod(torch.cuda.memory_allocated)
+    peak = staticmethod(torch.cuda.max_memory_allocated)
+    reset_peak = staticmethod(torch.cuda.reset_peak_memory_stats)
+
+    @staticmethod
+    def capacity(device) -> int:
+        """What PyTorch can hold on ``device``: what it holds now plus what is free."""
+        return torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device)
+
+
+def _tensors(x):
+    """Every tensor in ``x`` (also inside tuples, lists and dicts)."""
+    if torch.is_tensor(x):
+        yield x
+    elif isinstance(x, (tuple, list)):
+        for v in x:
+            yield from _tensors(v)
+    elif isinstance(x, dict):
+        for v in x.values():
+            yield from _tensors(v)
+
+
+def _storage_key(t: torch.Tensor):
+    return t.device, t.untyped_storage().data_ptr()
+
+
+class CheckpointPlan:
+    """Gradient checkpointing chosen per batch, for one process on one GPU or on a trunk split
+    over two (step 2 of references/2026-12-10-training-speed-review-reply.md).
+
+    Checkpointing recomputes a layer's forward in backward: +50% work on a frozen trunk. A layer
+    left unchecked keeps its activations until backward instead, several hundred KB a token, so a
+    batch of long passages cannot leave every layer unchecked on a T4. Before each batch,
+    ``set_for`` leaves unchecked the last layers on each GPU, as many as that batch's tokens leave
+    room for. Backward reaches them first and frees them before it recomputes any checkpointed
+    layer, so their activations and a recomputed layer's never need memory at the same time.
+
+    The room is predicted from what ``calibrate`` measures at the start, on the run's own model
+    and devices, each as a constant plus bytes a token:
+
+    * what each layer keeps for backward when unchecked (``saved_tensors_hooks``, two lengths);
+    * the peak of a fully checkpointed forward and backward over what was allocated before, less
+      the gradients (two batch sizes).
+
+    A batch's layers fit on a GPU while what is allocated before it, the gradients still to come,
+    the checkpointed batch's need and the unchecked layers add up to at most what PyTorch can hold
+    there less ``margin``. Each backward's measured peak raises the prediction for later batches
+    where it was higher. A step that still runs out of memory is done again with every layer
+    checkpointed (``train_stage_ddp``), and the prediction rises by ``margin``.
+    """
+
+    MIN_TOKENS = 1024  # a peak above the prediction is spread over at least this many tokens
+
+    def __init__(self, model, margin_gib: float = 1.0, mem=None):
+        self.layers = list(model.trunk.layers)
+        self.devs = [next(layer.parameters()).device for layer in self.layers]
+        self.groups: dict = {}
+        for i, d in enumerate(self.devs):
+            self.groups.setdefault(d, []).append(i)
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        for p in trainable:
+            self.groups.setdefault(p.device, [])
+        self.params = {d: [p for p in trainable if p.device == d] for d in self.groups}
+        self.margin = margin_gib * 2**30
+        self.mem = mem or _CudaMemory()
+        n = len(self.layers)
+        self.fixed, self.slope = [0.0] * n, [0.0] * n  # one layer left unchecked
+        self.full = {d: (0.0, 0.0) for d in self.groups}  # a fully checkpointed batch
+        self.extra = {d: 0.0 for d in self.groups}  # bytes a token that peaks added
+        self.cap = {d: 0 for d in self.groups}
+        self.forced, self.pending, self.any_unchecked = False, None, False
+        self.stage_start()
+
+    @staticmethod
+    def supported(model) -> bool:
+        """Decoder layers that each read their own ``gradient_checkpointing`` switch, as
+        transformers' ``GradientCheckpointingLayer`` does, with checkpointing switched on."""
+        layers = list(getattr(model.trunk, "layers", None) or [])
+        return bool(layers) and all(
+            any(c.__name__ == "GradientCheckpointingLayer" for c in type(layer).__mro__)
+            and getattr(layer, "gradient_checkpointing", False)
+            and hasattr(layer, "_gradient_checkpointing_func")
+            for layer in layers
+        )
+
+    def _set(self, unchecked):
+        unchecked = set(unchecked)
+        for i, layer in enumerate(self.layers):
+            layer.gradient_checkpointing = i not in unchecked
+
+    def _grads_to_come(self, d) -> int:
+        return sum(p.numel() * p.element_size() for p in self.params[d] if p.grad is None)
+
+    @staticmethod
+    def _dummy(token_id: int, rows: int, length: int, device):
+        """A batch of one repeated token whose last row is half padding, as real batches have."""
+        ids = torch.full((rows, length), token_id, dtype=torch.long, device=device)
+        mask = torch.ones_like(ids)
+        mask[-1, length // 2 :] = 0
+        return ids, mask
+
+    def calibrate(self, model, amp_dtype, token_id: int, rows: int, max_len: int):
+        """Measure what ``set_for`` predicts from (see the class docstring). The random state is
+        left as it was, and no gradient is kept."""
+        cuda = sorted({d.index for d in self.groups if d.type == "cuda"})
+        was = model.training
+        with torch.random.fork_rng(devices=cuda):
+            model.train()
+            try:
+                self._measure_layers(model, amp_dtype, token_id)
+                self._measure_full(model, amp_dtype, token_id, rows, max_len)
+            finally:
+                self._set(())
+                model.train(was)
+                for p in model.parameters():
+                    p.grad = None
+        self.cap = {d: self.mem.capacity(d) for d in self.groups}
+
+    def _measure_layers(self, model, amp_dtype, token_id: int):
+        """Bytes each layer keeps for backward when unchecked, at two lengths. Each storage
+        counts once, and what is kept anyway is left out: weights, the layer's input, and on the
+        first device the mask and rotary tables that all its layers share (each layer on the
+        second device keeps its own copies)."""
+        dev0 = model.trunk.embed_tokens.weight.device
+        lengths = (64, 192)
+        kept = [
+            self._saved_by_layer(model, *self._dummy(token_id, 2, n, dev0), amp_dtype)
+            for n in lengths
+        ]
+        t1, t2 = (2 * n for n in lengths)
+        for i in range(len(self.layers)):
+            per = max((kept[1][i] - kept[0][i]) / (t2 - t1), 0.0)
+            self.slope[i], self.fixed[i] = per, max(kept[0][i] - per * t1, 0.0)
+
+    def _saved_by_layer(self, model, ids, mask, amp_dtype) -> list[int]:
+        """One forward with every layer unchecked: the bytes each layer saves for backward."""
+        dev0 = ids.device
+        seen = {_storage_key(t) for t in (*model.parameters(), *model.buffers())}
+        got, cur = [0] * len(self.layers), [None]
+
+        def enter(i):
+            def hook(mod, args, kwargs):
+                cur[0] = i
+                x = args[0] if args else kwargs.get("hidden_states")
+                shared = list(_tensors(kwargs)) if self.devs[i] == dev0 else []
+                seen.update(_storage_key(t) for t in [x, *shared] if torch.is_tensor(t))
+
+            return hook
+
+        def leave(mod, args, out):
+            cur[0] = None
+
+        def pack(t):
+            key = _storage_key(t)
+            if cur[0] is not None and key not in seen:
+                seen.add(key)
+                got[cur[0]] += t.untyped_storage().nbytes()
+            return t
+
+        hooks = [
+            layer.register_forward_pre_hook(enter(i), with_kwargs=True)
+            for i, layer in enumerate(self.layers)
+        ]
+        hooks += [layer.register_forward_hook(leave) for layer in self.layers]
+        self._set(range(len(self.layers)))
+        try:
+            with (
+                torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t),
+                torch.autocast(dev0.type, dtype=amp_dtype, enabled=dev0.type == "cuda"),
+            ):
+                out = model.trunk(input_ids=ids, attention_mask=mask)
+            del out
+        finally:
+            for h in hooks:
+                h.remove()
+        return got
+
+    def _measure_full(self, model, amp_dtype, token_id: int, rows: int, max_len: int):
+        """Each device's peak during a fully checkpointed forward and backward, over what was
+        allocated before and the gradients, at a quarter of ``max_len`` and at ``max_len``."""
+        dev0 = model.trunk.embed_tokens.weight.device
+        if dev0.type != "cuda":
+            return  # no allocator counters on the CPU; a test sets ``full`` itself
+        self._set(())
+        points = []
+        for length in (max(16, max_len // 4), max_len):
+            ids, mask = self._dummy(token_id, rows, length, dev0)
+            for p in model.parameters():
+                p.grad = None
+            start = {}
+            for d in self.groups:
+                start[d] = self.mem.allocated(d) + self._grads_to_come(d)
+                self.mem.reset_peak(d)
+            with torch.autocast("cuda", dtype=amp_dtype):
+                out = model(ids, mask)
+            (out.float().sum() * 0.0).backward()
+            del out
+            points.append((ids.numel(), {d: self.mem.peak(d) - start[d] for d in self.groups}))
+        (t1, e1), (t2, e2) = points
+        for d in self.groups:
+            per = max((e2[d] - e1[d]) / (t2 - t1), 0.0)
+            self.full[d] = (max(e1[d] - per * t1, 0.0), per)
+
+    def describe(self) -> str:
+        parts = []
+        for d, idx in self.groups.items():
+            fixed, per = self.full[d]
+            text = f"{d}: "
+            if idx:
+                kb = [self.slope[i] / 1024 for i in idx]
+                text += (
+                    f"layers {idx[0]}-{idx[-1]} keep {min(kb):.0f}-{max(kb):.0f} KB a token "
+                    f"unchecked (+{sum(self.fixed[i] for i in idx) / 2**20:.0f} MB); "
+                )
+            parts.append(
+                text + f"a checkpointed batch needs {fixed / 2**30:.2f} GiB + {per / 1024:.0f} "
+                f"KB a token; {self.cap[d] / 2**30:.1f} GiB usable, "
+                f"{self.margin / 2**30:.1f} kept free"
+            )
+        return "partial checkpointing: " + "; ".join(parts)
+
+    def set_for(self, n_tokens: int | None):
+        """Choose the layers to leave unchecked in a batch of ``n_tokens`` (rows x padded
+        length) and start measuring its peak. ``None``: every layer checkpointed, unmeasured."""
+        for d in self.groups:  # what ran since the last batch (optimizer step, scoring) counts
+            self.peak[d] = max(self.peak[d], self.mem.peak(d))
+        if n_tokens is None:
+            self._set(())
+            self.pending = None
+            return
+        chosen, unchecked = {}, []
+        for d, idx in self.groups.items():
+            fixed, per = self.full[d]
+            need = self.mem.allocated(d) + self._grads_to_come(d) + fixed
+            need += (per + self.extra[d]) * n_tokens
+            room, mine = self.cap[d] - self.margin - need, []
+            for i in reversed(idx):  # from the last layer on this device down
+                cost = self.fixed[i] + self.slope[i] * n_tokens
+                if self.forced or cost > room:
+                    break
+                room -= cost
+                mine.append(i)
+            chosen[d] = (need, mine)
+            unchecked += mine
+            self.mem.reset_peak(d)
+        self._set(unchecked)
+        self.pending = (n_tokens, chosen)
+        self.any_unchecked = self.any_unchecked or bool(unchecked)
+        for count in (self.stage, self.since_log):
+            count["layer_tokens"] += n_tokens * len(self.layers)
+            count["unchecked"] += n_tokens * len(unchecked)
+
+    def observe(self):
+        """After a batch's backward: where its peak beat the prediction, raise later ones."""
+        if self.pending is None:
+            return
+        n_tokens, chosen = self.pending
+        self.pending = None
+        for d, (need, mine) in chosen.items():
+            got = self.mem.peak(d)
+            self.peak[d] = max(self.peak[d], got)
+            predicted = need + sum(self.fixed[i] + self.slope[i] * n_tokens for i in mine)
+            if got > predicted:
+                self.extra[d] += (got - predicted) / max(n_tokens, self.MIN_TOKENS)
+
+    def out_of_memory(self):
+        """A batch ran out of memory with layers unchecked: predict ``margin`` more for it."""
+        n_tokens = self.pending[0] if self.pending else self.MIN_TOKENS
+        for d in self.groups:
+            self.extra[d] += self.margin / max(n_tokens, self.MIN_TOKENS)
+        self.pending = None
+        self.stage["ooms"] += 1
+        self.since_log["ooms"] += 1
+
+    @contextlib.contextmanager
+    def checkpoint_all(self):
+        """Batches run inside check every layer (their peaks still count)."""
+        self.forced = True
+        try:
+            yield
+        finally:
+            self.forced = False
+
+    def stage_start(self):
+        self.stage = {"layer_tokens": 0, "unchecked": 0, "ooms": 0}
+        self.since_log = dict(self.stage)
+        self.peak = {d: 0 for d in self.groups}
+        for d in self.groups:
+            self.mem.reset_peak(d)
+
+    def stage_summary(self) -> dict:
+        for d in self.groups:
+            self.peak[d] = max(self.peak[d], self.mem.peak(d))
+        s = self.stage
+        return {
+            "unchecked_share": round(s["unchecked"] / max(1, s["layer_tokens"]), 4),
+            "oom_redos": s["ooms"],
+            "peak_gib": [round(self.peak[d] / 2**30, 2) for d in self.groups],
+            "usable_gib": [round(self.cap[d] / 2**30, 2) for d in self.groups],
+        }
+
+    def interval_note(self) -> str:
+        """For the log line: the share of layer-tokens left unchecked since the last one."""
+        s = self.since_log
+        self.since_log = {"layer_tokens": 0, "unchecked": 0, "ooms": 0}
+        note = f", {s['unchecked'] / max(1, s['layer_tokens']):.0%} unchecked"
+        return note + (f", {s['ooms']} out-of-memory redo(s)" if s["ooms"] else "")
+
+
 def train_stage_ddp(
     comm,
     fwd,
@@ -377,6 +699,7 @@ def train_stage_ddp(
     groups=None,
     lab_of=None,
     anchor: dict | None = None,
+    ckpt_plan: CheckpointPlan | None = None,
 ):
     """``lora.train_stage`` on several processes: same schedule, global batch ``bs``.
 
@@ -389,7 +712,11 @@ def train_stage_ddp(
     is rebuilt from the saved RNG state and the batches already done are passed over.
 
     ``s2`` (the module docstring), with ``groups`` (prompt of each passage), ``lab_of`` (lab index of
-    each label) and ``anchor`` (stage-1 weights by name), switches the stage-2 changes on."""
+    each label) and ``anchor`` (stage-1 weights by name), switches the stage-2 changes on.
+
+    ``ckpt_plan`` (one process only) picks the layers each batch leaves unchecked
+    (``CheckpointPlan``), and a step that runs out of GPU memory is done again with every layer
+    checkpointed."""
     s2 = s2 or {}
     by_prompt = s2.get("centred_weight", 0) > 0
     per_step = int(s2.get("prompts_per_step", 1))
@@ -429,7 +756,11 @@ def train_stage_ddp(
         ),
     )
     use_amp = device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
+    scaler = torch.amp.GradScaler(
+        "cuda", init_scale=INIT_SCALE, enabled=use_amp and amp_dtype == torch.float16
+    )
+    if ckpt_plan is not None:
+        ckpt_plan.stage_start()
     # every rank needs a share of each batch; on XLA every batch also needs the same shape
     min_batch = bs if xla else world
     # the steps after the first few (and, on XLA, after most compiling) give the steady s/step
@@ -446,11 +777,15 @@ def train_stage_ddp(
             )  # fmt: skip
             if micro_bs and micro_bs < len(sub):
                 assert world == 1, "a prompt in micro-batches needs one process"
+                if ckpt_plan is not None:  # two passes per micro-batch: keep it simple, check all
+                    ckpt_plan.set_for(None)
                 return prompt_backward(
                     fwd, tok, ids, sub, micro_bs, device, amp_dtype, use_amp, loss_of,
                     lambda loss: scaler.scale(loss * w_c),
                 )  # fmt: skip
         input_ids, mask = collate(tok, ids, sub, device, None)
+        if ckpt_plan is not None:
+            ckpt_plan.set_for(input_ids.numel())
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             if by_prompt or lab_idx is not None:
                 z = fwd(input_ids, mask, want_features=True)
@@ -471,7 +806,43 @@ def train_stage_ddp(
                 )
         if torch.isfinite(loss):
             scaler.scale(loss * w_c).backward()
+            if ckpt_plan is not None:
+                ckpt_plan.observe()
         return loss
+
+    def pieces_once(pieces):
+        """Forward and backward of every piece of a step: (every loss finite, the step's loss)."""
+        step_loss = 0.0
+        for ci, (sub, w_c) in enumerate(pieces):
+            no_sync = world > 1 and ci < len(pieces) - 1 and hasattr(fwd, "no_sync")
+            with fwd.no_sync() if no_sync else torch.enable_grad():
+                sub_loss = piece_loss(sub, w_c)
+            if not torch.isfinite(sub_loss):
+                return False, 0.0
+            step_loss += sub_loss.item() * w_c
+        return True, step_loss
+
+    def run_pieces(pieces):
+        """``pieces_once``. With a ``ckpt_plan``, a step that runs out of GPU memory while some
+        layers are unchecked is done again with every layer checkpointed, from the same random
+        state, so it trains on what a fully checkpointed run would have."""
+        if ckpt_plan is None:
+            return pieces_once(pieces)
+        state, ckpt_plan.any_unchecked = rng_state(), False
+        try:
+            return pieces_once(pieces)
+        except torch.cuda.OutOfMemoryError:
+            if not ckpt_plan.any_unchecked:
+                raise
+        # past the except block, the failed pass's tensors went with its traceback
+        ckpt_plan.out_of_memory()
+        opt.zero_grad(set_to_none=True)
+        gc.collect()
+        torch.cuda.empty_cache()
+        set_rng_state(state)
+        log0(f"step {step + 1}: out of GPU memory with layers unchecked; done again checkpointed")
+        with ckpt_plan.checkpoint_all():
+            return pieces_once(pieces)
 
     step, skipped, scaler_skipped, resumed_at = 0, 0, 0, 0
     if resume and os.path.exists(resume):
@@ -507,6 +878,7 @@ def train_stage_ddp(
 
     fwd.train()
     run_n, t0, t_warm = 0, time.time(), None
+    passes, passes_warm = 0, 0  # forward-backward passes, a scaler redo included
     t_saved, t_log, step_log = t0, t0, resumed_at
     warm_steps = min(resumed_at + warm_steps, total - 1)
     run_loss = torch.zeros((), device=device) if xla else 0.0
@@ -548,21 +920,15 @@ def train_stage_ddp(
                 torch.nn.utils.clip_grad_norm_(lora + rest, 1.0)
                 opt.step()
                 comm.sync()  # run this step's graph on the TPU
+                passes += 1
                 run_loss = run_loss + loss.detach()
                 run_n += 1
             else:
                 for attempt in range(REDO_MAX + 1):
                     if attempt:
                         opt.zero_grad(set_to_none=True)
-                    batch_ok, batch_loss = True, 0.0
-                    for ci, (sub, w_c) in enumerate(pieces):
-                        no_sync = world > 1 and ci < len(pieces) - 1 and hasattr(fwd, "no_sync")
-                        with fwd.no_sync() if no_sync else torch.enable_grad():
-                            sub_loss = piece_loss(sub, w_c)
-                        if not torch.isfinite(sub_loss):
-                            batch_ok = False
-                            break
-                        batch_loss += sub_loss.item() * w_c
+                    batch_ok, batch_loss = run_pieces(pieces)
+                    passes += 1
                     ok = torch.tensor(float(batch_ok), device=device)
                     if world > 1:
                         dist.all_reduce(ok, op=dist.ReduceOp.MIN)
@@ -593,7 +959,7 @@ def train_stage_ddp(
             sched.step()
             step += 1
             if step == warm_steps:
-                t_warm = time.time()
+                t_warm, passes_warm = time.time(), passes
             if resume and rank == 0 and step < total and time.time() - t_saved > save_every_s:
                 save_resume(epoch_rng, epoch_first_step)
                 t_saved = time.time()
@@ -614,6 +980,8 @@ def train_stage_ddp(
 
                     compiles = met.metric_data("CompileTime")
                     extra = f", {compiles[0] if compiles else 0} XLA compilations"
+                if ckpt_plan is not None:
+                    extra += ckpt_plan.interval_note()
                 log0(
                     f"step {step}/{total} loss {mean:.4f} "
                     f"{el / done:.2f}s/step (last {recent:.2f}), "
@@ -637,6 +1005,10 @@ def train_stage_ddp(
         out["resumed_at"] = resumed_at
     if t_warm is not None and total > warm_steps:
         out["steady_s_per_step"] = (t_end - t_warm) / (total - warm_steps)
+        # the same without the scaler's redos, which a run's first steps have more of
+        out["steady_s_per_pass"] = (t_end - t_warm) / max(1, passes - passes_warm)
+    if ckpt_plan is not None:
+        out.update(ckpt_plan.stage_summary())
     return out
 
 
@@ -857,6 +1229,23 @@ def train_all(comm, C: dict):
         f"{model.n_lora} LoRA layers, {n_train / 1e6:.1f}M trainable, loaded in "
         f"{time.time() - T0:.0f}s"
     )
+    ckpt_plan = None
+    if use_cuda and world == 1 and not comm.xla and C.get("partial_ckpt", True):
+        if CheckpointPlan.supported(model):
+            ckpt_plan = CheckpointPlan(model, margin_gib=float(C.get("ckpt_margin_gib", 1.0)))
+            mbs = C.get("micro_bs") or C["bs"]
+            try:
+                ckpt_plan.calibrate(model, amp, tok.eos_token_id, min(mbs, C["bs"]), C["max_len"])
+                log0(ckpt_plan.describe())
+            except Exception as e:  # noqa: BLE001  (a fully checkpointed run still works)
+                ckpt_plan = None
+                for layer in model.trunk.layers:
+                    layer.gradient_checkpointing = True
+                gc.collect()
+                torch.cuda.empty_cache()
+                log0(f"partial checkpointing off: measuring the layers failed with {e!r}")
+        else:
+            log0("partial checkpointing off: these decoder layers have no switch of their own")
     common = {
         "bs": C["bs"],
         "micro_bs": C.get("micro_bs"),
@@ -864,6 +1253,7 @@ def train_all(comm, C: dict):
         "max_len": C["max_len"],
         "n_classes": len(labels),
         "amp_dtype": amp,
+        "ckpt_plan": ckpt_plan,
     }
     out = C["out"]
     s2_cfg = C.get("s2") or {}
@@ -945,7 +1335,11 @@ def train_all(comm, C: dict):
             save_every_s=save_s,
         )
     log0("stage 1:", s1)
-    if use_cuda:
+    if use_cuda and "peak_gib" in s1:  # the plan resets the counters every batch: its record
+        log0("peak GPU memory " + ", ".join(
+            f"{p:.1f} of {u:.1f} GiB" for p, u in zip(s1["peak_gib"], s1["usable_gib"])
+        ))  # fmt: skip
+    elif use_cuda:
         peaks = [
             torch.cuda.max_memory_allocated(i) / 2**30 for i in range(torch.cuda.device_count())
         ]

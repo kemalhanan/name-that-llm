@@ -8,6 +8,20 @@ The notebook copies ``name_that_llm/lora.py`` verbatim, so rebuild it after chan
     uv run python -m name_that_llm.kaggle_lora_train main --mode full --variant 14b-step4         --need-saved --push-dir ../kaggle_push/step4   # step 4; --need-saved after session 1
     uv run python -m name_that_llm.kaggle_lora_train main --variant gemma4-12b-step4 \
         --push-dir data/interim/kaggle_push_gemma4_timing   # Gemma 4 12B, timing run
+    uv run python -m name_that_llm.kaggle_lora_train main --mode full --variant gemma4-12b-step4 \
+        --stop-after-min 420 --push-dir data/interim/kaggle_push_gemma4_s1   # its session 1
+    uv run python -m name_that_llm.kaggle_lora_train main --variant gemma4-12b-step4 \
+        --slug ntl-lora-gemma4-12b-step4-ckpt-timing \
+        --path data/interim/kaggle_push_gemma4_ckpt_timing/kaggle_lora_train_gemma4_ckpt_timing.ipynb \
+        --push-dir data/interim/kaggle_push_gemma4_ckpt_timing   # timing run, own kernel
+
+Split variants checkpoint only the layers each batch's memory needs (``--no-partial-ckpt``: all
+of them). A timing run of a variant whose sessions are under way takes its own ``--slug``, so its
+output can't replace the one the next session's saved state comes from.
+
+``--stop-after-min`` ends a split variant's session early, saved, for a session started on the last
+hours of a week's GPU quota (pay-to-scale is on, so a session must not outlast the quota). Later
+sessions take ``--need-saved``, which attaches the private dataset that holds the saved state.
 
 On Kaggle (GPU T4, internet off) it needs three inputs: the competition data, the Open Pool
 dataset (crtproduction/name-that-llm-open-pool) and the variant's base model (see ``VARIANTS``).
@@ -383,7 +397,12 @@ assert proc.wait() == 0, f'training exited with {proc.returncode}'
 
 
 def build_ddp(
-    mode: str, variant: str, tpu: bool = False, need_saved: bool = False
+    mode: str,
+    variant: str,
+    tpu: bool = False,
+    need_saved: bool = False,
+    stop_after_min: int = 660,
+    partial_ckpt: bool = True,
 ) -> nbf.NotebookNode:
     """The multi-GPU (or TPU), 5-fold training notebook: writes lora.py and lora_ddp.py next to
     it and runs one training process per GPU (or TPU chip)."""
@@ -545,13 +564,15 @@ def build_ddp(
                 else ""
             )
             + (
-                "    # one process over both GPUs; save every 20 min, stop after 11 h\n"
-                "    split=True, save_every_min=20, stop_after_min=660,\n"
+                "    # one process over both GPUs; save every 20 min, stop after "
+                f"{stop_after_min / 60:g} h\n"
+                f"    split=True, save_every_min=20, stop_after_min={stop_after_min},\n"
                 if split
                 else "    save_every_min=20, eval_bs=8,\n"
                 if need_saved
                 else ""
             )
+            + ("" if partial_ckpt else "    partial_ckpt=False,  # every layer checkpointed\n")
             + ")\n"
             "if SMOKE:\n"
             "    CFG.update(keep=2, layers=[1, 2], max_len=64, bs=4, micro_bs=2, n_per_label=10)\n"
@@ -629,11 +650,16 @@ def build_ddp(
 
 
 def build(
-    mode: str, variant: str = "4b", tpu: bool = False, need_saved: bool = False
+    mode: str,
+    variant: str = "4b",
+    tpu: bool = False,
+    need_saved: bool = False,
+    stop_after_min: int = 660,
+    partial_ckpt: bool = True,
 ) -> nbf.NotebookNode:
     v = VARIANTS[variant]
     if v.get("ddp"):
-        return build_ddp(mode, variant, tpu, need_saved)
+        return build_ddp(mode, variant, tpu, need_saved, stop_after_min, partial_ckpt)
     if tpu:
         raise ValueError(f"variant {variant} is single-GPU; --tpu needs a multi-process variant")
     md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
@@ -829,16 +855,38 @@ def main(
     need_saved: bool = typer.Option(
         False, help="Split variants: fail unless an input holds the state saved by an earlier run."
     ),
+    stop_after_min: int = typer.Option(
+        660,
+        help="Split variants: save and stop after this many minutes. Keep it under the 12 h a "
+        "session may run and well under the GPU quota left (pay-to-scale is on).",
+    ),
+    partial_ckpt: bool = typer.Option(
+        True,
+        help="One training process on GPUs (the split variants): leave as many layers "
+        "unchecked as each batch leaves memory for (lora_ddp.CheckpointPlan). "
+        "--no-partial-ckpt checkpoints every layer, as before 10 December.",
+    ),
+    slug: str | None = typer.Option(
+        None,
+        help="Kernel slug for --push-dir (default ntl-lora-<variant>). Give a test run its "
+        "own while the variant's sessions run under the default: a new version replaces the "
+        "kernel's output, from which the next session's state is taken.",
+    ),
     push_dir: Path | None = PUSH_DIR_OPT,
 ):
     if mode not in ("timing", "full"):
         raise typer.BadParameter("mode is 'timing' or 'full'")
     if variant not in VARIANTS:
         raise typer.BadParameter(f"variant is one of {', '.join(VARIANTS)}")
+    if stop_after_min != 660 and not VARIANTS[variant].get("split"):
+        raise typer.BadParameter("--stop-after-min is for the split (12-14B) variants")
     path = path or VARIANTS[variant]["notebook"]
     if tpu and path == VARIANTS[variant]["notebook"]:
         path = path.with_name(path.stem + "_tpu.ipynb")
-    nb = build(mode, variant, tpu, need_saved)
+    if not partial_ckpt and not VARIANTS[variant].get("ddp"):
+        raise typer.BadParameter("--no-partial-ckpt is for the multi-process notebooks")
+    nb = build(mode, variant, tpu, need_saved, stop_after_min, partial_ckpt)
+    path.parent.mkdir(parents=True, exist_ok=True)
     nbf.write(nb, path)
     print(f"wrote {path} (variant={variant}, MODE={mode!r}, tpu={tpu})")
     if push_dir:
@@ -848,7 +896,7 @@ def main(
             )
         push_dir.mkdir(parents=True, exist_ok=True)
         nbf.write(nb, push_dir / path.name)
-        slug = f"ntl-lora-{variant}"
+        slug = slug or f"ntl-lora-{variant}"
         meta = {
             "id": f"muhammadkemalhanan/{slug}",
             "title": slug.replace("-", " "),
