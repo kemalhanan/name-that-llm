@@ -191,6 +191,8 @@ cython_debug/
 .pypirc
 # trained model binaries (rebuild with: uv run python -m name_that_llm.modeling.train)
 /models/*.joblib
+# Kaggle notebook outputs downloaded for local use (weights, logits, logs); they stay on Kaggle
+/models/kaggle_out/
 
 # competitor research notes (contains external profile/identity links; keep local)
 /references/2026-12-03-top10-analysis/
