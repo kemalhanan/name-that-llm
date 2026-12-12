@@ -2880,3 +2880,76 @@ on.** The full numbers are in the reply's last section.
    - look for "out of GPU memory with layers unchecked". These are the fallback's redos.
 3. When it ends, run `from-kaggle` again. Push session 3 from the same folder once the dataset's new
    version is ready.
+
+**Session 2 is running (12 December, 00:29 UTC).** Step 1 of Next is done.
+
+- **The push:**
+  - Version 3 of `ntl-lora-gemma4-12b-step4`, pushed at 00:29:33 UTC from
+    `data/interim/kaggle_push_gemma4_s2/`.
+  - Its notebook matches the one committed in `e95da76` cell for cell.
+  - Before the push: the new week's quota showed 0 of 45 hours used (the next reset is 19 December
+    00:00 UTC), session 1's version was `COMPLETE`, and `lora-out-gemma4-12b-step4` was `ready`.
+- **Its log can't be read while it runs.** `kaggle kernels logs` and the API's session output both
+  return an empty log, so step 2 of Next waits for the session to end.
+- **The restore and the resume have still worked:**
+  - the restore cell asserts that `stage1_resume.pt` came out of `progress.bin`, and fails in the
+    first minute otherwise;
+  - a failed load of the weights, the optimizer or the scaler stops the training process, and the
+    notebook then fails;
+  - the session was still `RUNNING` 11 minutes in, with 669 s of the quota used.
+- **Expected end:** about 11:30 UTC. The 660 minutes include loading the model, and saving adds a
+  few more.
+  - At 2.84 to 2.93 s a step, stage 1 should stand near step 19,800 to 20,200 by then.
+
+**Session 2's result (12 December, 11:31 UTC): it resumed cleanly and paused at step 18,140 of
+25,774.** Step 2 of Next is done.
+
+- **The resume worked:**
+  - The log reads "restored .../progress.bin -> ['stage1_resume.pt']", then "resuming at step
+    6280/25774".
+  - The loss was 1.4089 at step 6,400, against 1.3959 at session 1's step 6,200. A fresh start
+    would read about 2.9.
+- **Memory:** no step ran out of memory, so the fallback never redid one. In each 200-step stretch,
+  38% to 46% of layer passes ran unchecked (44% in the timing run).
+- **Loss** (200-step means): 1.41 at step 6,400, 1.30 at step 11,000 and 1.09 at step 18,000. No
+  step was skipped, and the scaler dropped 4 more (15 in all).
+- **Speed: 3.33 s a step, 14% slower than the timing run's steady 2.93 s.**
+  - That is 11,860 steps in 660.7 minutes, loading included. The 200-step stretches ran at 3.08 to
+    3.68 s.
+  - The 10-minute timing run overstated the gain. Against session 1's 4.00 s, a step still takes
+    17% less time, so the decision stands.
+  - Stage 1 therefore stopped at step 18,140, short of the forecast 19,800 to 20,200.
+- **Quota:** 39,669 s (11.0 hours) of this week's 45 hours were used at 11:32 UTC.
+- **Forecast for session 3: about 10 hours, within its 11.**
+  - 7,634 stage-1 steps remain: 7.1 hours at 3.33 s.
+  - Stage 2 needs about 2.75 hours by the earlier forecast, or 3.1 if it is 14% slower too.
+  - If stage 2 runs longer, the run pauses before a fold or before the fit on all data: it starts
+    one only if 1.15 times its forecast still fits. A short fourth session then finishes it.
+
+**Session 3 is running (12 December, 11:37 UTC).** Step 3 of Next is done.
+
+- **The backup:**
+  - `from-kaggle` ran from 11:33 to 11:36 UTC: it downloaded session 2's `stage1_resume.pt` and
+    uploaded it as the new version of `lora-out-gemma4-12b-step4`.
+  - The dataset was `ready` at 11:36:38. It holds one `progress.bin` of 499,660,800 bytes, created
+    at 11:36:24.
+  - The downloaded file loads at step 18,140, with the scheduler at 18,140, 428 tensors (41.6M
+    values), 15 scaler drops and a scale of 256.
+- **The push:**
+  - Version 4 of `ntl-lora-gemma4-12b-step4`, pushed at 11:37:28 UTC from
+    `data/interim/kaggle_push_gemma4_s2/`, once session 2's version was `COMPLETE`.
+  - Its notebook is byte-identical to `notebooks/kaggle_lora_train_gemma4_12b_step4.ipynb`, which
+    is unchanged since `e95da76`.
+- **It restored and resumed:** it was still `RUNNING` at 11:50 UTC, 13 minutes in, with 40,449 s of
+  the quota used. The restore's assert or a failed resume would have stopped it in its first
+  minutes.
+- **Expected end:** about 21:40 UTC. `stop_after_min` would pause it at about 22:45 UTC at the latest.
+
+**Next:**
+
+1. When it ends, download its whole output into `models/kaggle_out/gemma4_12b_step4/`, as was done
+   for the step-4 14B. `from-kaggle` refuses a finished run.
+2. Copy `oof_logits.parquet`, `holdout_logits.parquet` and `meta.json` into
+   `data/interim/lora_gemma4_12b_step4/` for the blend scripts.
+3. Compare its out-of-fold balanced accuracy with the step-4 14B's.
+
