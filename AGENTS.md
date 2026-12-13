@@ -108,6 +108,10 @@ Consequences:
   peft, no `name_that_llm` imports). `lora_ddp.py` imports `lora` as a sibling module.
 - **After changing any of them, rebuild the notebooks that use them.** Never hand-edit a notebook in
   `notebooks/`: it is regenerated from its builder, and hand edits are lost.
+- The copied module bodies share the notebook's globals, so a later one can redefine an earlier
+  one's names: `modernbert.py` redefines `lora.py`'s `load_tokenizer`, `load_checkpoint` and
+  `predict_logits`. Code that runs after a later module must keep its own references (`LORA_FN` in
+  V22, whose first commit failed on this). Test a new stage with the cells run in notebook order.
 - Name a submission notebook after its members and steps, as the existing ones are named, and keep each
   version that was submitted.
 

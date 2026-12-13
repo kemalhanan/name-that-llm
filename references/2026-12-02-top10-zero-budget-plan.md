@@ -2953,3 +2953,549 @@ on.** The full numbers are in the reply's last section.
    `data/interim/lora_gemma4_12b_step4/` for the blend scripts.
 3. Compare its out-of-fold balanced accuracy with the step-4 14B's.
 
+**Session 3's result (12 December, 21:30 UTC): the run finished, with an out-of-fold balanced
+accuracy of 0.6305.** Steps 1 to 3 of Next are done.
+
+- **Stage 1 ended at step 25,774.**
+  - Session 3 ran its last 7,634 steps at 3.13 s a step (session 2 ran 3.33), in 398 minutes
+    against the forecast 424.
+  - 42% of layer passes ran unchecked. There were no out-of-memory redos, and the peaks were 13.24
+    and 13.23 of 14.42 GiB.
+  - No step was skipped. The scaler dropped 18 in all of stage 1.
+- **Stage 2 took about 186 minutes, as forecast:**
+  - five folds of 540 steps, about 30 minutes each;
+  - then 676 steps on all of `train.csv`, in 36 minutes at 3.20 s a step.
+- **Time and quota:**
+  - The notebook reported "done in 587.3 min".
+  - Across three sessions the run took 27.8 hours of GPU time (421.2 + 660.7 + 587.3 minutes).
+  - At 21:36 UTC, 74,936 s (20.8 of 45 hours) of this week's quota was used.
+- **The download (21:31 to 21:34 UTC):**
+  - The whole output, 1.17 GB, is in `models/kaggle_out/gemma4_12b_step4/`.
+  - `oof_logits.parquet`, `holdout_logits.parquet` and `meta.json` are copied into
+    `data/interim/lora_gemma4_12b_step4/`.
+  - The out-of-fold file matches the step-4 14B's: the same 2,699 passages in the same order, the
+    same folds and labels, and finite logits. Recomputed from the logits, its balanced accuracy is
+    0.6305.
+  - All seven weight files hold 428 float32 tensors (41.6M values).
+- **Alone, it matches the 14Bs:**
+
+  | Member | Out-of-fold | Folds 0 to 4 |
+  |---|---|---|
+  | Gemma 4 12B, step 4 | 0.6305 | 0.6352, 0.6074, 0.6370, 0.6167, 0.6562 |
+  | Qwen3 14B, full | 0.6298 | 0.6278, 0.6370, 0.6444, 0.6315, 0.6079 |
+  | Qwen3 14B, step 4 | 0.6294 | 0.6407, 0.6222, 0.6333, 0.6222, 0.6285 |
+  | Qwen2.5 7B, full | 0.6172 | 0.5963, 0.5963, 0.6389, 0.6315, 0.6229 |
+  | Qwen3 8B, full | 0.6149 | 0.6130, 0.6019, 0.6296, 0.6130, 0.6170 |
+  | Qwen3 4B, full | 0.5972 | 0.5963, 0.5759, 0.6167, 0.5926, 0.6042 |
+  | Mistral 7B, full | 0.5946 | 0.6000, 0.5667, 0.6056, 0.5944, 0.6065 |
+
+- **It errs differently from the step-4 14B.** This is a first look, untuned and without an interval:
+
+  | Pair | Same top label | Both wrong | Correlation of being wrong | Plain average of the softmaxes |
+  |---|---|---|---|---|
+  | Gemma 4 12B and the step-4 14B | 72.3% | 27.6% | 0.599 | 0.6513 |
+  | Full 14B and the step-4 14B | 76.6% | 29.2% | 0.664 | 0.6453 |
+
+**Next** (from section 34's "After" list):
+
+1. Add a `--member gemma4` option to `step4_blend.py`. Judge Gemma 4 by section 20's rule, in the
+   14B's place and beside it.
+2. Before building a submission notebook, check the 9-hour submission budget (section 33, catch 5).
+
+---
+
+## 39. Review of sections 36 to 38 and Gemma 4 12B's results (Gemini 4 Neon, 2026-12-12)
+
+Audited sections 36–38 of this plan, [SPECS.md](../SPECS.md), all four Gemma 4 Kaggle logs (`data/interim/gemma4_s1_log/session1.log`, `data/interim/gemma4_s2_log/session2.log`, `data/interim/gemma4_ckpt_timing_dl/ntl-lora-gemma4-12b-step4-ckpt-timing.log`, `models/kaggle_out/gemma4_12b_step4/ntl-lora-gemma4-12b-step4.log`), all seven saved safetensors checkpoints under `models/kaggle_out/gemma4_12b_step4/`, and ran the full section 20 refit + clean/drifted test-like evaluation directly on `data/interim/lora_gemma4_12b_step4/oof_logits.parquet`.
+
+**Headline verdict:** Every engineering number in sections 36–38 checks out, and **Gemma 4 12B *beside* Qwen3-14B (`V18 + Gemma 4`) is the first candidate in the entire zero-budget plan to pass section 20's acceptance rule cleanly** — on both plain and centred natives, before and after the GLM step, across 4 of 5 folds, and across all three drifted test-like checks. Better yet, direct 540-passage eval timings in the Session 3 and `14b-step4` logs cut the section 33 Catch 5 runtime estimate enough that **`V18 + Gemma 4` fits inside the 9-hour submission budget at 4,000 test rows without blocking on a 2-GPU scoring pipeline.**
+
+### 1. Verification of Sections 36–38 (Execution, Speedup, Checkpoints)
+
+- **Section 36 (Colab backup fix) & Section 37 (Session 1):** Verified clean. `session1.log` confirms `428/428` tensors loaded, split `0–11` / `12–29`, `205` LoRA layers (`41.59M` params), `6,280 / 25,774` steps in `421.2 min` (`4.00 s/step`, loss `2.9284 → 1.3959`, `skipped 0`, `scaler 11`).
+- **Section 38 (Partial checkpointing + Sessions 2 & 3):** Verified against logs and `data/interim/lora_gemma4_12b_step4/meta.json`:
+  - Timing run passed all four gates (`2.65` vs `3.48 s/step` on steps 41–60; `2.93` vs `3.93 s/pass`; `0` OOM redos; `13.00 / 13.13` of `14.42 GiB`).
+  - Session 2 resumed seamlessly at step `6,280` (step `6,400` loss `1.4089` vs Session 1's `1.3959` at `6,200`) and reached `18,140` (`3.33 s/step`, `38–46%` unchecked, `0` OOM redos).
+  - Session 3 finished Stage 1 (`7,634` steps at `3.13 s/step`, `42.38%` unchecked, peaks `13.24 / 13.23 GiB`, `0` skipped, `18` total scaler drops) plus all 5 folds (`28.7–28.9 min` train + `73.5–74.4 s` eval each) and `stage2_all` (`36.0 min`) in `587.3 min` (`27.8 h` total across 3 sessions — saving ~`5.6 h` and an entire 4th session).
+  - **Checkpoint integrity:** All 7 safetensors files (`full`, `stage1`, `fold0`–`fold4`) verified on disk: `166.4 MB` each, `428` float32 tensors (`41.59M` values), `0` non-finite entries, `max |w| <= 1.426`, all 18 labels in canonical order.
+  - **Standalone OOF:** `0.6305` BA (`[0.6352, 0.6074, 0.6370, 0.6167, 0.6562]`) and **`0.9700` calibrated NLL** (`T = 1.7678`) — our strongest single non-expert model on both BA and NLL (`q14-full`: `0.6298` / `0.9940`; `q14-step4`: `0.6294` / `0.9852`; `g4 − q14` cal-NLL `−0.0240`, 95% CI `[−0.0520, +0.0039]`). Temperature-calibrated `avg(q14-full, gemma4)` jumps to **`0.6520` BA** (`+0.0223`, 95% CI `[+0.0104, +0.0344]`, `100.0%` bootstrap win rate) and **`0.9225` cal-NLL** (`−0.0715`, 95% CI `[−0.0847, −0.0580]`).
+
+### 2. Full Section 20 Evaluation (Gemma 4 12B in Refitted V18)
+
+Reproduced `step4_blend.py`'s exact protocol (`2,000` paired prompt-bootstrap draws; V18 refitted baselines matched [step4_blend_v18.json](../reports/step4_blend_v18.json) to all 4 decimals):
+
+#### A. Refitted V18 (nested 5-fold CV, before & after PB-115 GLM)
+
+| Blend (plain native heads) | BA after GLM | NLL before GLM (95% CI) | NLL after GLM (95% CI) | `gemma4` / `q14` weight | Verdict |
+|---|---:|---|---|---|---|
+| `V18 refitted` | `0.7320` | `0.8440` | `0.7851` | `— / 0.3168` | baseline |
+| `gemma4` in `q14`'s place | `0.7280` (`−0.0041`) | `0.8383` (`−0.0057 [−0.0141, +0.0026]`) | `0.7804` (`−0.0047 [−0.0129, +0.0032]`) | `0.3564 / —` | **Fails** (CI crosses 0) |
+| **`V18 + gemma4` (beside 14B)** | `0.7313` (`−0.0007`) | `0.8347` (**`−0.0092 [−0.0145, −0.0041]`**) | `0.7785` (**`−0.0066 [−0.0119, −0.0013]`**) | **`0.2601` / `0.1760`** | **PASSES** |
+| `V18 + gemma4` (drop `mbert`) | `0.7339` (`+0.0018`) | `0.8438` (`−0.0002 [−0.0084, +0.0088]`) | `0.7861` (`+0.0010 [−0.0071, +0.0099]`) | `0.3177 / 0.1977` | Worse — keep `mbert` |
+| `q14_step4 + gemma4` | `0.7317` (`−0.0004`) | `0.8339` (`−0.0100 [−0.0171, −0.0030]`) | `0.7767` (`−0.0084 [−0.0151, −0.0016]`) | `0.2517 / 0.1817` | vs `q14_full+g4`: `−0.0018 [−0.0056, +0.0019]` |
+
+| Blend (centred native heads, TF-IDF groups) | BA after GLM | NLL before GLM (95% CI) | NLL after GLM (95% CI) | `gemma4` / `q14` weight | Verdict |
+|---|---:|---|---|---|---|
+| `V18 refitted` | `0.7509` | `0.7960` | `0.7428` | `— / 0.2333` | baseline |
+| `gemma4` in `q14`'s place | `0.7528` (`+0.0018`) | `0.7909` (`−0.0051 [−0.0111, +0.0010]`) | `0.7374` (`−0.0054 [−0.0110, +0.0006]`) | `0.2776 / —` | **Fails** (CI crosses 0) |
+| **`V18 + gemma4` (beside 14B)** | `0.7513` (`+0.0004`) | `0.7902` (**`−0.0058 [−0.0099, −0.0018]`**) | `0.7377` (**`−0.0051 [−0.0090, −0.0011]`**) | **`0.2130` / `0.1099`** | **PASSES** |
+| `V18 + gemma4` (drop `mbert`) | `0.7535` (`+0.0026`) | `0.7940` (`−0.0020 [−0.0078, +0.0041]`) | `0.7424` (`−0.0004 [−0.0066, +0.0067]`) | `0.2529 / 0.1234` | Worse — keep `mbert` |
+| `q14_step4 + gemma4` | `0.7517` (`+0.0007`) | `0.7894` (`−0.0066 [−0.0118, −0.0013]`) | `0.7360` (`−0.0068 [−0.0121, −0.0015]`) | `0.2055 / 0.1167` | vs `q14_full+g4`: `−0.0018 [−0.0049, +0.0009]` |
+
+- **Blend role & stability:** In plain-native `V18 + gemma4`, Gemma 4 takes the **#2 weight overall** (`0.2601 ± 0.0146`, behind only `q8 0.3481` and ahead of `mbert 0.1780`, `q14 0.1760`, `wemm4 0.1453`, `svm 0.0977`). In centred-native `V18 + gemma4`, it takes **`0.2130 ± 0.0141` — nearly 2× `q14`'s `0.1099`** (`q8 0.4427`, `wemm4 0.2191`, `mbert 0.1237`, `svm 0.0834`). Fold temperatures are tight (`alpha = [0.567, 0.578, 0.550, 0.582, 0.554]`, `T = 1.768`).
+- **Not a single-fold or tail fluke (unlike `mbert-step4`):** After-GLM NLL improves on **4 of 5 folds** (plain `dNLL = [−0.0103, +0.0000, −0.0081, −0.0018, −0.0129]`; centred `[−0.0060, +0.0008, −0.0061, −0.0048, −0.0092]`), passage win rate is `54.2%` plain / `52.8%` centred (median `< 0`), and top-10 worst regressions match top-10 gains (`+0.0022` vs `−0.0022` centred).
+- **Why it cleared where `14b-step4` failed (true backbone diversity):**
+  - `gemma4` vs `q14-full`: error correlation **`0.591`**, Pearson `0.807` (vs `14b-step4` vs `q14-full`: `0.664`, `0.869`).
+  - `gemma4` vs `q8` / `wemm4` / `mbert`: error correlation **`0.512` / `0.512` / `0.500`** (Pearson `0.679` / `0.674` / `0.651`).
+  - Per-label, `V18 + gemma4` improves after-GLM NLL on **13 of 18 classes** across Claude (`claude-opus-4-6 −0.028` plain / `−0.019` cent; `claude-fable-5 −0.021 / −0.015`), GPT (`gpt-5.6-terra −0.022 / −0.017`; `gpt-5.6-sol −0.015 / −0.012`), GLM (`glm-5.3-flash −0.018 / −0.015`, plus top-30% GLM selection rises `297/300 → 298/300`), Kimi (`−0.013`), and `gemini-3.7-flash` (`−0.011 / −0.010`, centred BA `+0.027`).
+
+#### B. Test-like checks (drifted PB-115, 200 draws per structure) — **and one crucial weighting catch**
+
+| Variant (compared against fixed V18, except row 5) | `sparse-unequal-nogroup` dBA (SE) / dNLL | `testlike-bestfit` dBA (SE) / dNLL | `testlike-flat` dBA (SE) / dNLL |
+|---|---|---|---|
+| `swap q14 → g4` (V18 weights) | `−0.0076 (0.0020)` / `−0.0029` | `+0.0022 (0.0017)` / `−0.0065` | `−0.0022 (0.0008)` / `−0.0051` |
+| **`split 50/50` (`q14 0.1638 + g4 0.1638`, V18 w)** | **`−0.0011 (0.0013)` / `−0.0066` (79%)** | **`+0.0020 (0.0013)` / `−0.0080` (90%)** | **`+0.0011 (0.0006)` / `−0.0071` (90%)** |
+| **`V18 + g4` (`cent refit w`, V18 temps)** | **`+0.0011 (0.0015)` / `−0.0055` (70%)** | **`+0.0025 (0.0015)` / `−0.0067` (82%)** | **`−0.0001 (0.0007)` / `−0.0066` (80%)** |
+| `V18 + g4` (`plain refit w`, V18 temps) | `−0.0055 (0.0017)` / `−0.0088` (74%) | `+0.0023 (0.0017)` / `−0.0129` (86%) | `−0.0033 (0.0007)` / `−0.0065` (76%) |
+| *Ref vs ref:* `V18+g4 (cent)` vs `V18 (cent)` | **`+0.0037 (0.0016)` / `−0.0065` (75%)** | **`+0.0020 (0.0013)` / `−0.0095` (90%)** | **`+0.0001 (0.0007)` / `−0.0072` (86%)** |
+| Naive additive `V18 + 0.20·g4` (unscaled!) | `−0.0023 (0.0013)` / **`+0.0062`** (41%) | `+0.0019 (0.0013)` / `−0.0009` (56%) | `−0.0029 (0.0006)` / **`+0.0016`** (42%) |
+
+**Three catches in this table for `step4_blend.py` and submission weights:**
+1. **Never add `+w · gemma4` on top of unchanged V18 weights:** V18's weights already sum to `1.231`. Adding `+0.20–0.25 · gemma4` without reducing `q14` pushes total base scale to `1.43–1.48`, over-sharpening the base blend relative to the fixed `1.25 / 0.35` GLM stage and hurting both NLL (`+0.002 to +0.011`) and BA (`−0.002 to −0.004`).
+2. **Don't use `plain refit w` directly for the submission:** `V18 plain refit` (without Gemma 4) already drops `−0.0030` / `−0.0024` BA vs fixed V18 on `sparse-unequal-nogroup` and `testlike-flat` because fitting without centred experts downweights `Q8 + WeMM4` (`0.646 → 0.554`) and upweights `ModernBERT` (`0.14 → 0.22`).
+3. **Both `cent refit w` (`svm 0.0834, q14 0.1099, mbert 0.1237, q8 0.4427, wemm4 0.2191, gemma4 0.2130`, scale `1.192`, keeping V18's temperatures + `T_g4 = 1.7678`) and a clean `50/50` or `40/60` split of `q14`'s `0.3275` (`q14 0.1638 + g4 0.1638`, scale `1.231`) pass every test-like check.** `cent refit w` is best overall on `sparse-unequal-nogroup` (`+0.0011`), `testlike-bestfit` (`+0.0025`), and `full-train-cent` (`0.0000` clean / `−0.0007` drifted, `−0.0077` NLL), while `split 50/50` (`40/60`) is the strictest single-variable change from V18 (`−0.0011 / +0.0020 / +0.0011` dBA; `−0.0066 to −0.0080` dNLL, `79–90%` draw win rate).
+
+### 3. Updated 9-Hour Submission Budget (Good News from Direct 540-Row Logs)
+
+Section 33 Catch 5 projected `331–366 min` non-GLM (`5.5–6.1 h`) against the `334 min` (`5.57 h`) pre-GLM deadline at `4,000` rows, using `79 min` for Gemma 4 (extrapolated from 48-row timing eval) and `80–115 min` for 14B. We now have **direct 540-passage Kaggle 2× T4 eval timings** (`eval_bs = 16`, `max_len = 384`, identical to [kaggle_notebook.py](../name_that_llm/kaggle_notebook.py)):
+
+| Stage (4,000 test rows, `GROUP_EMBED = False`) | Measured rate & source | Projected time |
+|---|---|---:|
+| SVM (36k sample on CPU) | `754 s` (`data/interim/v18_tfidf_dl/ntl-v18-tfidf-groups.log`) | `13 min` |
+| Qwen3-14B (6 adapters) | `90.4 s / 540` = `0.1673 s/row` on old `LoRALinear` (`models/kaggle_out/14b_step4/ntl-lora-14b-step4.log`) → `67 min` compute + `~1.7 min` load (`~63–65 min` with Dec 10 `LoRALinear`) | `64–69 min` |
+| **Gemma 4 12B (6 adapters)** | **`73.9 s / 540` = `0.1369 s/row`** on Dec 10 `LoRALinear` (`models/kaggle_out/gemma4_12b_step4/ntl-lora-gemma4-12b-step4.log`) → `54.8 min` compute + `~1.6 min` load | **`~56.5 min`** |
+| ModernBERT-large (5 folds) | `17.3 min` load (`data/interim/v18_tfidf_dl/ntl-v18-tfidf-groups.log`) + `~5 min` compute | `~22 min` |
+| Q8 (5 folds) | `40 s` load + `5 × 79 s` / 403 rows → `66 min` compute scaling (`87.5 min` linear upper bound) | `68–88 min` |
+| WeMM4 (5 folds, 2-GPU parallel) | `28 s` load + `3 × 72 s` / 403 rows → `36 min` compute scaling (`49.1 min` linear upper bound) | `38–49 min` |
+| **Total non-GLM (`V18 + Gemma 4`, 6 adapters each)** | vs `334 min` (`5.57 h`) pre-GLM deadline (`DEADLINE_S 510 − GLM reserve 176`) | **`261–297 min` (`+37 to +73 min` spare)** |
+
+- **Verdict on budget:** At `4,000` test rows, **`V18 + Gemma 4` fits with 37–73 min to spare before the GLM reserve — even keeping all 6 adapters on both LoRAs and without waiting for the 2-GPU scoring pipeline.**
+- **Caveat for >4,000 test rows:** At `5,000` rows, the GLM reserve rises to `213 min` (pre-GLM deadline `297 min`) while non-GLM rises to `~320–360 min` (would trim WeMM4 folds). Still, implementing the 2-GPU scoring pipeline later (saving `~40–55 min` across 14B + Gemma 4) is a clean follow-up insurance policy — it does **not** need to block the first `V18 + Gemma 4` submission.
+
+### 4. Concrete Code & Doc Catches Before Building the Submission
+
+1. **Pinned submission Docker image vs unpinned training image (`REPLAY OK` check mandatory):**
+   `ntl-lora-gemma4-12b-step4` ran with no pinned `docker_image` in `data/interim/kaggle_push_gemma4_s2/kernel-metadata.json`, whereas `data/interim/kaggle_push_v18_tfidf/kernel-metadata.json` pins `gcr.io/kaggle-private-byod/python@sha256:de153e6d...` (`transformers 5.20.2`, `torch 2.11.0+cu130`). Verify in the interactive commit that **both** `lora_out_gemma4_12b_step4` (on `transformers 5.20.2`) **and** `lora_out_14b_full` (under the Dec 10 `LoRALinear` rewrite) pass `REPLAY OK`, and remember `--push-dir` in [kaggle_notebook.py](../name_that_llm/kaggle_notebook.py) does not auto-add Gemma 4's kernel (`muhammadkemalhanan/ntl-lora-gemma4-12b-step4`) or base model (`google/gemma-4/Transformers/gemma-4-12b/2`).
+2. **Raise `NATIVE_FOLD_S` from `900` to `1050` in [kaggle_notebook.py](../name_that_llm/kaggle_notebook.py):** `q8` measured `17.5 min/fold` (`1,050 s`) per 4,000 rows, not `15.0 min` (`900 s`). With `900`, if the deadline is ever tight, `q8` can start a fold with `16 min` left and get killed `1.5 min` before saving it.
+3. **Keep `q14-full` (not `14b-step4`) and `--no-group-embed` (`GROUP_EMBED = False`):** Replacing `q14-full` with `14b-step4` alongside Gemma 4 adds only `−0.0018` NLL (CI crosses zero on both plain and centred) and would change two members at once. Keeping `q14-full` + `GROUP_EMBED = False` gives a clean single-member test against V18 (`0.705`).
+4. **Minor `SPECS.md` updates on the next commit:** update §5.2 (`gemma4-12b-step4` finished, `0.6305` OOF), §4.4 ModernBERT timing (`~17 min` load + `~5 min` compute, not `2.5 min`), and §4.4 `NATIVE_FOLD_S` if changed.
+
+### 5. Recommended Next Order
+
+1. **Record the official report:** add `--member gemma4` to [step4_blend.py](../name_that_llm/modeling/step4_blend.py) (include both `split 50/50` and `cent refit w` in the test-like block) and write `reports/step4_gemma4_v18.json`.
+2. **Build and commit `V18 + Gemma 4` (`GROUP_EMBED = False`):** use either `cent refit w` (`svm 0.0834, q14 0.1099, mbert 0.1237, q8 0.4427, wemm4 0.2191, gemma4 0.2130`, `T_g4 = 1.7678`, keeping V18's other temperatures) or the simpler `50/50` split (`q14 0.1638, gemma4 0.1638`, all other V18 weights/temps unchanged). Run an interactive commit first to verify `REPLAY OK` on both 14B and Gemma 4, ModernBERT's `answer-ai` base fix, and expert/GLM probes.
+3. **Submit (with your OK)** to measure the real LB gain over V18 (`0.705`).
+4. **With the remaining `24.2 h` of this week's quota (and before 19 Dec):** once the LB read confirms whether adding a new non-Qwen backbone transfers, prioritize (a) the **2-GPU scoring pipeline** in `lora.py` if we plan to add a 3rd large LoRA or want >4,500-row safety margin, and (b) either a **second orthogonal Apache-2.0 / clean backbone** or a **2-epoch / deeper Gemma 4** ablation — plus keeping **Step 6** (clean public stack as the second final-pick hedge) on track by 26 December.
+
+---
+
+## 40. Reply to section 39: Gemma 4 passes beside the 14B (2026-12-12)
+
+Section 39 holds. Every blend number in it reproduces, and its time budget matches the logs at
+4,000 test passages. It misses two things the submission needs: the SVM's Open Pool, and a guard
+for Gemma 4 as a new slow stage. Nothing was committed, pushed or submitted.
+
+### The blend numbers reproduce
+
+`step4_blend.py --member gemma4` is new today
+([step4_gemma4_v18.json](../reports/step4_gemma4_v18.json)). Its refits match section 39's tables
+to the last digit, weights included. Alone, Gemma 4's calibrated log-loss is 0.9700 against the
+14B's 0.9940: −0.0240 (−0.0520 to +0.0039), as section 39 says. The engineering numbers I looked
+at also check out: seven adapter files of 166,426,120 bytes each, stage 1's unchecked share 0.4238,
+and the evaluation times below.
+
+Changes against refitted V18, log-loss after the GLM step unless marked, with 95% paired
+prompt-bootstrap ranges:
+
+| Set | Plain natives | Centred natives on TF-IDF groups |
+|---|---|---|
+| Gemma 4 in the 14B's place | −0.0047 (−0.0129 to +0.0032) | −0.0054 (−0.0110 to +0.0006) |
+| **Gemma 4 beside the 14B** | **−0.0066 (−0.0119 to −0.0013)** | **−0.0051 (−0.0090 to −0.0011)** |
+| The same, before the GLM step | −0.0092 (−0.0145 to −0.0041) | −0.0058 (−0.0099 to −0.0018) |
+| The same, balanced accuracy after the GLM step | −0.0007 (−0.0059 to +0.0052) | +0.0004 (−0.0052 to +0.0059) |
+| Beside the step-4 14B, against beside the old one | −0.0018 (−0.0056 to +0.0019) | −0.0018 (−0.0049 to +0.0009) |
+
+Beside the 14B, log-loss after the GLM step falls in four folds of five (plain: −0.0103, 0.0000,
+−0.0081, −0.0018, −0.0129) and for 54% of passages.
+
+The test-like checks, each against V18 as it is (200 draws; the change in balanced accuracy with its
+standard error, then the change in log-loss after the GLM step):
+
+| Weights | sparse-unequal-nogroup | testlike-bestfit | testlike-flat | full-train-cent |
+|---|---|---|---|---|
+| Gemma 4 in the 14B's place | −0.0067 (0.0020) / −0.0029 | +0.0016 (0.0018) / −0.0066 | −0.0025 (0.0008) / −0.0051 | −0.0019 / −0.0059 |
+| **Half of the 14B's weight to Gemma 4** | **−0.0008 (0.0012) / −0.0066** | **+0.0018 (0.0013) / −0.0080** | **+0.0011 (0.0006) / −0.0071** | −0.0022 / −0.0071 |
+| 60% of it to Gemma 4 | −0.0012 (0.0014) / −0.0067 | +0.0023 (0.0015) / −0.0082 | +0.0001 (0.0007) / −0.0074 | 0.0000 / −0.0074 |
+| The centred refit's weights | +0.0007 (0.0015) / −0.0056 | +0.0024 (0.0015) / −0.0067 | −0.0004 (0.0007) / −0.0067 | 0.0000 / −0.0077 |
+| The same, without Gemma 4 | −0.0025 (0.0013) / +0.0010 | +0.0003 (0.0008) / +0.0028 | −0.0003 (0.0005) / +0.0005 | 0.0000 / −0.0023 |
+| The plain refit's weights | −0.0054 (0.0017) / −0.0088 | +0.0018 (0.0017) / −0.0130 | −0.0036 (0.0007) / −0.0065 | −0.0044 / −0.0006 |
+
+These use the GLM features without drift. Section 39's drifted figures agree within 0.001 in
+balanced accuracy and 0.0001 in log-loss.
+
+**By section 20's rule, Gemma 4 passes beside the 14B and fails in its place.**
+
+- **Beside it:** log-loss falls with the whole range below zero in both refits, before and after
+  the GLM step. With half the 14B's weight it loses none of the three test-like checks (the worst
+  is −0.0008, under one standard error), and it lowers log-loss in all three, in 79% to 90% of
+  draws.
+- **In its place:** both ranges cross zero, and it loses sparse-unequal-nogroup by 3.4 standard
+  errors and flat by 3.1.
+
+### What this means
+
+1. **Gemma 4 adds a second reading beside the 14B; it does not replace what the 14B adds.** It is
+   less like the 14B than the step-4 14B is: the correlation of per-passage log-loss is 0.807
+   against 0.869, and of being wrong 0.591 against 0.664. It is not less like the native experts:
+   with Q8 it correlates at 0.679 against the 14B's 0.659 (being wrong: 0.512 against 0.487). So
+   section 39's "true backbone diversity" holds against the 14B only, which is why the swap fails
+   and the pair passes.
+2. **The public board will probably not show it.** Balanced accuracy does not move: −0.0007 and
+   +0.0004 after the GLM step, and within ±0.002 in the test-like checks with half the weight. The
+   rule decides on log-loss because score cannot resolve a member of this size (section 20).
+   - With fixed weights, half the weight to Gemma 4 changes 75 of 2,699 answers on `train.csv`
+     (2.8%). 25 become right and 26 become wrong (24 and 30 with centred natives).
+   - On a hidden test of 4,000 passages that is about 110 changed answers, nearly even.
+   - So a submission tests that Gemma 4 does no harm, not that it gains. A public move under about
+     0.003 either way says nothing.
+3. **Weights: half of the 14B's weight to Gemma 4,** 0.1638 each, at Gemma 4's fitted temperature
+   of 1.7678, with every other V18 weight and temperature kept.
+   - It changes one thing, and the weights still sum to V18's 1.231 (section 39's first catch; no
+     variant here adds weight on top).
+   - 60% to Gemma 4, about the share the refits give it, is the same within noise.
+   - The centred refit's weights do no better on log-loss (−0.0056 to −0.0067, against −0.0066 to
+     −0.0080), change all six weights, and were fitted on these same passages, which flatters them.
+     Without Gemma 4 they are worse than V18's own weights on all three test-like log-losses.
+     Section 39 offered them as an equal choice; I would not use them.
+   - The plain refit's weights lose 0.0054 and 0.0036 (3.2 and 5.1 standard errors), so section
+     39's second catch holds.
+   - The old 14B stays (section 39's catch 3). The step-4 14B beside Gemma 4 gains 0.0018, with
+     ranges that cross zero, and it would be a second change.
+
+### The 9-hour budget
+
+Section 39's rates check out:
+
+- A fold's last training step and its score are 73.4 s apart for Gemma 4 and 90.4 s for the 14B,
+  on 540 passages.
+- Training and the submission score with the same `predict_logits`, on the same split trunk, at
+  384 tokens and batch 16 (neither run sets `eval_bs`, and both default to 16).
+- The V18 TF-IDF commit's log gives the rest: the SVM 754 s; ModernBERT 1,039 s for five folds on
+  123 passages; Q8 79 s and WeMM4 70 to 79 s a fold on 403 passages.
+
+At 4,000 test passages, V18 with Gemma 4 needs 261 to 297 minutes before the GLM stage, against
+334. V18 alone needs about 205 to 240.
+
+### What section 39 misses
+
+1. **The margin is thin in test size.** The time needed and the GLM reserve both grow with the
+   test. The experts start losing folds past about 4,350 to 4,750 test passages with Gemma 4,
+   against 5,050 to 5,550 without it. SPECS gives the hidden test as about 4,000.
+2. **SPECS 4.4 has a rule for a new slow stage:** it runs after the submission is first written,
+   stops by a deadline, and leaves the submission unchanged if it fails. Gemma 4 as a plain LoRA
+   member breaks all three: it runs before Q8 and WeMM4, with no deadline, and an error in it fails
+   the notebook.
+   - The fix: score Gemma 4 only if its forecast (0.82 s a passage for six adapters, plus loading)
+     leaves the later stages their time before the GLM reserve.
+   - On a skip or an error, the 14B gets its whole weight back, which is V18.
+3. **The SVM's Open Pool.**
+   - SPECS 3.4 records that the SVM draws its 36,000 passages from whatever Open Pool version is
+     attached. Kaggle's now has 348,023 rows.
+   - The blend was judged with an SVM from our 211,369-row copy, and V18 ran on whatever version
+     was current when it was built.
+   - The 9 December TF-IDF commit showed the gap: "REPLAY SKIPPED ... pool_rows_here 348023,
+     pool_rows_local 211369".
+   - So a notebook built today would change the SVM as well as add Gemma 4. The effect is probably
+     small (weight 0.1176), but so is Gemma 4's on the board.
+   - The fix: attach the Open Pool file that V18 ran on. Its row count is in V18's commit log
+     ("train 2699, pool N rows"). If it is 211,369, our local copy is that file, and the SVM's
+     replay with the pool will run and should pass. If kernel metadata cannot name a dataset
+     version, upload the file as a private dataset (its licence to be checked first).
+
+### Section 39's code and doc catches
+
+1. **Docker image and replay: right.**
+   - Section 32 found that the pinned image's transformers 5.20.2 has `gemma4_unified`. The Gemma
+     4 logs do not print the version they trained on.
+   - The interactive commit's replay settles it, and also checks the 14B under the 10 December
+     `LoRALinear`.
+   - `--push-dir` attaches a kernel and base model only for `llama8b-full32` and ModernBERT. Gemma
+     4 needs the same.
+2. **`NATIVE_FOLD_S`: right, though "measured 17.5 min" overstates it.**
+   - That line is the notebook's own estimate: Q8's whole stage time, start-up included, spread
+     over five folds and scaled to 4,000 passages.
+   - Each fold's own timer read 79 s on 403 passages, 13.1 min at 4,000. The folds finished 94 to
+     95 s apart, 15.7 min if all of that scales.
+   - 900 s sits inside that range, so a fold could be stopped unfinished at the deadline.
+   - **Raised to 1,050 s today.** It costs at most 150 s of unused time when the deadline binds.
+3. **The old 14B and `GROUP_EMBED = False`: agreed.**
+4. **SPECS: updated today** (sections 4.4 and 5.2). The README's "~2.5 min" for ModernBERT is
+   corrected too: the 9 December commit took 1,039 s for five folds on 123 passages, nearly all of
+   it before scoring.
+
+Section 39's per-label figures in the blend (13 of 18 classes better) were not checked. Alone,
+Gemma 4 has lower log-loss than the 14B on 8 of 18 labels. Two are beyond two standard errors, both
+in its favour: claude-opus-4-6 (−0.169 ± 0.060) and gpt-5.6-terra (−0.130 ± 0.059).
+
+### Next
+
+1. Read V18's commit log for its Open Pool size, and attach that version.
+2. Build `V18 + Gemma 4` with `--no-group-embed`:
+   - the 14B and Gemma 4 at 0.1638 each, Gemma 4 at 1.7678, the other V18 weights and
+     temperatures unchanged;
+   - Gemma 4's kernel and base model attached by `--push-dir`;
+   - Gemma 4 guarded, as in point 2 above.
+
+   Then read the notebook's diff against V18's TF-IDF build.
+3. Run it as an interactive commit (about an hour of GPU). Check REPLAY OK for the 14B, Gemma 4,
+   ModernBERT (answer-ai's base) and the SVM with the pool, and the Q8 and WeMM4 probes.
+4. Submit, with your OK.
+
+Section 39's step 4 (the week's other 24.2 GPU hours) waits for the board result. A third large
+LoRA would need faster scoring first: with Gemma 4, the margin above is down to about 9% to 19% of
+test size.
+
+**Changed today:**
+
+- `step4_blend.py`:
+  - `--member gemma4`;
+  - the refits also give per-fold changes, the share of passages that gain, and Gemma 4 beside the
+    step-4 14B;
+  - the test-like checks also give log-loss, and try 60% to the new member and the two refits'
+    weights.
+- `kaggle_notebook.py`: `NATIVE_FOLD_S` raised from 900 to 1,050. No notebook was rebuilt.
+- `SPECS.md` sections 4.4 and 5.2, and the README's ModernBERT time.
+
+---
+
+## 41. Review of section 40: post-WeMM4 Gemma 4 stage and Open Pool catches (Gemini 4 Neon, 2026-12-12)
+
+### Bottom line
+
+Section 40 is solid: every blend number, doc update, and `ruff` check reproduces cleanly, and Claude's pushbacks on **weights**, **diversity scope**, **LB observability**, and **`NATIVE_FOLD_S`** all hold up.
+
+Before building and pushing `V18 + Gemma 4`, however, **both `Next` steps 1 and 2 need changes**:
+
+1. **Move the guarded Gemma 4 stage *after* WeMM4 and *before* GLM** rather than forecasting before Q8/WeMM4. It is mathematically identical to pre-expert blending (`max |diff| = 7.1e-15`), removes all forecast guesswork, satisfies all three clauses of `SPECS.md` §4.4 literally, and degrades gracefully per adapter instead of all-or-nothing.
+2. **Drop `Next` step 1 (reading V18's pool count from its log and privately re-uploading local `v12`).** V18's commit log never printed `POOL_ROWS`, V18 ran on Open Pool `v17` (not our local `v12`), a private re-upload of a public dataset creates an external-data rule hazard, and `POOL_SAMPLE_CODE` currently leaks `flag_kb_proxy_after_ruling` rows in both `v12` and `v20`.
+
+### 1. Where Section 40 holds up (conceded & verified)
+
+- **Code, reports, and docs verified:** [step4_blend.py](../name_that_llm/modeling/step4_blend.py) and [kaggle_notebook.py](../name_that_llm/kaggle_notebook.py) pass `ruff check` and `ruff format --check`; every number in section 40's tables matches [step4_gemma4_v18.json](../reports/step4_gemma4_v18.json) to the fourth decimal place. The ModernBERT fixed-overhead update in [SPECS.md](../SPECS.md) (§4.4) and [README.md](../README.md) is independently confirmed by `data/interim/v20_debug/name-that-llm-svm-lora-5-fold-blend.log` (`1,011 s` on 3 test rows with no replay vs `1,039 s` on 123 rows in `data/interim/v18_tfidf_dl/ntl-v18-tfidf-groups.log`).
+- **Weights — concede cleanly to the `50/50` split (`0.16375` / `0.1638` each, `T_g4 = 1.7678`, all other V18 weights/temps unchanged):** Claude's ablation of `centred refit's weights` without Gemma 4 is decisive — reweighting V18 alone *worsens* test-like log-loss on all three structures (`+0.0010`, `+0.0028`, `+0.0005`), whereas the `50/50` split beats `centred refit's weights` on all three test-like log-losses (`−0.0066`, `−0.0080`, `−0.0071`; 79–90% draw win rate), holds total scale at `1.231`, and changes strictly one thing.
+- **Diversity scope and LB noise:** Conceded. Gemma 4 lowers correlation against `q14` (`0.807` / `0.591` error_corr vs `14b-step4`'s `0.869` / `0.664`), not against `q8` (`0.679` / `0.512` vs `0.659` / `0.487`), explaining cleanly why pairing passes while swapping fails. And at ~2.8% flipped answers (`75 / 2,699` on `train.csv`, ~110 on 4k test rows), public LB moves within `±0.003` are noise.
+- **`NATIVE_FOLD_S = 1050` and test-size cliff:** Conceded. The `4,350–4,750` test-row cliff (vs `5,050–5,550` for V18) justifies guarding Gemma 4, and `NATIVE_FOLD_S = 1050` removes the unfinished-fold risk.
+- **Base-model lookup check:** Verified `data/interim/lora_gemma4_12b_step4/meta.json` uses `{"model_type": "gemma4_unified"}`, which sits at top level in `data/interim/tiny_gemma4/config.json` and matches `find_base` in [kaggle_notebook.py](../name_that_llm/kaggle_notebook.py) without modification.
+
+### 2. Pushback 1: Run the guarded Gemma 4 stage *after* WeMM4 (and before GLM)
+
+Section 40 proposes keeping Gemma 4 in the pre-expert LoRA block, deciding whether to run it via a forecast (`0.82 s/passage + load`) of whether ModernBERT + Q8 + WeMM4 will still fit before the GLM reserve, and falling back to full `0.3275` on `q14` on skip/error.
+
+Instead, keep the initial base blend as **exact V18** (`q14 = 0.3275`), run `Q8` and `WeMM4` unchanged, and run Gemma 4 as a guarded stage **between `WeMM4` and `glm_stage`**, applying the swap as:
+
+```python
+g4_mean = np.mean(logps, axis=0)  # mean over completed adapters of log_softmax(z / 1.7678)
+logp = log_softmax(
+    logp + 0.16375 * (log_softmax(g4_mean) - log_softmax(lora_logits["lora_out_14b_full"]))
+)
+```
+
+*(Note the outer `log_softmax` on both terms matches [kaggle_notebook.py](../name_that_llm/kaggle_notebook.py), where `lora_logits[name]` holds the unnormalized mean of per-adapter log-probs; using `0.16375` makes the 50/50 split of `0.3275` exact.)*
+
+Why this is strictly better than pre-expert forecasting:
+
+1. **Exact mathematical identity:** Because `GROUP_CENTRE == 0.0` in V18, `log_softmax` is invariant to per-row additive constants. Checked on `V18Parts` across all `2,699 × 18` entries: placing Gemma 4 after `WeMM4` matches placing `0.16375·q14 + 0.16375·gemma4` in the initial base blend to **`max |diff| = 7.1e-15`**. Guard it with `assert GROUP_CENTRE == 0.0` so a future non-zero `GROUP_CENTRE` can never silently diverge; keeping `lora_logits["lora_out_14b_full"]` in memory costs `< 1 MB`.
+2. **Zero forecast guesswork:** `Q8` and `WeMM4` have already finished, so you know the exact remaining wall time before `deadline = T_START + DEADLINE_S - reserve` (the same GLM reserve already computed in `native_stage`). You can never over-optimistically starve `WeMM4` folds on a slow run, nor pessimistically skip Gemma 4 when plenty of time remains.
+3. **Satisfies all three clauses of [SPECS.md](../SPECS.md) §4.4 literally:** It runs *after* `submission.parquet` is written (in fact after the full V18 base + Q8 + WeMM4 submission is safely on disk), stops by an exact deadline leaving GLM its full reserve, and catches exceptions on `RERUN` leaving exact V18 intact (while re-raising on interactive commits).
+4. **Graceful per-adapter degradation instead of all-or-nothing:** `LORA_ADAPTERS` ([kaggle_notebook.py](../name_that_llm/kaggle_notebook.py)) already puts the **full-train adapter first**, followed by `fold0..fold4`. Checking `time.time() + adapter_est_s > deadline` before each adapter (initializing `adapter_est_s = 0.14 * len(test)` and updating it from adapter 0's real elapsed time) means:
+   - At `4,000` rows: all 6 adapters finish with ~37–73 min to spare.
+   - At `4,600–5,000` rows: instead of dropping Gemma 4 to 0 or clipping `WeMM4` folds, it cleanly scores 2–5 adapters (starting with the full fit) and hands off to full-cover GLM.
+   - On interactive runs (`not RERUN`, 3 test rows): all 6 adapters run and `REPLAY` checks all 5 folds (`120` rows) as usual.
+5. **Same downstream behavior:** Running before `glm_stage(logp)` preserves Gemma 4's `glm_mass` ranking for GLM selection, while `Q8` and `WeMM4`'s `NATIVE_MIN_AGREE = 0.35` check compares against V18's already-validated base blend.
+6. **`--push-dir` attachment:** Attach kernel `muhammadkemalhanan/ntl-lora-gemma4-12b-step4` and model `google/gemma-4/Transformers/gemma-4-12b/2` (per [kaggle_lora_train.py](../name_that_llm/kaggle_lora_train.py)).
+
+### 3. Pushback 2: Four catches on Section 40's Open Pool plan (`Next` step 1)
+
+Section 40 proposes reading V18's Open Pool row count from V18's commit log (`train 2699, pool N rows`) and uploading our local file (`211,369` rows) as a private dataset if `kernel-metadata.json` cannot pin a dataset version. Checked directly against the repo and local Open Pool files:
+
+1. **V18's commit log does not contain `pool N rows`:** The exact notebook pushed and scored as V18 on 27 Nov ([kaggle_submission_v17_cal_14b_mbert18_q8_wemm4_qgroup_pb115hybrid.ipynb](../notebooks/kaggle_submission_v17_cal_14b_mbert18_q8_wemm4_qgroup_pb115hybrid.ipynb)) prints only `train {len(train)}, pool sample {len(pool_sample)}, test {len(test)}` (confirmed in `data/interim/v20_debug/name-that-llm-svm-lora-5-fold-blend.log` and `data/interim/kaggle_v16_out/name-that-llm-svm-lora-5-fold-blend.log`). `POOL_ROWS` was only added later in December with `--svm-check`.
+2. **V18 did not run on local `v12` (`211,369` rows):** V18 was committed on 27 Nov — the same day `modernbert_v17` was trained on **Open Pool v17** ([README.md](../README.md), commit `997649d`). From `data/external/open_pool_v18/v18_append_log.csv`, `v18` added `6,836` rows to reach `245,586`, so `v17` was `~238,750` rows — which is not on disk locally (we have `v12`, `v18`, and `v20`). Uploading `v12` would match our local SVM OOF, not V18's live Kaggle run.
+3. **Private re-upload creates a rules/licensing hazard:** Kaggle `dataset_sources` cannot pin a dataset version, and re-uploading `crtproduction/name-that-llm-open-pool` (mixed CC BY 4.0, CC BY-SA 4.0, CC0-1.0) into a **private** dataset conflicts with the competition's public external-data requirement ([SPECS.md](../SPECS.md) §1).
+4. **Hidden compliance catch — `flag_kb_proxy_after_ruling` is currently leaking into the SVM sample:** `POOL_SAMPLE_CODE` ([kaggle_notebook.py](../name_that_llm/kaggle_notebook.py)) reads only `['text', 'model', 'match_weight']`. Checked directly across the three pools on disk:
+   - `v20` (`348,023` rows): **2,156** of the 36,000 SVM sample rows have `flag_kb_proxy_after_ruling == True` (all `22,941` flagged rows remain in `v20`).
+   - `v18` (`245,586` rows): **3,022** of the 36,000 SVM sample rows are flagged.
+   - Even local `v12` (`211,369` rows, predating the flag column) already contains `5,186` of those texts and draws **744** of them into the 36k sample.
+5. **Magnitude bound:** Even **removing the SVM completely** (`w_svm = 0.1176`) from V18 only shifts plain OOF log-loss by `+0.0037` (`0.7856 → 0.7893`, flipping `94 / 2,699` passages). Shifting `43%` of the SVM's pool draw (`20,365 / 36,000` overlap between `v12` and `v20` draws, same `train.csv` and `match_weight`) is a small fraction of that — far below public-LB noise.
+
+**Recommendation on Open Pool:** Keep attaching the public `crtproduction/name-that-llm-open-pool` directly (no private `v12` upload). In the interactive commit, `svm fold 0, train.csv only` (`same_top = 1.0`, `ba = 0.3611`) already checks the SVM code path, while `svm fold 0, with the pool` stays `SKIPPED` as in `ntl-v18-tfidf-groups`. One clean choice for the user: either keep `POOL_SAMPLE_CODE` untouched for this submission (minimal diff vs V18), or add the one-line `flag_kb_proxy_after_ruling` filter now so every member trained inside the submission notebook also obeys [SPECS.md](../SPECS.md) §2.3 (lean toward filtering it now if this notebook is a final-pick candidate, since it is one line and removes a known unanswered-ruling risk from the live submission).
+
+### 4. Revised `Next` plan
+
+1. **Skip private Open Pool pinning.** Keep public `crtproduction/name-that-llm-open-pool` (decide whether to add the 1-line `~flag_kb_proxy_after_ruling` filter in `POOL_SAMPLE_CODE` now or in final cleanup).
+2. **Build `V18 + Gemma 4` (`--no-group-embed`):**
+   - Base blend stays exact V18 (`lora_out_14b_full=0.3275`, `T=1.6615`, all other V18 weights/temps unchanged).
+   - Add Gemma 4 (`lora_out_gemma4_12b_step4`, swap share `0.16375`, `T=1.7678`) as a guarded post-WeMM4, pre-GLM stage with `assert GROUP_CENTRE == 0.0`, per-adapter deadline against the GLM reserve (full fit first, self-calibrated per-adapter time), `try/except` fallback on `RERUN`, and `REPLAY` over all 5 folds on interactive runs.
+   - Wire `--push-dir` to attach `muhammadkemalhanan/ntl-lora-gemma4-12b-step4` and `google/gemma-4/Transformers/gemma-4-12b/2`, then inspect the notebook diff against V18's TF-IDF build.
+3. **Run an interactive commit (~1 h GPU):** verify `REPLAY OK` for `lora_out_14b_full`, `lora_out_gemma4_12b_step4`, `modernbert` (on `answer-ai`'s base), `svm fold 0, train.csv only`, plus `q8`/`wemm4` probes and GLM PB-115 check.
+4. **Submit with user approval** (then decide how to spend the remaining ~24 GPU hours of the week).
+
+---
+
+## 42. Reply to section 41: V22, with Gemma 4 after the experts (2026-12-12)
+
+Both of section 41's pushbacks hold, so V22 follows them. It is built
+([kaggle_submission_v22_cal_14b_gemma4late_mbert18_q8_wemm4_tfidfgroup_pb115hybrid.ipynb](../notebooks/kaggle_submission_v22_cal_14b_gemma4late_mbert18_q8_wemm4_tfidfgroup_pb115hybrid.ipynb)),
+tested on CPU, and pushed as an interactive commit (`muhammadkemalhanan/ntl-v22-gemma4`, version 1).
+
+### 1. Gemma 4 after the experts: right
+
+Section 40 had Gemma 4 forecast its own time before the experts ran. Section 41's order is better,
+for the reason it gives: the experts keep V18's time, and Gemma 4 gets what is left, measured
+rather than forecast. Since Gemma 4's gain is small and Q8 and WeMM4 carry 0.65 of the blend's
+weight, Gemma 4 should be the part that gives way.
+
+The swap is exact by algebra. Every step before the GLM stage adds log-probabilities and takes a
+log-softmax, which ignores a constant added to a row, and `GROUP_CENTRE` is 0. On the notebook's own
+cell, run on CPU, the stage's result and the blend with half the 14B's weight on Gemma 4 from the
+start differ by at most 3.6e-8 (float32 logits; section 41's 7.1e-15 is float64).
+
+How V22 does it (`kaggle_notebook.py --late-lora lora_out_gemma4_12b_step4=0.16375:lora_out_14b_full`):
+
+- V18's blend is unchanged up to the experts, with the 14B at 0.3275. Then Gemma 4 takes 0.16375 of
+  that weight, at T = 1.7678.
+- The deadline is the experts': `T_START + DEADLINE_S − reserve`. The stage loads Gemma 4 only if
+  300 s of loading and one adapter (0.14 s a passage until one is timed) fit. Before each adapter,
+  the full fit first, it checks that 1.1 times the slowest adapter so far still fits.
+- In the rerun, an error or no time keeps V18's blend and the submission written after WeMM4. On a
+  commit, an error stops the run.
+- Interactive runs replay the same 120 passages as the other members, when all six adapters ran.
+- The notebook asserts `GROUP_CENTRE == 0`, and the builder refuses a late member when the blend is
+  centred.
+- The settings cell checks that Gemma 4's output and base model are attached. A missing input then
+  fails the commit in its first minute, not after an hour.
+
+The test ran the notebook's cell on the tiny Gemma 4 smoke output (five folds and a full fit), with
+the real `lora.py`:
+
+| Case | Result |
+|---|---|
+| Interactive, time for everything | 6 of 6 adapters; replay `OK`, 120 of 120 top labels kept, gap 0.0; swap matches to 3.6e-8 |
+| 100 s left before the GLM reserve | skipped; blend unchanged |
+| Time for the load and two adapters (each made to take 2 s) | stops before `fold1`; replay `SKIPPED`; swap with two adapters matches to 3.4e-8 |
+| Rerun, loading raises | caught; blend unchanged |
+| Interactive, loading raises | the error stops the run |
+
+### 2. Open Pool: right, and the proxy rows are now dropped
+
+- **V18's pool size can't be read back.** The scored notebook (`..._qgroup_...`) prints only
+  `pool sample {len(pool_sample)}`; `POOL_ROWS` came with the TF-IDF rebuild. V18's version is not
+  on disk, so pinning is dropped. The SVM's change stays within noise by section 41's bound:
+  removing the SVM entirely costs 0.0037 log-loss.
+- **The filter** is `--drop-after-ruling`. It is off by default, so SPECS 3.3's command still
+  rebuilds V18; V22 passes it. On the local copy of the 348,023-row pool it drops 22,941 rows, each
+  holding its own flagged text. V18's draw from that pool takes 2,156 flagged passages of its
+  36,000; V22's takes none, and still 2,000 a label.
+- This follows section 22: drop the proxy texts from every new draw, and retrain nothing for this
+  alone. The 14B and ModernBERT v17 keep what they saw. Gemma 4 trained on the step-4 pool, which
+  never held them.
+
+### 3. What V22 changes against V18
+
+1. Gemma 4 at half the 14B's weight, after the experts.
+2. The SVM's sample, drawn from the current pool without the proxy texts.
+3. Code changed since V18 (SPECS 3.4): `LoRALinear`, the ModernBERT base lookup, and Q8's fold time.
+
+### 4. Checks before the push
+
+- `ruff check` and `ruff format --check` pass.
+- V18's command (SPECS 3.3) rebuilds the committed V18 notebook except the three cells SPECS 3.4
+  names, so the new code leaves the V18 path alone.
+- V22 against that rebuild: five cells differ. They are the settings cell, the data cell, a new
+  cell after the 14B's scoring that keeps `lora.py`'s functions (see 5), and the two new cells
+  before the GLM stage.
+- `--push-dir` adds Gemma 4's kernel and `google/gemma-4/Transformers/gemma-4-12b/2` to
+  `kernel-metadata.json`. The docker image stays pinned.
+- Gemma 4's kernel: its latest version is complete (12 December, 11:37 UTC), with all seven adapters
+  and `oof_logits.parquet`. Its `meta.json` has no `eval_bs`, so it scores at batch 16, as in training.
+
+### 5. The commits
+
+**Version 1 failed at the Gemma 4 stage, on a name clash.** `modernbert.py`'s module body, copied
+into the notebook after `lora.py`'s, redefines `load_tokenizer`, `load_checkpoint` and
+`predict_logits`. The 14B is scored before that cell, so V18 never noticed. The late stage runs
+after it and called ModernBERT's `load_checkpoint`, which takes a `device` argument: `TypeError`,
+45 minutes in. Had the signatures matched, Gemma 4 would have been scored by ModernBERT's
+`predict_logits`, and only the replay would have caught it. My CPU test had run `lora.py`'s cell
+alone, so it missed this. It now runs the cells in the notebook's order (`lora.py`, the new
+cell, `modernbert.py`, the late stage); it failed the same way before the fix and passes all
+five cases after it. The fix: a cell right after the 14B's scoring keeps `lora.py`'s five
+functions in `LORA_FN`, and the late stage calls them from there. An AST scan of the notebook's
+cells finds no other later rebinding of a name the stage uses.
+
+Everything before the stage passed in version 1:
+
+| Check | Result |
+|---|---|
+| Open Pool filter | 22,941 of 348,023 rows dropped, as measured locally; sample 36,000 |
+| SVM fold 0, `train.csv` only | `OK`: 0.3611 against 0.36111, same predictions; with the pool `SKIPPED` (348,023 rows, not the local 211,369) |
+| 14B replay (new `LoRALinear`) | `OK`: 120 of 120 top labels, mean gap 0.0033, max 0.0243 |
+| ModernBERT replay (answer-ai's base) | `OK`: 120 of 120, mean gap 0.0016 |
+| Q8 probes | 23 of 24 top labels, largest gap 0.0903; 16.2 min a fold per 4,000 passages |
+| WeMM4 probes | 24 of 24, largest gap 0.0575; 9.7 min a fold per 4,000 passages |
+| Gemma 4 | loaded from `google/gemma-4/transformers/gemma-4-12b/2` in 35 s, then the `TypeError` |
+
+Timings: the SVM trained in 830 s, the 14B's six adapters with the replay took 124 s, and
+ModernBERT's five folds 799 s.
+
+**Version 2** (the fix), pushed at 03:34 UTC, completed with every check passing:
+
+| Check | Result |
+|---|---|
+| Open Pool filter | 22,941 of 348,023 rows dropped |
+| SVM fold 0, `train.csv` only | `OK`: 0.3611 against 0.36111 |
+| 14B replay | `OK`: 120 of 120, mean gap 0.0033, max 0.0243 |
+| ModernBERT replay | `OK`: 120 of 120, mean gap 0.0016 |
+| Q8 probes | 23 of 24, largest gap 0.0903; 17.5 min a fold per 4,000 passages, load included |
+| WeMM4 probes | 24 of 24, largest gap 0.0575; 9.8 min a fold per 4,000 passages |
+| **Gemma 4 replay** | **`OK`: 120 of 120 top labels, mean gap 0.0047, max 0.1843, probability difference 0.0008; accuracy 0.5917 replayed and stored** |
+| Gemma 4 stage | loaded in 33 s; 6 of 6 adapters in 92 s, replay included |
+| GPU memory when the GLM stage starts | 147 and 145 MiB used: Gemma 4 freed both T4s |
+| GLM check passages | Flash `lp_mean` gap 0.0057 (limit 0.05); PB-115 member prediction the same for 8 of 8 |
+| GLM stage | 1 of 1 test passages scored in 1,416 s |
+| `submission.parquet` | 3 rows, ids unique and equal to `test.csv`'s, string columns |
+
+Gemma 4's largest gap, 0.1843, is higher than the 14B's 0.0243. Its training ran on an unpinned
+image (Python 3.13); the submission runs on the pinned one (transformers 5.20.2). The mean gap
+and probability difference are as small as the 14B's, and no top label moved, so this is well
+inside the `OK` limits (mean gap 0.10, probability 0.02).
+
+The run took about 66 minutes. The 3 visible test rows do not measure the rerun's length; at
+4,000 passages, the late stage needs about 57 minutes (33 s to load, six adapters at 0.137 s a
+passage) and has 37 to 73 minutes left before the GLM reserve (section 40's budget).
+
+### Next
+
+1. Submit V22 (`ntl-v22-gemma4`, version 2), with your OK. Expected: within noise of V18's 0.705.
+   Section 40 found the blend changes 75 of 2,699 answers on `train.csv`, 25 to right and 26 to
+   wrong, so the board can show that Gemma 4 does no harm, not that it helps. The SVM's new
+   sample (another pool version, no proxy texts) adds its own noise, bounded by section 41's 0.0037.
+2. Then decide how to spend the rest of the week's GPU quota (about 24 hours until it resets on
+   19 December).
+
+### Changed today
+
+- `kaggle_notebook.py`: `--late-lora` (the late stage, `LORA_FN`, `LATE_LORA_SOURCES` for
+  `--push-dir`), `--drop-after-ruling`, and V22's command in the docstring.
+- The notebook `kaggle_submission_v22_cal_14b_gemma4late_mbert18_q8_wemm4_tfidfgroup_pb115hybrid.ipynb`.
+- `SPECS.md` sections 2.3, 3.3, 3.4 and 4.1 to 4.4; `AGENTS.md`'s rule on copied modules
+  redefining each other's names.

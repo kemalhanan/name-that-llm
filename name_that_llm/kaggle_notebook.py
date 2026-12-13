@@ -25,6 +25,24 @@ fold 0 (reference: ``name_that_llm.modeling.replay_reference``). A missing ``oof
 a clear mismatch stops the run. The hidden-test rerun skips all of it. ``--push-dir`` holds a pulled copy of the Kaggle
 notebook (``kaggle kernels pull <id> -p <dir> -m``); the build replaces its notebook and adds the
 GLM inputs to its ``kernel-metadata.json``.
+
+``--late-lora`` scores a LoRA member after CHEN Han's experts and before the GLM stage, adapter by
+adapter while the GLM reserve allows, and moves a share of an earlier member's weight to it; with
+no time or an error in the rerun the blend keeps its earlier weights. ``--drop-after-ruling`` keeps
+the post-ruling proxy texts (SPECS.md 2.3) out of the SVM's Open Pool sample. V22 is V18 with
+half of the 14B's weight moved to Gemma 4 12B (plan sections 39 to 42):
+
+    uv run python -m name_that_llm.kaggle_notebook \\
+      --path notebooks/kaggle_submission_v22_cal_14b_gemma4late_mbert18_q8_wemm4_tfidfgroup_pb115hybrid.ipynb \\
+      --lora lora_out_14b_full=0.3275 --lora-temp lora_out_14b_full=1.6615 \\
+      --late-lora lora_out_gemma4_12b_step4=0.16375:lora_out_14b_full \\
+      --lora-temp lora_out_gemma4_12b_step4=1.7678 --drop-after-ruling \\
+      --t-svm 3.5298 --w-svm 0.1176 --modernbert-w 0.14 --modernbert-temp 1.0797 \\
+      --groups --no-group-embed --centre-f 0.0 --no-assign \\
+      --native-w 0.4203 --native-temp 1.0259 --wemm-w 0.2254 --wemm-temp 1.0411 \\
+      --glm-cover 0.3 --glm-weight 1.25 --glm-c 1.0 --glm-c18 0.02 --glm-mode hybrid_rbf_svc \\
+      --glm-w18 0.35 --glm-prefix user-turn --glm-features pb115 --balance 0.0 --svm-check \\
+      --push-dir data/interim/kaggle_push_v22_gemma4
 """
 
 import inspect
@@ -72,8 +90,8 @@ def module_body(module) -> str:
 
 
 # Open Pool draw shared by both notebooks: same as name_that_llm/dataset.py
-POOL_SAMPLE_CODE = (
-    "pool = pd.read_parquet(POOL, columns=['text', 'model', 'match_weight'])\n\n"
+POOL_READ_CODE = "pool = pd.read_parquet(POOL, columns=['text', 'model', 'match_weight'])\n\n"
+POOL_DRAW_CODE = (
     "# same draw as name_that_llm/dataset.py: weighted sampling without replacement\n"
     "# (Efraimidis-Spirakis) by match_weight, the same number of passages per label\n"
     "parts = []\n"
@@ -83,6 +101,25 @@ POOL_SAMPLE_CODE = (
     "    parts.append(d.iloc[np.argsort(-keys)[:min(N_PER_LABEL, len(d))]])\n"
     "pool_sample = pd.concat(parts, ignore_index=True)\n"
     "del pool\n"
+)
+POOL_SAMPLE_CODE = POOL_READ_CODE + POOL_DRAW_CODE
+# The submission's SVM draws without any text that a row made through Kaggle's Benchmarks proxy
+# after staff's ruling of 28 and 29 October holds, as every pool since step 3 does (SPECS.md 2.3).
+# Measured on the 348,023-row Open Pool of 9 December: 22,941 flagged rows, and 2,156 of the
+# SVM's 36,000 passages without the filter. Pools without the flag column (the local v12) keep
+# every row.
+POOL_READ_AFTER_RULING_CODE = (
+    "FLAG = 'flag_kb_proxy_after_ruling'\n"
+    "has_flag = FLAG in pq.ParquetFile(POOL).schema_arrow.names\n"
+    "pool = pd.read_parquet(POOL, columns=['text', 'model', 'match_weight'] + ([FLAG] if has_flag else []))\n"
+    "if has_flag:\n"
+    "    # every row holding a text made through the proxy after staff's ruling goes (SPECS.md 2.3)\n"
+    "    after_ruling = set(pool.text[pool[FLAG].fillna(False).astype(bool).to_numpy()])\n"
+    "    keep = ~pool.text.isin(after_ruling).to_numpy()\n"
+    "    print(f'Open Pool: {(~keep).sum()} of {len(pool)} rows hold one of {len(after_ruling)} '\n"
+    "          'texts made through the proxy after the ruling, dropped')\n"
+    "    pool = pool.loc[keep, ['text', 'model', 'match_weight']]\n"
+    "    del after_ruling, keep\n\n"
 )
 
 
@@ -897,8 +934,11 @@ def native_cells(groups: dict) -> list:
     return cells
 
 
-# one fold over 4,000 passages, guessed from the public notebooks' total (35-55 min for five folds)
-NATIVE_FOLD_S = 900
+# one Q8 fold over 4,000 passages. The 9 December commit (403 passages) timed 79 s a fold and
+# finished folds 94-95 s apart: 13.1 to 15.7 min at 4,000 if that scales, 17.5 with the start-up
+# spread over the folds. 900 s (the public notebooks' 35-55 min for five folds) could stop a fold
+# at the deadline unfinished; the extra 150 s costs at most that much unused time.
+NATIVE_FOLD_S = 1050
 # WeMM-Embedding-4B, one passage at a time as CHEN Han ran it: a guess, the check run logs the speed
 WEMM_FOLD_S = 900
 WEMM_MODEL = "dangkhoa2016/tencent-wemm-embedding-4b/Transformers/default/1"
@@ -962,6 +1002,165 @@ def glm_cells(glm: dict) -> list:
     return cells
 
 
+# ------------------------------------------------- LoRA members scored after the experts
+
+# A late member takes a share of an earlier LoRA member's weight once the experts are done (plan
+# sections 40 and 41). It runs after the submission is first written and stops before the GLM
+# reserve, as SPECS.md 4.4 asks of a slow stage, so its time can't cost Q8 or WeMM4 a fold.
+# Kaggle sources of the members that are not in V18: (kernel, base model), for --push-dir.
+LATE_LORA_SOURCES = {
+    "lora_out_gemma4_12b_step4": (
+        "muhammadkemalhanan/ntl-lora-gemma4-12b-step4",
+        "google/gemma-4/Transformers/gemma-4-12b/2",
+    ),
+}
+
+# a cell right after the 14B's scoring: modernbert.py's module body, copied next, redefines
+# load_tokenizer, load_checkpoint (with a device argument) and predict_logits, so the late stage calls
+# lora.py's through LORA_FN. Without it, V22's first commit (13 December) failed at load_checkpoint.
+LATE_LORA_FN_CODE = """
+# lora.py's functions, kept for the LoRA members scored after the experts: modernbert.py, copied
+# below, defines a load_tokenizer, load_checkpoint and predict_logits of its own
+from types import SimpleNamespace
+
+LORA_FN = SimpleNamespace(load_tokenizer=load_tokenizer, load_trunk=load_trunk,
+                          LoRAClassifier=LoRAClassifier, load_checkpoint=load_checkpoint,
+                          predict_logits=predict_logits)
+"""
+
+# appended to the settings cell: a missing output or base model fails the commit at its start
+LATE_LORA_SETUP_CODE = """
+# LoRA members scored after CHEN Han's experts, each with a share of an earlier member's weight
+LATE_LORA = __LATE__
+missing = sorted(set(LATE_LORA) - set(found))
+assert not missing, f'Attach the LoRA training notebook outputs {missing}; found {found}'
+for name, spec in LATE_LORA.items():
+    assert 0 < spec['share'] <= LORA_WEIGHTS[spec['source']], (name, spec)
+    if ON_KAGGLE:
+        find_base(json.load(open(f'{found[name]}/meta.json'))['cfg'].get('base', DEFAULT_BASE))
+    print(f"late LoRA member {name} ({spec['share']} of {spec['source']}'s weight, T {spec['temp']}): "
+          f'{found[name]}')
+"""
+
+LATE_LORA_CODE = """
+# The blend is log-linear and GROUP_CENTRE is 0, so moving weight between members after the experts
+# gives the same log-probabilities as moving it in the first blend (on train.csv's out-of-fold
+# blend the largest difference is 7.1e-15). The submission written before this stage is the blend
+# without the late members, and it stays the submission if a stage has no time or fails in the rerun.
+LATE_LOAD_S = 300  # tokenizer, trunk and head, at most (the 14B's took about 100 s on 9 December)
+LATE_ADAPTER_S = 0.14  # a passage, one adapter, until one is timed (Gemma 4 12B: 0.137, batch 16)
+
+
+def late_lora_stage(logp, name, spec):
+    # logp with spec['share'] of spec['source']'s weight moved to the member (None: no time for it)
+    assert globals().get('GROUP_CENTRE', 0.0) == 0.0, 'centring the blend would change the swap'
+    t0 = time.time()
+    reserve = GLM_SAFETY * (GLM_FIXED_S + GLM_PER_PASSAGE_S * max(1, round(GLM_COVER * len(test))))
+    deadline = T_START + DEADLINE_S - reserve
+    lora_dir = found[name]
+    adapters = [lora_dir] + sorted(glob.glob(os.path.join(lora_dir, 'fold[0-9]')))  # the full fit first
+    per_adapter = LATE_ADAPTER_S * len(test)
+    print(f'{name} stage: {(deadline - t0) / 3600:.2f} h before the GLM reserve; {len(adapters)} '
+          f'adapters, about {per_adapter / 60:.0f} min each', flush=True)
+    if t0 + LATE_LOAD_S + per_adapter > deadline:
+        return None
+    meta = json.load(open(f'{lora_dir}/meta.json'))
+    assert meta['labels'] == list(CLASSES), f'{name}: label order differs from the SVM'
+    cfg = meta['cfg']
+    base = (find_base(cfg.get('base', DEFAULT_BASE)) if ON_KAGGLE
+            else os.environ.get('NTL_LORA_BASE', '../data/interim/tiny_qwen3'))
+    eval_bs = int(cfg.get('eval_bs', 16))
+    trunk = lora_model = None
+    try:
+        tok = LORA_FN.load_tokenizer(base)
+        device2 = torch.device('cuda:1') if torch.cuda.device_count() > 1 else None
+        trunk = LORA_FN.load_trunk(base, cfg['keep'], amp, device, device2=device2)
+        lora_model = LORA_FN.LoRAClassifier(trunk, cfg['layers'], len(CLASSES), cfg['r'],
+                                            cfg['alpha'], 0.0, ckpt=False)
+        print(f'{name}: loaded from {base} in {time.time() - t0:.0f} s', flush=True)
+        # interactive runs: each fold adapter also scores train passages its fold held out
+        probes = (replay_probes(f'{lora_dir}/oof_logits.parquet')
+                  if 'replay_probes' in globals() and len(adapters) > 1 else {})
+        pairs, logps, took = [], [], []
+        for adapter in adapters:
+            if time.time() + per_adapter > deadline:
+                print(f'{name}: no time for {os.path.basename(adapter)} or the adapters after it',
+                      flush=True)
+                break
+            t1 = time.time()
+            assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)
+            LORA_FN.load_checkpoint(lora_model, adapter)
+            z = LORA_FN.predict_logits(lora_model, tok, test.text, bs=eval_bs,
+                                       max_len=cfg['max_len'], amp_dtype=amp)
+            assert np.isfinite(z).all(), f'{adapter}: non-finite LoRA logits'
+            logps.append(log_softmax(z / spec['temp']))
+            took.append(time.time() - t1)
+            per_adapter = 1.1 * max(took)
+            fold = re.search(r'fold(\\d+)$', adapter)
+            if fold and int(fold.group(1)) in probes:
+                k = int(fold.group(1))
+                texts, want, lab = probes[k]
+                got = LORA_FN.predict_logits(lora_model, tok, texts, bs=eval_bs,
+                                             max_len=cfg['max_len'], amp_dtype=amp)
+                pairs.append((k, got, want, lab))
+    finally:
+        del lora_model, trunk  # both GPUs go to the GLM stage
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    if not logps:
+        return None
+    if probes and len(logps) == len(adapters):
+        replay_finish(name, pairs, probes)
+    elif probes:
+        replay_save(name, {'status': 'SKIPPED', 'why': f'{len(logps)} of {len(adapters)} adapters in time'})
+    print(f'{name}: {len(logps)} of {len(adapters)} adapters in {time.time() - t0:.0f} s, '
+          f'{np.mean(took) / len(test):.3f} s a test passage each', flush=True)
+    member = log_softmax(np.mean(logps, axis=0))
+    return log_softmax(logp + spec['share'] * (member - log_softmax(lora_logits[spec['source']])))
+
+
+for name, spec in LATE_LORA.items():
+    try:
+        logp_late = late_lora_stage(logp, name, spec)
+    except Exception as e:
+        if not RERUN:
+            raise
+        logp_late = None
+        print(f"{name} stage failed; {spec['source']} keeps its whole weight: {e!r}", flush=True)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if logp_late is None:
+        print(f"{name} stage skipped or failed: {spec['source']} keeps its whole weight", flush=True)
+    else:
+        before = submission.model.to_numpy()
+        logp = logp_late
+        submission = write_submission(logp)
+        print(f'the {name} member changed {(submission.model.to_numpy() != before).sum()} predictions',
+              flush=True)
+"""
+
+
+def late_lora_cells(late: dict) -> list:
+    """The late LoRA members' stage, between CHEN Han's experts and the GLM stage."""
+    md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
+    parts = [
+        f"`{name}` takes {spec['share']} of `{spec['source']}`'s weight (T = {spec['temp']})"
+        for name, spec in late.items()
+    ]
+    return [
+        md(
+            "## LoRA members after the experts\n\n"
+            + "; ".join(parts)
+            + ". Each is scored once the experts are done, adapter by adapter (the full fit "
+            "first) while the GLM stage's reserve allows. If a stage has no time or fails in the "
+            "rerun, the blend keeps its earlier weights."
+        ),
+        code(LATE_LORA_CODE.strip() + "\n"),
+    ]
+
+
 def build(
     lora_weights: dict[str, float] | None = None,
     t_svm: float = 1.0,
@@ -976,6 +1175,8 @@ def build(
     docsvc_cfg: dict | None = None,
     replay_rows: int = 24,
     svm_check: bool = False,
+    late_lora: dict[str, dict] | None = None,
+    drop_after_ruling: bool = False,
 ) -> nbf.NotebookNode:
     """The submission notebook; ``lora_weights`` ({checkpoint folder: weight}) adds LoRA members,
     ``lora_temps`` ({checkpoint folder: T}) divides each LoRA member's logits by T before
@@ -986,7 +1187,10 @@ def build(
     adds the test prompt groups and native experts before it; ``balance`` is the Sinkhorn class
     balancing strength; ``replay_rows`` train.csv passages per fold are scored again in interactive
     runs and compared with the LoRA and ModernBERT members' stored out-of-fold logits (0: off);
-    ``svm_check`` refits the SVM without fold 0 there."""
+    ``svm_check`` refits the SVM without fold 0 there. ``late_lora`` ({checkpoint folder: {share,
+    source, temp}}) scores LoRA members after the experts, each taking ``share`` of the weight of
+    ``source``, a member of ``lora_weights``. ``drop_after_ruling`` keeps every Open Pool text made
+    through Kaggle's Benchmarks proxy after staff's ruling out of the SVM's sample."""
     lora_cent_weights = {k: float(w) for k, w in (lora_cent_weights or {}).items() if w > 0}
     lora_weights = {
         k: float(w) for k, w in (lora_weights or {}).items() if w > 0 or k in lora_cent_weights
@@ -1002,6 +1206,11 @@ def build(
         "without LoRAs, the GLM stage ranks passages by the SVM and the experts"
     )
     assert glm or not groups, "the prompt-group steps are built on the GLM notebook"
+    late_lora = late_lora or {}
+    for name, spec in late_lora.items():
+        assert glm and name not in lora_weights, f"{name}: a late member needs the GLM notebook"
+        assert 0 < spec["share"] <= lora_weights.get(spec["source"], 0.0), (name, spec)
+        assert not (groups and groups["centre"]), "a late member needs the blend uncentred"
     md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
     cells = [
         md(
@@ -1103,6 +1312,7 @@ def build(
             f"T_SVM, W_SVM = {t_svm}, {w_svm}\n"
             "print('competition data:', COMP)\nprint('open pool:', POOL)"
             + (LORA_SETUP_CODE if use_lora else "")
+            + (LATE_LORA_SETUP_CODE.replace("__LATE__", repr(late_lora)) if late_lora else "")
         ),
         md("## Features (copied from `name_that_llm/features.py`)"),
         code(module_body(features)),
@@ -1116,7 +1326,8 @@ def build(
             "POOL_ROWS = pq.ParquetFile(POOL).metadata.num_rows\n"
             "train = pd.read_csv(f'{COMP}/train.csv')\n"
             "test = pd.read_csv(f'{COMP}/test.csv')\n"
-            + POOL_SAMPLE_CODE
+            + (POOL_READ_AFTER_RULING_CODE if drop_after_ruling else POOL_READ_CODE)
+            + POOL_DRAW_CODE
             + "\nLABELS = sorted(train.model.unique())\n"
             "assert len(LABELS) == 18 and set(pool_sample.model) <= set(LABELS)\n"
             "print(f'train {len(train)}, pool {POOL_ROWS} rows, sample {len(pool_sample)}, test {len(test)}')"
@@ -1258,6 +1469,7 @@ def build(
                 "    if device.type == 'cuda':\n"
                 "        torch.cuda.empty_cache()"
             ),
+            *([code(LATE_LORA_FN_CODE.strip() + "\n")] if late_lora else []),
         ]
     if modernbert_cfg and float(modernbert_cfg.get("weight", 0.0)) > 0:
         cells += [
@@ -1308,6 +1520,7 @@ def build(
             code(blend_code(groups).strip() + "\n"),
             *glm_part[:-1],
             *(native_cells(groups) if groups and experts(groups) else []),
+            *(late_lora_cells(late_lora) if late_lora else []),
             glm_part[-1],
         ]
         return nbf.v4.new_notebook(
@@ -1361,6 +1574,12 @@ LORA_TEMP_OPTION = typer.Option(
     [],
     help="Optional temperature T per LoRA member as checkpoint-folder=T (divides logits by T "
     "before log_softmax; repeatable; default 1.0).",
+)
+LATE_LORA_OPTION = typer.Option(
+    [],
+    help="A LoRA member scored after the experts, as checkpoint-folder=share:source, e.g. "
+    "lora_out_gemma4_12b_step4=0.16375:lora_out_14b_full: it takes that share of the source's "
+    "weight. Its temperature comes from --lora-temp. Repeatable.",
 )
 LORA_CENT_OPT = typer.Option(
     [],
@@ -1486,10 +1705,22 @@ def main(
         help="In interactive runs, refit the SVM without fold 0 on train.csv alone and compare it with "
         "the local fit; with the pool too (about 14 min) when the pool sample is the local one.",
     ),
+    late_lora: list[str] = LATE_LORA_OPTION,
+    drop_after_ruling: bool = typer.Option(
+        False,
+        help="Leave out of the SVM's Open Pool sample every text that a row made through Kaggle's "
+        "Benchmarks proxy after staff's ruling holds (SPECS.md 2.3). Pass it for new submissions.",
+    ),
     push_dir: Path = PUSH_DIR_OPT,
 ):
     weights = {k: float(w) for k, w in (s.split("=", 1) for s in lora)}
     temps = {k: float(t) for k, t in (s.split("=", 1) for s in lora_temp)}
+    late = {}
+    for s in late_lora:
+        name, rest = s.split("=", 1)
+        share, source = rest.split(":", 1)
+        assert name in temps, f"give {name}'s temperature with --lora-temp {name}=T"
+        late[name] = {"share": float(share), "source": source, "temp": temps[name]}
     cent_weights = {k: float(w) for k, w in (s.split("=", 1) for s in lora_cent)}
     cent_temps = {k: float(t) for k, t in (s.split("=", 1) for s in lora_cent_temp)}
     assert glm_prefix in GLM_FEATURE_SETS, glm_prefix
@@ -1546,12 +1777,15 @@ def main(
         docsvc_cfg=docsvc_cfg,
         replay_rows=replay_rows,
         svm_check=svm_check,
+        late_lora=late,
+        drop_after_ruling=drop_after_ruling,
     )
     nbf.write(nb, path)
     print(
         f"wrote {path} (lora={weights}, lora_temps={temps}, lora_cent={cent_weights}, "
         f"lora_cent_temps={cent_temps}, t_svm={t_svm}, w_svm={w_svm}, "
-        f"modernbert={mbert_cfg}, docsvc={docsvc_cfg}, glm={glm}, groups={group_steps}, balance={balance})"
+        f"modernbert={mbert_cfg}, docsvc={docsvc_cfg}, glm={glm}, groups={group_steps}, balance={balance}, "
+        f"late_lora={late}, drop_after_ruling={drop_after_ruling})"
     )
     if push_dir is not None:
         meta_path = push_dir / "kernel-metadata.json"
@@ -1575,6 +1809,15 @@ def main(
             meta["model_sources"] = list(
                 dict.fromkeys([*meta.get("model_sources", []), LLAMA32_MODEL])
             )
+        for name in [*weights, *late]:
+            if name in LATE_LORA_SOURCES:
+                kernel, model = LATE_LORA_SOURCES[name]
+                meta["kernel_sources"] = list(
+                    dict.fromkeys([*meta.get("kernel_sources", []), kernel])
+                )
+                meta["model_sources"] = list(
+                    dict.fromkeys([*meta.get("model_sources", []), model])
+                )
         if "lora_out_mistral7b" not in weights:
             meta["dataset_sources"] = [
                 s for s in meta.get("dataset_sources", []) if "mistral7b" not in s.lower()

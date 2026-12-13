@@ -103,6 +103,12 @@ The Open Pool on Kaggle keeps growing: 211,369 rows in our local v12 copy, 245,5
 348,023 on 9 December. A notebook attaches the version that is current when it is committed, so the
 SVM's 2,000-per-label sample changes with every new commit.
 
+Since V22 the notebook also keeps the post-ruling proxy texts out of the SVM's sample
+(`--drop-after-ruling`): 22,941 of the 348,023 rows. Drawn without the filter from that pool, the
+sample holds 2,156 of them among its 36,000 passages; with it, none, and still 2,000 a label. The
+14B and ModernBERT v17 keep the draws they were trained on: section 22 of the plan chose not to
+retrain anything for this alone.
+
 ### 2.4 What git does not track
 
 `data/` (raw, external, interim, processed, remote), `models/*.joblib`, `gui/passages.js` and
@@ -160,7 +166,7 @@ prediction = argmax(logp)
 
 The README does not record V18's command. This one, checked on 2026-12-12, rebuilds
 [kaggle_submission_v18_cal_14b_mbert18_q8_wemm4_tfidfgroup_pb115hybrid.ipynb](notebooks/kaggle_submission_v18_cal_14b_mbert18_q8_wemm4_tfidfgroup_pb115hybrid.ipynb)
-cell for cell, except two cells whose source changed after that notebook was built (see 3.4):
+cell for cell, except three cells whose source changed after that notebook was built (see 3.4):
 
 ```bash
 uv run python -m name_that_llm.kaggle_notebook --path notebooks/<new name>.ipynb \
@@ -191,8 +197,9 @@ uv run python -m name_that_llm.kaggle_notebook --path notebooks/<new name>.ipynb
 - **The SVM's sample.** It comes from whatever Open Pool version is attached, so V18 rebuilt today
   trains a slightly different SVM.
 - **Code changed since.** `lora.py`'s `LoRALinear` (10 December: the same fp16 numbers except a
-  rare last bit) and the ModernBERT base lookup, which now prefers answer-ai's model over another
-  ModernBERT-large config that an attached dataset can hold.
+  rare last bit), the ModernBERT base lookup, which now prefers answer-ai's model over another
+  ModernBERT-large config that an attached dataset can hold, and the Q8 expert's fold time
+  (`fold_s` 900 to 1,050 s, 12 December; see 4.4).
 
 The TF-IDF build ran as a Kaggle commit on 9 December (`ntl-v18-tfidf-groups`, version 1): 120 of
 120 replayed passages kept their top label for both the 14B (mean logit gap 0.0031) and ModernBERT
@@ -236,6 +243,10 @@ versions.
 | GLM train features | `<GLM_TRAIN_FEATURES>/**/{flash,glm53}_features.csv` | `muhammadkemalhanan/ntl-glm-userturn-train-features` |
 | PB-115 train features | `paired_token_features.parquet` next to a `spec.json` whose `format` is `ntl-prefixb-115-v1` | `lumibee/ntl-prefixb-full-115` |
 
+V22 adds the LoRA member `lora_out_gemma4_12b_step4` (kernel
+`muhammadkemalhanan/ntl-lora-gemma4-12b-step4`) and its base, `google/gemma-4/Transformers/gemma-4-12b/2`,
+found by `model_type` `gemma4_unified` alone (its layer sizes sit in a nested `text_config`).
+
 The notebook runs on GPU T4 ×2 with internet off, on a pinned Docker image
 (`gcr.io/kaggle-private-byod/python@sha256:de153e6d…`, transformers 5.20.2). Before every
 submission, check that the GLM segment datasets are still on Kaggle: one public copy was emptied on
@@ -247,7 +258,8 @@ submission, check that the GLM segment datasets are still on Kaggle: one public 
   `test.csv`, ids unique, every `model` one of the 18 labels. `write_submission` asserts all of this
   before it writes.
 - The file is written as soon as the base blend exists, then rewritten after each later stage that
-  succeeds (Q8, WeMM4, GLM). A late or failed stage leaves the last complete file in place.
+  succeeds (Q8, WeMM4, a late LoRA member, GLM). A late or failed stage leaves the last complete
+  file in place.
 
 ### 4.3 Interactive runs and the hidden-test rerun
 
@@ -261,7 +273,8 @@ run is interactive (a commit or a save) and adds checks against the stored resul
 | Experts' probe check: CHEN Han's 24 fold-0 probes, among up to 400 `train.csv` passages | at least 23 of 24 keep their top label and every logit gap is under 0.5, or the run stops | skipped |
 | Experts' agreement with the blend, with at least 100 test rows | never reached on the 3 visible rows | an expert with a fold whose top label agrees with the blend's on under 35% of test passages raises, and the rerun goes on without it |
 | GLM check: 8 `train.csv` passages scored again | Flash `lp_mean` within 0.05 of the stored value, or the run stops | skipped |
-| An expert or GLM stage that raises | the run fails | caught; the last written submission stands |
+| Replay of a late LoRA member (V22's Gemma 4), the same 120 passages, after the experts | runs when all six adapters ran; `FAILED` stops the run | skipped |
+| An expert, late LoRA or GLM stage that raises | the run fails | caught; the last written submission stands |
 
 The SVM, LoRA and ModernBERT steps are not wrapped: if one of them fails in the rerun, no
 submission is written.
@@ -284,14 +297,27 @@ The rerun must finish in 9 h; the notebook plans for 8.5 h.
   With `n < 1` the stage is skipped.
 - **Expert deadline:** each expert must end by `T_START + DEADLINE_S − reserve`, with
   `reserve = 1.25 × (1,330 + 5.94 × round(0.3 × n_test))`, so the GLM stage keeps its full cover.
-  The worker is told that deadline less one fold's time (900 s per 4,000 passages, a guess), it
-  starts only if 600 s and one fold fit before the deadline, and a worker stopped at the deadline
-  keeps the folds it finished.
+  The worker is told that deadline less one fold's time per 4,000 passages (Q8 1,050 s, from
+  the 9 December commit's fold times, 13.1 to 15.7 min scaled; WeMM4 900 s), it starts only if
+  600 s and one fold fit before the deadline, and a worker stopped at the deadline keeps the folds
+  it finished.
+- **Late LoRA members** (V22's Gemma 4) run after the experts, to the same deadline. A stage
+  starts only if 300 s of loading and one adapter (0.14 s a passage until one is timed) fit;
+  before each adapter, the full fit first, it checks that 1.1 times the slowest adapter so far
+  still fits, and stops otherwise. With no adapter scored the blend keeps its earlier weights.
+  V22's commits loaded Gemma 4 in 33 and 35 s.
 - **For 4,000 test passages** the reserve is 1.25 × (1,330 + 5.94 × 1,200) ≈ 10,570 s (2.9 h): the
   SVM, the LoRA, ModernBERT and both experts must be done about 5.6 h after the start.
-- Measured parts: the SVM trains in about 15 min on CPU; ModernBERT scores in about 2.5 min; WeMM4
-  takes about 10.1 min a fold per 4,000 passages on two T4s. A commit on the 3 visible test rows
-  does not measure the rerun's length.
+- Measured parts: the SVM trains in about 13 min on CPU. ModernBERT took 1,039 s for five folds
+  on 123 passages, nearly all of it before scoring (about 22 min at 4,000 passages). A LoRA
+  adapter scores a passage in 0.167 s (Qwen3-14B) or 0.137 s (Gemma 4 12B) on the split trunk,
+  from the training runs' 540-passage fold evaluations, which use the same code and batch size.
+  Q8 takes 13 to 18 min a fold and WeMM4 about 10 min a fold per 4,000 passages. So V18 needs
+  about 205 to 240 min before the GLM stage, and V18 with Gemma 4 beside the 14B 261 to 297 min,
+  against the 334 min allowed. Both the need and the reserve grow with the test, so the experts
+  start losing folds past about 5,050 to 5,550 test passages. Gemma 4 runs after them in V22, so
+  it is what gives way first: past about 4,350 to 4,750 test passages it scores fewer than six
+  adapters. A commit on the 3 visible test rows does not measure the rerun's length.
 
 A new slow stage must run after the submission is first written, stop by a deadline that leaves the
 GLM stage its reserve, and leave the submission unchanged if it fails in the rerun.
@@ -372,7 +398,7 @@ layers).
 | `llama8b-full32` | Llama-3.1-8B, all 32 layers, split | clean v17 pool + Mark Barney 1k ×2 | `lora_out_llama8b_full32` | V21 (0.704) |
 | `4b-step3a` to `d` | Qwen3-4B-Base; d: Qwen3-Embedding-4B | the step-3 pools | `lora_out_4b_step3*` | step 3 of the plan |
 | `14b-step4` | Qwen3-14B-Base, split | the step-4 pool, uniform | `lora_out_14b_step4` | failed the member rule (6.3) |
-| `gemma4-12b-step4` | Gemma 4 12B (Apache 2.0), 30 of 48 layers, split | the step-4 pool, `match_weight` | `lora_out_gemma4_12b_step4` | in training since 10 December |
+| `gemma4-12b-step4` | Gemma 4 12B (Apache 2.0), 30 of 48 layers, split | the step-4 pool, `match_weight` | `lora_out_gemma4_12b_step4` | 0.6305 out-of-fold; passes the member rule (6.3) beside the 14B, fails in its place |
 
 ### 5.3 A training run's output folder
 
