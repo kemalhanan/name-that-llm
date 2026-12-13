@@ -24,7 +24,10 @@ Spearman, and the correlation of being wrong).
 The test-like checks keep V18's own weights and change only the 14B: swapped for the new one, or
 half of its weight moved to the new one ("both 14Bs"), each at its own fitted temperature, as
 ``step3_blend.py`` adds a member: refitting every weight inside each of 200 draws per structure
-would take hours.
+would take hours. They also try the two refits' mean weights with and without the new member, at
+V18's temperatures. Those weights were fitted on these same passages, so their rows flatter them;
+the rows that move part of one member's weight are the fair ones. Each check gives the change in
+balanced accuracy and in log-loss after the GLM step, both against V18 as it is.
 
 Needs ``data/interim/lora14b_step4/oof_logits.parquet`` (from the Kaggle kernel
 ``ntl-lora-14b-step4``, ``lora_out_14b_step4/``), the step-3 and older runs' out-of-fold logits,
@@ -40,6 +43,14 @@ With ``--member mbert`` it judges step 4's ModernBERT-large the same way, in Mod
 ``step4_pool.py --draw match_weight``. Writes ``reports/step4_mbert_v18.json``.
 
     uv run python -m name_that_llm.modeling.step4_blend --member mbert
+
+With ``--member gemma4`` it judges the Gemma 4 12B LoRA (variant ``gemma4-12b-step4``, the Kaggle
+kernel ``ntl-lora-gemma4-12b-step4``, ``data/interim/lora_gemma4_12b_step4/``) in the 14B's place
+and beside it. It also refits it beside the step-4 14B instead of the old one, and its test-like
+checks also move 60% of the 14B's weight to it, which is about the share the refits give it.
+Writes ``reports/step4_gemma4_v18.json``.
+
+    uv run python -m name_that_llm.modeling.step4_blend --member gemma4
 """
 
 import json
@@ -69,9 +80,13 @@ from name_that_llm.step4_pool import KEEP_ALL, available
 
 app = typer.Typer()
 
-# the V18 member step 4 replaces -> its run, step 4's run, and the names and report used for them
+# each candidate -> the V18 member it replaces or joins, that member's run, the candidate's run,
+# the names and report used for them; "also": other runs refitted in that member's place beside
+# the candidate; "shares": parts of that member's V18 weight moved to the candidate in the
+# test-like checks
 CANDIDATES = {
     "q14": {
+        "replaces": "q14",
         "old_run": "lora14b_full",
         "new_run": "lora14b_step4",
         "old": "old 14b-full",
@@ -81,6 +96,7 @@ CANDIDATES = {
         "report": "step4_blend_v18.json",
     },
     "mbert": {
+        "replaces": "mbert",
         "old_run": "modernbert_v17",
         "new_run": "modernbert_step4",
         "old": "old mbert-v17",
@@ -88,6 +104,18 @@ CANDIDATES = {
         "both": "ModernBERTs",
         "place": "ModernBERT's place",
         "report": "step4_mbert_v18.json",
+    },
+    "gemma4": {
+        "replaces": "q14",
+        "old_run": "lora14b_full",
+        "new_run": "lora_gemma4_12b_step4",
+        "old": "old 14b-full",
+        "new": "gemma4-12b",
+        "both": "the 14B and Gemma 4",
+        "place": "the 14B's place",
+        "also": {"14b-step4": "lora14b_step4"},
+        "shares": (1.0, 0.5, 0.6),
+        "report": "step4_gemma4_v18.json",
     },
 }
 # for the overlap audit: folder, and how its stage-1 pool was drawn
@@ -112,31 +140,79 @@ def glm_lp(v: V18Parts, lp: np.ndarray) -> np.ndarray:
     return log_softmax(z)
 
 
-def refit(v: V18Parts, members: dict, sets: dict, boot: list) -> dict:
-    """Every weight and temperature refitted inside the other folds; changes against the first set."""
+def refit(v: V18Parts, members: dict, sets: dict, boot: list, pairs: tuple = ()) -> dict:
+    """Every weight and temperature refitted inside the other folds; changes against the first set,
+    and between each of ``pairs`` of sets."""
     rows = np.arange(len(v.y))
-    out, ll, ll_glm, base = {}, {}, {}, None
+    out, pred, ll, ll_glm = {}, {}, {}, {}
+
+    def change(a: str, b: str) -> dict:
+        d = ll_glm[a] - ll_glm[b]
+        return {
+            "change": paired_ci(v.y, pred[a], pred[b], v.k, boot),
+            "log_loss_change": mean_ci(ll[a] - ll[b], boot),
+            "log_loss_after_glm_change": mean_ci(d, boot),
+            "log_loss_after_glm_change_by_fold": [
+                round(float(d[v.fold == f].mean()), 4) for f in range(5)
+            ],
+            "passages_better_after_glm": round(float((d < 0).mean()), 3),
+        }
+
+    base = next(iter(sets))
     for name, ms in sets.items():
         r = nested_cv_base_calibration(members, ms, v.y, v.fold)
         z = glm_lp(v, r["oof_lp"])
-        pred = z.argmax(1)
+        pred[name] = z.argmax(1)
         ll[name], ll_glm[name] = -r["oof_lp"][rows, v.y], -z[rows, v.y]
         row = {
             "before_glm": round(balanced_accuracy(v.y, r["oof_lp"].argmax(1), v.k), 4),
-            "after_glm": round(balanced_accuracy(v.y, pred, v.k), 4),
+            "after_glm": round(balanced_accuracy(v.y, pred[name], v.k), 4),
             "log_loss": round(float(ll[name].mean()), 4),
             "log_loss_after_glm": round(float(ll_glm[name].mean()), 4),
             "mean_weights": r["mean_w_eff"],
+            "sd_weights": r["std_w_eff"],
         }
-        if base is None:
-            base = (pred, name)
-        else:
-            row["change"] = paired_ci(v.y, pred, base[0], v.k, boot)
-            row["log_loss_change"] = mean_ci(ll[name] - ll[base[1]], boot)
-            row["log_loss_after_glm_change"] = mean_ci(ll_glm[name] - ll_glm[base[1]], boot)
+        if name != base:
+            row.update(change(name, base))
         out[name] = row
         logger.info(f"refit, {name}: {row}")
+    for a, b in pairs:
+        out[f"{a} against {b}"] = change(a, b)
+        logger.info(f"refit, {a} against {b}: {out[f'{a} against {b}']}")
     return out
+
+
+def member_lps(v: V18Parts, rows: np.ndarray, groups: np.ndarray, cent: bool, extra: dict) -> dict:
+    """Each member's log-probabilities on ``rows`` at V18's temperatures, the native experts
+    calibrated on ``groups`` (centred or not); ``extra`` holds candidates, already tempered."""
+    lps = {m: v.lp[m][rows] for m in v.lp}
+    for n, e in v.native.items():
+        lps[n] = log_softmax(calibrate_native_rows(e, rows, groups, cent) / V18[n][1])
+    lps.update({m: x[rows] for m, x in extra.items()})
+    return lps
+
+
+def blend_glm(v: V18Parts, rows: np.ndarray, lps: dict, weights: dict) -> np.ndarray:
+    """V18's blend with ``weights``, then its GLM step, on ``rows``: log-probabilities. With V18's
+    weights its argmax is ``V18Parts.predict``."""
+    z = log_softmax(sum(w * lps[m] for m, w in weights.items() if w))
+    sel = np.argsort(-np.exp(z)[:, v.glm].sum(1), kind="stable")[: round(0.30 * len(rows))]
+    z[sel] += v.delta[rows][sel]
+    return log_softmax(z)
+
+
+def scores(v: V18Parts, rows: np.ndarray, z: np.ndarray) -> tuple[float, np.ndarray]:
+    """Balanced accuracy, and each passage's log-loss."""
+    return balanced_accuracy(v.y[rows], z.argmax(1), v.k), -z[np.arange(len(rows)), v.y[rows]]
+
+
+def share_name(f: float, spec: dict) -> str:
+    """A test-like variant that moves the share ``f`` of the replaced member's weight."""
+    if f == 1.0:
+        return "swap"
+    if f == 0.5:
+        return f"both {spec['both']}, half each"
+    return f"both {spec['both']}, {round(100 * f)}% to {spec['new']}"
 
 
 def overlap(v: V18Parts, lps: dict, cal: dict, a: str, b: str) -> dict:
@@ -186,10 +262,10 @@ def pool_by_label(labels: list[str], train: pd.DataFrame) -> dict:
 def main(
     draws: int = 2000,
     stress_draws: int = 200,
-    member: str = typer.Option("q14", help="The V18 member step 4 replaces: q14 or mbert."),
+    member: str = typer.Option("q14", help="The candidate: q14, mbert or gemma4."),
 ):
     spec = CANDIDATES[member]
-    new_name, old_name = spec["new"], spec["old"]
+    rep, new_name, old_name = spec["replaces"], spec["new"], spec["old"]
     v = V18Parts()
     rows = np.arange(len(v.y))
     ba = lambda p: balanced_accuracy(v.y, p, v.k)
@@ -260,13 +336,20 @@ def main(
 
     # refitted V18: swap, add, drop; plain native heads, then V18's centred ones on TF-IDF groups
     members[new_name] = new
+    added = f"+ {new_name} (both {spec['both']})"
     sets = {
         "V18 refitted": V18_MEMBERS,
-        f"{new_name} in {spec['place']}": [m if m != member else new_name for m in V18_MEMBERS],
-        f"+ {new_name} (both {spec['both']})": V18_MEMBERS + [new_name],
-        f"{member} dropped": [m for m in V18_MEMBERS if m != member],
+        f"{new_name} in {spec['place']}": [m if m != rep else new_name for m in V18_MEMBERS],
+        added: V18_MEMBERS + [new_name],
     }
-    out["refit"] = refit(v, members, sets, boot)
+    pairs = []
+    for name, run in spec.get("also", {}).items():
+        members[name] = load_run(v, run)
+        other = f"{added}, {name} in {spec['place']}"
+        sets[other] = [m if m != rep else name for m in V18_MEMBERS] + [new_name]
+        pairs.append((other, added))
+    sets[f"{rep} dropped"] = [m for m in V18_MEMBERS if m != rep]
+    out["refit"] = refit(v, members, sets, boot, pairs)
     groups = prompt_groups(v.text)
     one = [len(set(v.prompt[groups == g])) == 1 for g in np.unique(groups)]
     whole = [
@@ -285,7 +368,7 @@ def main(
     for n in v.native:
         cent[n] = calibrate_native_rows(v.native[n], rows, groups, True)
     out["refit_centred_natives"] = refit(
-        v, cent, {k: s for k, s in sets.items() if "dropped" not in k}, boot
+        v, cent, {k: s for k, s in sets.items() if "dropped" not in k}, boot, pairs
     )
 
     # overlap audit
@@ -296,53 +379,74 @@ def main(
         except (AssertionError, FileNotFoundError, KeyError) as e:  # other folds, or not here
             logger.warning(f"overlap: skipping {name} ({type(e).__name__}: {e})")
     cal = {m: calibrated_rows(v, lps[m]) for m in lps}
-    others = ["q8", "wemm4", *(m for m in ("mbert", "q14") if m != member), "svm"]
-    others += [n for n in OTHERS if n in lps]
+    others = ["q8", "wemm4", *(m for m in ("mbert", "q14") if m != rep), "svm"]
+    others += [*spec.get("also", {}), *(n for n in OTHERS if n in lps)]
     out["overlap"] = {
         a: {b: overlap(v, lps, cal, a, b) for b in others if b != a}
-        for a in (member, new_name, "4b-B", "4b-C")
+        for a in (rep, new_name, "4b-B", "4b-C")
     }
-    out["overlap"][f"{member} vs {new_name}"] = overlap(v, lps, cal, member, new_name)
+    out["overlap"][f"{rep} vs {new_name}"] = overlap(v, lps, cal, rep, new_name)
     out["overlap_sampling"] = {name: s for name, (_, s) in OTHERS.items()}
     logger.info(
         f"overlap, {new_name} vs q8: {out['overlap'][new_name]['q8']}; "
-        f"{member} vs q8: {out['overlap'][member]['q8']}"
+        f"{rep} vs q8: {out['overlap'][rep]['q8']}"
     )
 
-    # test-like checks: V18's weights kept; the member swapped, or half its weight moved to the new one
+    # test-like checks, each against V18 as it is: V18's weights with a share of the replaced
+    # member's weight moved to the new one; or the refits' mean weights (fitted on these passages)
     new_lp = log_softmax(new / t_new)
-    w = V18[member][0]
-    variants = {"swap": 1.0, f"both {spec['both']}, half each": 0.5}
+    base_w = {m: V18[m][0] for m in V18_MEMBERS}
+    variants = {
+        share_name(f, spec): {**base_w, rep: (1 - f) * base_w[rep], new_name: f * base_w[rep]}
+        for f in spec.get("shares", (1.0, 0.5))
+    }
+    for key, kind in (("refit", "plain"), ("refit_centred_natives", "centred")):
+        variants[f"{kind} refit's weights"] = out[key][added]["mean_weights"]
+        variants[f"{kind} refit's weights, without {new_name}"] = out[key]["V18 refitted"][
+            "mean_weights"
+        ]
+    out["testlike_weights"] = {
+        name: {m: round(x, 4) for m, x in w.items()} for name, w in variants.items()
+    }
     out["testlike"] = {}
     for st in STRESS_STRUCTURES:
         n_draws = 1 if (st.base >= 1.0 and st.sigma == 0.0) else stress_draws
         rng = np.random.default_rng(0)
-        d = {name: [] for name in variants}
+        d = {name: ([], []) for name in variants}
         for _ in range(n_draws):
             rs, grp = st.draw(v.y, v.prompt, v.text, v.k, rng)
-            nat = v.native_lp(rs, grp, st.native_cent)
-            b = balanced_accuracy(v.y[rs], v.predict(rs, nat), v.k)
-            for name, f in variants.items():
-                extra = f * w * (new_lp[rs] - v.lp[member][rs])
-                d[name].append(balanced_accuracy(v.y[rs], v.predict(rs, nat, extra), v.k) - b)
+            lps = member_lps(v, rs, grp, st.native_cent, {new_name: new_lp})
+            b, b_ll = scores(v, rs, blend_glm(v, rs, lps, base_w))
+            for name, w in variants.items():
+                s, s_ll = scores(v, rs, blend_glm(v, rs, lps, w))
+                d[name][0].append(s - b)
+                d[name][1].append(float((s_ll - b_ll).mean()))
+        se = lambda x: round(float(np.std(x) / np.sqrt(len(x))), 4)
         out["testlike"][st.name] = {
             name: {
                 "mean": round(float(np.mean(x)), 4),
                 "sd": round(float(np.std(x)), 4),
-                "se": round(float(np.std(x) / np.sqrt(len(x))), 4),
+                "se": se(x),
                 "share_above_zero": round(float(np.mean(np.array(x) > 0)), 3),
+                "log_loss_mean": round(float(np.mean(x_ll)), 4),
+                "log_loss_se": se(x_ll),
+                "log_loss_share_below_zero": round(float(np.mean(np.array(x_ll) < 0)), 3),
             }
-            for name, x in d.items()
+            for name, (x, x_ll) in d.items()
         }
         logger.info(f"test-like {st.name}: {out['testlike'][st.name]}")
-    native = v.native_lp(rows, rows, False)
-    base_pred = v.predict(rows, native)
-    out["fixed_weights_plain"] = {
-        name: paired_ci(
-            v.y, v.predict(rows, native, f * w * (new_lp - v.lp[member])), base_pred, v.k, boot
-        )
-        for name, f in variants.items()
-    }
+    lps = member_lps(v, rows, rows, False, {new_name: new_lp})
+    z0 = blend_glm(v, rows, lps, base_w)
+    b_pred, b_ll = z0.argmax(1), scores(v, rows, z0)[1]
+    # the same blend as V18Parts.predict, up to the order of a sum
+    assert (b_pred == v.predict(rows, v.native_lp(rows, rows, False))).mean() > 0.999
+    out["fixed_weights_plain"] = {}
+    for name, w in variants.items():
+        z = blend_glm(v, rows, lps, w)
+        out["fixed_weights_plain"][name] = {
+            "score": paired_ci(v.y, z.argmax(1), b_pred, v.k, boot),
+            "log_loss_change": mean_ci(scores(v, rows, z)[1] - b_ll, boot),
+        }
     logger.info(f"fixed weights, plain: {out['fixed_weights_plain']}")
 
     path = REPORTS_DIR / spec["report"]
