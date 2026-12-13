@@ -31,14 +31,15 @@ name_that_llm/              the package
   kaggle_notebook.py          builds the submission notebook
   kaggle_lora_train.py        builds the LoRA training notebooks (VARIANTS)
   kaggle_glm_features.py      builds the GLM-likelihood-on-train.csv notebooks (GPU or --tpu)
-  remote_train.py             LoRA training off Kaggle (no longer used, see Compute below)
+  remote_train.py             LoRA training off Kaggle: Colab, and its browser notebook (see Compute)
   modeling/                   out-of-fold measurement: train, blend, lora_blend, glm_blend,
                               native_blend, testlike (test-like validation), glm_compare
 notebooks/                  GENERATED Kaggle notebooks (+ 1.0-eda.ipynb)
 reports/                    metrics JSON/CSV per run, figures
 references/                 design notes and plans, one per step
 gui/                        static browser GUI explaining the blend (build_data.py -> data.js)
-scripts/colab/              Colab runtime helpers (no longer used)
+gui3d/                      three.js explorer of the V18 model; chapters in gui3d/js/chapters/
+scripts/colab/              Colab API runtime helpers (unused since 2026-12-10, see Compute)
 data/, models/*.joblib      not tracked: raw data, Open Pool, interim logits, trained models
 ```
 
@@ -63,7 +64,10 @@ make format                  # ruff check --fix && ruff format
     random model (`data/interim/tiny_*`).
   - **Modelling changes:** run the matching `modeling/*` script and compare its out-of-fold number
     with the one in `reports/`.
-- The GUI preview is the `gui` entry in `.claude/launch.json` (http.server on port 8765).
+- The GUI preview is the `gui` entry in `.claude/launch.json` (http.server on port 8765); the 3D
+  explorer is the `gui3d` entry (port 8766). Open it with `?debug` to reload chapter modules fresh
+  and read `window.__ntl3d.errors` after a change. `?debug` does not cover `main.js` or `kit.js`:
+  http.server lets the browser cache them, so hard-reload (Ctrl+Shift+R) after editing either.
 
 Data the scripts expect (none of it is tracked):
 
@@ -104,6 +108,10 @@ Consequences:
   peft, no `name_that_llm` imports). `lora_ddp.py` imports `lora` as a sibling module.
 - **After changing any of them, rebuild the notebooks that use them.** Never hand-edit a notebook in
   `notebooks/`: it is regenerated from its builder, and hand edits are lost.
+- The copied module bodies share the notebook's globals, so a later one can redefine an earlier
+  one's names: `modernbert.py` redefines `lora.py`'s `load_tokenizer`, `load_checkpoint` and
+  `predict_logits`. Code that runs after a later module must keep its own references (`LORA_FN` in
+  V22, whose first commit failed on this). Test a new stage with the cells run in notebook order.
 - Name a submission notebook after its members and steps, as the existing ones are named, and keep each
   version that was submitted.
 
@@ -143,8 +151,15 @@ Rules for these files:
 
 ## Compute and storage (user preferences)
 
-- **Training runs on Kaggle GPU T4 x2 only.** Using the weekly GPU quota freely is fine. Do not use Colab
-  or create Colab runtimes. `remote_train.py` and `scripts/colab/` remain only as a record.
+- **Train on Kaggle, and on Colab for long runs.** Training notebooks run on Kaggle GPU T4 ×2
+  (built by `kaggle_lora_train.py`), and the weekly GPU quota may be spent freely. Colab was off
+  from 2026-11-15 and is allowed again since 2026-12-07 for long runs (the step-4 14B's stage 1
+  ran there). Since 2026-12-10 the user runs Colab notebooks in their own browser: the Colab API
+  refused every GPU, and its runtimes with no tab dropped within the hour.
+  - `remote_train.py colab <variant>` writes the notebook. It clones the pushed
+    `glm-likelihood-features` branch, so push before the user opens it.
+  - Colab Pro's compute units are scarce: ask before a full run.
+  - Submission notebooks run offline on Kaggle GPU T4 ×2.
 - **Never use Google Drive.** Back up run state and outputs to **private Kaggle datasets**.
 - Push notebooks with the Kaggle CLI, for example `uvx --with six kaggle kernels push -p <dir>`.
 - **In a Claude Code cloud session, reach Kaggle through its HTTP API, not the Kaggle MCP connector or

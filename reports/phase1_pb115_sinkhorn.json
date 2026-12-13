@@ -1,0 +1,88 @@
+{
+  "experiment": "Phase 1 Zero-Training Polish on V16 (0.704 Public LB)",
+  "baseline_v16": {
+    "glm_mode": "3way_rbf_svc",
+    "glm_c": 1.0,
+    "glm_weight": 1.5,
+    "balance": 0.0,
+    "plain_oof_ba": 0.7305,
+    "plain_drifted_ba": 0.7304,
+    "tfidf_oof_ba": 0.7491,
+    "claude_fable_5_recall": 0.456,
+    "glm_recall": 0.813,
+    "testlike_clean_mean": 0.7378,
+    "testlike_drifted_mean": 0.7385,
+    "testlike_drifted_by_structure": {
+      "sparse": 0.7274,
+      "bestfit": 0.7355,
+      "flat": 0.7418,
+      "full": 0.7491
+    },
+    "public_lb": 0.704
+  },
+  "winner_hybrid_rbf_svc": {
+    "glm_mode": "hybrid_rbf_svc",
+    "glm_c": 1.0,
+    "glm_c18": 0.02,
+    "glm_weight": 1.25,
+    "glm_w18": 0.35,
+    "balance": 0.0,
+    "plain_oof_ba": 0.7335,
+    "plain_drifted_ba": 0.7322,
+    "plain_delta_vs_v16": 0.0030,
+    "plain_bootstrap_95ci": [-0.0019, 0.0078],
+    "plain_bootstrap_win_rate": 0.89,
+    "tfidf_oof_ba": 0.7469,
+    "claude_fable_5_recall": 0.477,
+    "glm_recall": 0.817,
+    "testlike_clean_mean": 0.7392,
+    "testlike_clean_delta": 0.0013,
+    "testlike_drifted_mean": 0.7391,
+    "testlike_drifted_delta": 0.0006,
+    "testlike_drifted_by_structure": {
+      "sparse": 0.7300,
+      "bestfit": 0.7380,
+      "flat": 0.7422,
+      "full": 0.7461
+    }
+  },
+  "rejected_candidates": {
+    "target_mixed_sinkhorn_sk030_mix020": {
+      "plain_oof_ba": 0.7309,
+      "testlike_clean_mean": 0.7371,
+      "testlike_drifted_mean": 0.7375,
+      "sparse_drifted": 0.7236,
+      "reason": "Hurts uneven sparse testlike draws (-0.0038) and mean drifted testlike (-0.0010)"
+    },
+    "target_mixed_sinkhorn_sk030_mix035": {
+      "plain_oof_ba": 0.7320,
+      "testlike_clean_mean": 0.7352,
+      "testlike_drifted_mean": 0.7359,
+      "sparse_drifted": 0.7194,
+      "reason": "Hurts uneven sparse testlike draws (-0.0080) and mean drifted testlike (-0.0026)"
+    },
+    "4way_rbf_svc_C1_w125": {
+      "plain_oof_ba": 0.7272,
+      "claude_fable_5_recall": 0.564,
+      "glm_recall": 0.773,
+      "testlike_drifted_mean": 0.7343,
+      "reason": "Loses -0.0042 drifted testlike; claude-fable-5 gain costs too much GLM recall"
+    },
+    "3way_rbf_prior_debias": {
+      "plain_oof_ba": 0.7269,
+      "claude_fable_5_recall": 0.510,
+      "glm_recall": 0.733,
+      "testlike_drifted_mean": 0.7365,
+      "reason": "Loses -0.0019 drifted testlike and drops GLM recall 0.813 -> 0.733"
+    }
+  },
+  "prompt_grouping_headroom_train_csv": {
+    "q8_plain": 0.6516,
+    "q8_tfidf_015": 0.6831,
+    "q8_true_prompts": 0.6817,
+    "wemm4_plain": 0.6213,
+    "wemm4_tfidf_015": 0.6420,
+    "wemm4_true_prompts": 0.6427,
+    "note": "TF-IDF(0.15) already matches TRUE prompts on train.csv; qwen_groups.py (sim>=0.70, ~4 min on 2x T4) is added as an optional dense grouping upgrade for sparser/shorter test passages with automatic TF-IDF fallback."
+  }
+}

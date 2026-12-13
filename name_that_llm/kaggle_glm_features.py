@@ -44,7 +44,7 @@ TPU_NOTEBOOK_PATH = PROJ_ROOT / "notebooks" / "kaggle_glm_likelihood_train_tpu.i
 GLM_LL_DIR = Path(__file__).parent / "glm_ll"
 # exact segment files and sizes, as pinned by the public 0.702 notebook (lightningv08)
 SEGMENTS = {
-    "jamesliebel/glm53-iq3xxs-segs-a-mirror": [
+    "tbn12321/glm53-iq3xxs-segs-a-mirror2": [
         ["glm53_iq3xxs-seg00-of-19-L0-6.gguf", 12753355264],
         ["glm53_iq3xxs-seg01-of-19-L6-10.gguf", 15651714688],
         *[
@@ -52,14 +52,14 @@ SEGMENTS = {
             for i in range(2, 10)
         ],
     ],
-    "jamesliebel/glm53-iq3xxs-segs-b-mirror": [
+    "tbn12321/glm53-iq3xxs-segs-b-mirror2": [
         *[
             [f"glm53_iq3xxs-seg{i:02d}-of-19-L{4 * i + 2}-{4 * i + 6}.gguf", 14583346912]
             for i in range(10, 18)
         ],
         ["glm53_iq3xxs-seg18-of-19-L74-78.gguf", 16345433920],
     ],
-    "jamesliebel/glm53-flash-iq3xxs-segs-mirror": [
+    "tbn12321/glm53-flash-iq3xxs-segs-mirror2": [
         ["flash_iq3xxs-seg00-of-06-L0-8.gguf", 14879704352],
         ["flash_iq3xxs-seg01-of-06-L8-16.gguf", 22864262976],
         ["flash_iq3xxs-seg02-of-06-L16-24.gguf", 21821175680],

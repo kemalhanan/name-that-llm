@@ -1,0 +1,71 @@
+{
+ "what": "V18 replay checks on Colab CPU runtimes (no GPU available), the notebook's own code, fp32",
+ "lora14b": {
+  "env": {
+   "device": "cpu",
+   "threads": 4,
+   "stage": "lora",
+   "torch": "2.14.1+cpu",
+   "transformers": "5.23.0",
+   "amp": "torch.float32"
+  },
+  "results": {
+   "lora float32 cpu:lora_out_14b_full": {
+    "status": "MISMATCH",
+    "rows": 120,
+    "same_top": 0.9833,
+    "mean_gap": 0.3301,
+    "max_gap": 2.2203,
+    "mean_prob_diff": 0.0175,
+    "acc_replay": 0.5833,
+    "acc_stored": 0.5667,
+    "same_top_by_fold": {
+     "0": 1.0,
+     "1": 1.0,
+     "2": 1.0,
+     "3": 0.9583,
+     "4": 0.9583
+    }
+   }
+  }
+ },
+ "modernbert": {
+  "env": {
+   "device": "cpu",
+   "threads": 1,
+   "stage": "mbert",
+   "torch": "2.14.1+cpu",
+   "transformers": "5.23.0"
+  },
+  "results": {
+   "mbert fp32 cpu:modernbert": {
+    "status": "OK",
+    "rows": 120,
+    "same_top": 1.0,
+    "mean_gap": 0.0015,
+    "max_gap": 0.0256,
+    "mean_prob_diff": 0.0007,
+    "acc_replay": 0.6,
+    "acc_stored": 0.6,
+    "same_top_by_fold": {
+     "0": 1.0,
+     "1": 1.0,
+     "2": 1.0,
+     "3": 1.0,
+     "4": 1.0
+    }
+   }
+  }
+ },
+ "lora14b_extra": {
+  "stored_logit_sd": 7.82,
+  "corr": 0.99966,
+  "slope_recomputed_on_stored": 1.0466,
+  "top_label_flips": "2 of 120, both near ties (stored margin 0.06 and 0.00)",
+  "nll_T1.6615": {
+   "recomputed": 1.0232,
+   "stored": 1.0199
+  },
+  "mean_prob_diff_T1.6615": 0.0196
+ }
+}

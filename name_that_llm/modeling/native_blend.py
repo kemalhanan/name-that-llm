@@ -36,6 +36,23 @@ app = typer.Typer()
 NATIVE_DIR = EXTERNAL_DATA_DIR / "native_q8"
 
 
+def calibrate_oof(plain, cent, nfold, bias, states, groups, use_cent=True):
+    """Calibrate an expert's out-of-fold outputs: each passage with its own fold's state, and each
+    group centred over all of its passages, whatever their folds, as the notebook centres the test.
+
+    Calibrating one fold at a time, as this code did before 2026-12-09, split a group whose prompts
+    sit in two folds and centred each half alone, as a group from one prompt. The test-like
+    ``merge2`` structures pair prompts at random, so four pairs in five join two folds. That credited
+    V18's native centring with +0.0055 balanced accuracy on ``testlike-bestfit`` and +0.0058 on
+    ``testlike-flat`` (200 draws), where group means across folds give +0.0003 and +0.0030 (plan
+    section 29).
+    """
+    k = len(states)
+    lp = calibrate(np.broadcast_to(plain, (k, *plain.shape)), np.broadcast_to(cent, (k, *cent.shape)),
+                   bias, groups, states, use_cent)  # fmt: skip
+    return lp[nfold, np.arange(len(nfold))]
+
+
 def native_oof(ids, groups):
     """The expert's calibrated out-of-fold log-probabilities in ``ids`` order, with these groups."""
     manifest = json.loads((NATIVE_DIR / "manifest.json").read_text())
@@ -44,14 +61,9 @@ def native_oof(ids, groups):
     bias = np.load(NATIVE_DIR / "centered_bias.npy")
     pos = pd.Series(np.arange(len(tok["ids"])), index=tok["ids"].astype(str)).loc[ids].to_numpy()
     plain, cent, nfold = oof["plain"][pos], oof["centered"][pos], tok["folds"][pos]
-    out = np.zeros(plain.shape)
-    for f in range(5):
-        state = json.loads((NATIVE_DIR / "calibration" / f"fold{f}.json").read_text())
-        m = nfold == f
-        # calibrate centres within the passages it is given, so one fold at a time
-        out[m] = calibrate(plain[m][None], cent[m][None], bias[f : f + 1], groups[m],
-                           [state["models"]["qwen8"]])[0]
-    return out, manifest["classes"]
+    states = [json.loads((NATIVE_DIR / "calibration" / f"fold{f}.json").read_text())["models"]["qwen8"]
+              for f in range(5)]  # fmt: skip
+    return calibrate_oof(plain, cent, nfold, bias, states, groups), manifest["classes"]
 
 
 @app.command()

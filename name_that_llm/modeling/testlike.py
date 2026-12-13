@@ -37,10 +37,9 @@ import typer
 from name_that_llm.config import INTERIM_DATA_DIR, RAW_DATA_DIR, REPORTS_DIR
 from name_that_llm.glm_member import glm_mass
 from name_that_llm.modeling.glm_blend import MEMBERS, likelihood_matrix, oof_member
-from name_that_llm.modeling.native_blend import NATIVE_DIR
+from name_that_llm.modeling.native_blend import NATIVE_DIR, calibrate_oof
 from name_that_llm.modeling.postprocess import balanced_accuracy, sinkhorn
 from name_that_llm.native_member import assign, centre, prompt_groups
-from name_that_llm.native_q8 import calibrate
 
 app = typer.Typer()
 
@@ -108,14 +107,8 @@ class Parts:
 
     def native(self, rows, groups, use_cent):
         """The expert's calibrated log-probabilities for ``rows``, centred within ``groups``."""
-        out = np.zeros((len(rows), self.k))
-        nf = self.nfold[rows]
-        for f in range(5):
-            m = nf == f
-            if m.any():  # calibrate centres within the passages it is given: one fold at a time
-                out[m] = calibrate(self.plain[rows][m][None], self.cent[rows][m][None], self.bias[f : f + 1],
-                                   groups[m], [self.states[f]], use_cent)[0]
-        return out
+        return calibrate_oof(self.plain[rows], self.cent[rows], self.nfold[rows], self.bias, self.states,
+                             groups, use_cent)  # fmt: skip
 
     def predict(self, rows, groups, nat, c: Config):
         lp = log_softmax(self.svm[rows] * c.t_svm) + np.tensordot(np.asarray(c.lora), self.lora[:, rows], 1)

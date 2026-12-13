@@ -6,7 +6,9 @@ verbatim into a Kaggle notebook. See references/lora-plan.md for the recipe and 
 * The backbone keeps only its first ``keep`` decoder layers; the final norm is switched off.
 * Every linear layer inside them gets a LoRA adapter (fp32 parameters on frozen fp16 weights).
 * A passage's features are its mean hidden state (first token left out) at several depths, each
-  through its own LayerNorm, concatenated, then one linear layer to the classes.
+  through its own LayerNorm, concatenated, then one linear layer to the classes. With
+  ``pooling="last"`` they are the hidden states at the passage's last token instead, as an
+  embedding model is read (Qwen3-Embedding: the final norm kept, ``load_trunk(final_norm=True)``).
 * Training runs in fp16 autocast with loss scaling on T4s (no bf16 there); batches whose loss is
   not finite are skipped and counted.
 * On TPU (PyTorch/XLA, see lora_ddp.py) the trunk is stored in bf16 and runs without autocast,
@@ -42,8 +44,15 @@ class LoRALinear(nn.Module):
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x):
-        delta = self.drop(x).to(self.lora_A.dtype) @ self.lora_A.T @ self.lora_B.T
-        return self.base(x) + (delta * self.scale).to(x.dtype)
+        # In x's dtype (fp16 under a T4's autocast), scaled at the rank-r bottleneck. Until
+        # 10 December the input went to fp32 and autocast cast it straight back, and the scale
+        # ran over the full output width: about 60 GB of memory traffic per 14B step. The fp16
+        # numbers are the same but for a rare last bit where the LoRA product falls below fp16's
+        # normal range (6e-5): 1 output in 230,400 with trained-size weights on a CPU test, more
+        # while B is still near zero; none in bf16.
+        a, b = self.lora_A.to(x.dtype), self.lora_B.to(x.dtype)
+        delta = nn.functional.linear(nn.functional.linear(self.drop(x), a) * self.scale, b)
+        return self.base(x) + delta
 
 
 def add_lora(model: nn.Module, r: int, alpha: float, dropout: float) -> int:
@@ -73,7 +82,12 @@ def _to_device(x, device):
 def split_trunk(trunk: nn.Module, device, device2) -> int:
     """Put the embeddings and the first decoder layers on ``device`` and the other layers on
     ``device2``, about half of the weights on each; returns how many layers stay on ``device``.
-    Each moved layer first brings its inputs (hidden states, mask, rotary tables) to its device."""
+    Each moved layer first brings its inputs (hidden states, mask, rotary tables) to its device.
+
+    The last layer on ``device`` sends its output on to ``device2`` itself. Gradient
+    checkpointing saves and restores the random state only of the devices that hold a layer's
+    positional inputs, so before 10 December the first layer on ``device2``, whose hidden states
+    still arrived on ``device``, drew new dropout masks when it was recomputed in backward."""
     size = lambda m: sum(q.numel() * q.element_size() for q in m.parameters())
     half, used, first = size(trunk) / 2, size(trunk.embed_tokens), 0
     for layer in trunk.layers:
@@ -88,25 +102,44 @@ def split_trunk(trunk: nn.Module, device, device2) -> int:
                 lambda mod, args, kwargs: (_to_device(args, device2), _to_device(kwargs, device2)),
                 with_kwargs=True,
             )
+    if first < len(trunk.layers):
+        trunk.layers[first - 1].register_forward_hook(
+            lambda mod, args, output: _to_device(output, device2)
+        )
     return first
 
 
 def load_trunk(
-    base_dir: str, keep: int, dtype, device, attn_implementation=None, device2=None
+    base_dir: str,
+    keep: int,
+    dtype,
+    device,
+    attn_implementation=None,
+    device2=None,
+    final_norm: bool = False,
 ) -> nn.Module:
-    """The first ``keep`` decoder layers of the base model, frozen, final norm switched off.
+    """The first ``keep`` decoder layers of the base model, frozen, final norm switched off
+    (kept with ``final_norm``: an embedding model's output is read after it).
+
+    A multimodal checkpoint (Gemma 4 12B "Unified") gives its text decoder: its text config is
+    cut, and the image and audio inputs are dropped. A text model's ``get_text_config()`` is
+    the config itself, so Qwen, Llama and Mistral load as before.
 
     With ``device2`` (inference only), a trunk too large for ``device`` is split over the two
     (``split_trunk``): the 24-layer Qwen3-14B trunk is ~19 GB in fp16, a T4 holds 15 GB."""
     cfg = AutoConfig.from_pretrained(base_dir)
-    cfg.num_hidden_layers, cfg.use_cache = keep, False
-    if getattr(cfg, "layer_types", None) is not None:
-        cfg.layer_types = cfg.layer_types[:keep]
+    text_cfg = cfg.get_text_config()
+    text_cfg.num_hidden_layers, text_cfg.use_cache = keep, False
+    if getattr(text_cfg, "layer_types", None) is not None:
+        text_cfg.layer_types = text_cfg.layer_types[:keep]
     kw = {"attn_implementation": attn_implementation} if attn_implementation else {}
     trunk = AutoModel.from_pretrained(base_dir, config=cfg, dtype=dtype, **kw)
+    if text_cfg is not cfg:
+        trunk = trunk.language_model
     # .to(dtype) too: transformers before 4.56 ignores ``dtype=`` and would load fp32
     trunk = trunk.to(dtype=dtype)
-    trunk.norm = nn.Identity()
+    if not final_norm:
+        trunk.norm = nn.Identity()
     trunk.requires_grad_(False)
     nbytes = sum(q.numel() * q.element_size() for q in trunk.parameters())
     room = None
@@ -129,12 +162,24 @@ def no_autocast(device_type: str):
 
 class LoRAClassifier(nn.Module):
     def __init__(
-        self, trunk: nn.Module, layers, n_classes: int, r=16, alpha=32, dropout=0.05, ckpt=True
+        self,
+        trunk: nn.Module,
+        layers,
+        n_classes: int,
+        r=16,
+        alpha=32,
+        dropout=0.05,
+        ckpt=True,
+        pooling: str = "mean",
     ):
         super().__init__()
-        self.trunk, self.layers = trunk, list(layers)
+        assert pooling in ("mean", "last"), pooling
+        self.trunk, self.layers, self.pooling = trunk, list(layers), pooling
         self.n_lora = add_lora(trunk, r, alpha, dropout)
-        if ckpt:  # recompute activations in backward: far less memory for ~30% more time
+        # Gradient checkpointing recomputes each layer's forward in backward: far less memory,
+        # but +50% work, since a frozen trunk's backward is one forward's worth (6P instead of 4P
+        # FLOPs a token). lora_ddp.CheckpointPlan switches it off layer by layer where it fits.
+        if ckpt:
             trunk.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
@@ -143,15 +188,31 @@ class LoRAClassifier(nn.Module):
         self.norms = nn.ModuleList([nn.LayerNorm(H) for _ in self.layers]).to(dev)
         self.head = nn.Linear(H * len(self.layers), n_classes).to(dev)
 
-    def forward(self, input_ids, attention_mask):
+    def extract_features(self, input_ids, attention_mask):
         hs = self.trunk(
             input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True
         ).hidden_states
+        if self.pooling == "last":  # the hidden state at each passage's last real token
+            pos = torch.arange(attention_mask.shape[1], device=attention_mask.device)
+            last = (attention_mask * pos).argmax(1)  # right or left padding alike
+            rows = torch.arange(len(last), device=last.device)
+            with no_autocast(input_ids.device.type):
+                return torch.cat(
+                    [
+                        nm(
+                            hs[l][rows.to(hs[l].device), last.to(hs[l].device)]
+                            .float()
+                            .to(last.device)
+                        )
+                        for l, nm in zip(self.layers, self.norms)
+                    ],
+                    -1,
+                )
         m = attention_mask.unsqueeze(-1).float()
         m[:, 0] = 0  # the first token is an attention sink; leave it out of the mean
         den = m.sum(1).clamp(min=1)
         with no_autocast(input_ids.device.type):
-            z = torch.cat(
+            return torch.cat(
                 # .to: a split trunk returns its later hidden states on the second device
                 [
                     nm((hs[l].to(m.device).float() * m).sum(1) / den)
@@ -159,7 +220,9 @@ class LoRAClassifier(nn.Module):
                 ],
                 -1,
             )
-            return self.head(z)
+
+    def forward(self, input_ids, attention_mask):
+        return self.head(self.extract_features(input_ids, attention_mask))
 
     def trainable_state(self) -> dict:
         """Only what training changes: LoRA matrices, LayerNorms and the head."""
@@ -323,11 +386,82 @@ def predict_logits(
     return out
 
 
+@torch.no_grad()
+def predict_features(
+    model, tok, texts, *, bs: int, max_len: int, amp_dtype
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(logits_f32, features_f16)`` in a single forward pass."""
+    device = model.head.weight.device
+    ids = tokenize(tok, texts, max_len)
+    logits = np.zeros((len(ids), model.head.out_features), np.float32)
+    feats = np.zeros((len(ids), model.head.in_features), np.float16)
+    model.eval()
+    for idx in batches(ids, bs, shuffle=False):
+        input_ids, mask = collate(tok, ids, idx, device)
+        with torch.autocast(
+            device_type=device.type, dtype=amp_dtype, enabled=device.type == "cuda"
+        ):
+            z = model.extract_features(input_ids, mask)
+            out = model.head(z)
+        logits[idx] = out.float().cpu().numpy()
+        feats[idx] = z.half().cpu().numpy()
+    return logits, feats
+
+
+def fit_centered_head(
+    feats: np.ndarray,
+    y: np.ndarray,
+    groups,
+    n_classes: int,
+    device,
+    *,
+    wd: float = 2.0,
+    steps: int = 160,
+    lr: float = 3e-2,
+    label_smoothing: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit an L2-regularized linear head on prompt-group-centered features ``f - mean_g(f)``.
+
+    Because the head is linear, scoring any new group partition ``G`` is exact using only the
+    18-dim raw projections ``f @ W.T``: ``(f @ W.T) - mean_G(f @ W.T) + b``.
+    """
+    x = np.asarray(feats, dtype=np.float32).copy()
+    _, inv, cnt = np.unique(np.asarray(groups), return_inverse=True, return_counts=True)
+    means = np.zeros((len(cnt), x.shape[1]), dtype=np.float32)
+    np.add.at(means, inv, x)
+    means /= cnt[:, None]
+    x -= means[inv]
+    xt = torch.from_numpy(x).to(device)
+    yt = torch.as_tensor(y, dtype=torch.long, device=device)
+    head = nn.Linear(x.shape[1], n_classes).to(device)
+    nn.init.zeros_(head.weight)
+    nn.init.zeros_(head.bias)
+    opt = torch.optim.AdamW(
+        [
+            {"params": [head.weight], "weight_decay": wd},
+            {"params": [head.bias], "weight_decay": 0.0},
+        ],
+        lr=lr,
+    )
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+    for _ in range(steps):
+        opt.zero_grad(set_to_none=True)
+        loss = nn.functional.cross_entropy(head(xt), yt, label_smoothing=label_smoothing)
+        loss.backward()
+        opt.step()
+        sched.step()
+    w = head.weight.detach().float().cpu().numpy()
+    b = head.bias.detach().float().cpu().numpy()
+    del xt, yt, head, opt
+    return w, b
+
+
 def load_tokenizer(base_dir: str):
     tok = AutoTokenizer.from_pretrained(base_dir)
     tok.padding_side = "right"
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    assert tok.eos_token_id is not None, f"no eos_token_id in {base_dir}"
     return tok
 
 

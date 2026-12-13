@@ -3,6 +3,25 @@
 The notebook copies ``name_that_llm/lora.py`` verbatim, so rebuild it after changing that file:
 
     uv run python -m name_that_llm.kaggle_lora_train main --variant 4b   # or 8b
+    uv run python -m name_that_llm.kaggle_lora_train main --mode full --variant 4b-step3a \
+        --push-dir ../kaggle_push/step3a   # step 3: 4b-step3a, 4b-step3b, 4b-step3c
+    uv run python -m name_that_llm.kaggle_lora_train main --mode full --variant 14b-step4         --need-saved --push-dir ../kaggle_push/step4   # step 4; --need-saved after session 1
+    uv run python -m name_that_llm.kaggle_lora_train main --variant gemma4-12b-step4 \
+        --push-dir data/interim/kaggle_push_gemma4_timing   # Gemma 4 12B, timing run
+    uv run python -m name_that_llm.kaggle_lora_train main --mode full --variant gemma4-12b-step4 \
+        --stop-after-min 420 --push-dir data/interim/kaggle_push_gemma4_s1   # its session 1
+    uv run python -m name_that_llm.kaggle_lora_train main --variant gemma4-12b-step4 \
+        --slug ntl-lora-gemma4-12b-step4-ckpt-timing \
+        --path data/interim/kaggle_push_gemma4_ckpt_timing/kaggle_lora_train_gemma4_ckpt_timing.ipynb \
+        --push-dir data/interim/kaggle_push_gemma4_ckpt_timing   # timing run, own kernel
+
+Split variants checkpoint only the layers each batch's memory needs (``--no-partial-ckpt``: all
+of them). A timing run of a variant whose sessions are under way takes its own ``--slug``, so its
+output can't replace the one the next session's saved state comes from.
+
+``--stop-after-min`` ends a split variant's session early, saved, for a session started on the last
+hours of a week's GPU quota (pay-to-scale is on, so a session must not outlast the quota). Later
+sessions take ``--need-saved``, which attaches the private dataset that holds the saved state.
 
 On Kaggle (GPU T4, internet off) it needs three inputs: the competition data, the Open Pool
 dataset (crtproduction/name-that-llm-open-pool) and the variant's base model (see ``VARIANTS``).
@@ -19,6 +38,7 @@ few hundred passages on CPU, which checks the code end to end in a couple of min
 """
 
 import inspect
+import json
 from pathlib import Path
 import textwrap
 
@@ -137,6 +157,123 @@ VARIANTS = {
         "ddp": True,
         "split": True,
     },
+    # Phase 2B: orthogonal Qwen2.5-7B causal backbone (Apache 2.0, ungated on Kaggle) trained on
+    # Open Pool v17 in 2-GPU DDP (~8-9 h, 1 single Kaggle T4 x2 session, ~18 min test inference)
+    "qwen25-7b-full": {
+        "name": "Qwen2.5-7B",
+        "source": "qwen-lm/qwen2.5/Transformers/7b/1",
+        "base": {"model_type": "qwen2", "hidden_size": 3584, "num_hidden_layers": 28},
+        "pool_seed": 17,
+        "n_per_label": 9000,
+        "out": "lora_out_qwen25_7b_full",
+        "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_qwen25_7b_full.ipynb",
+        "ddp": True,
+    },
+    # Full-depth 32-layer Llama-3.1-8B (split across Kaggle 2x T4 at ~7.5 GiB/GPU in fp16, or
+    # single-GPU bf16 on Colab A100/L4): full 32 layers, 512 tokens, 8-depth LayerNorm readout,
+    # label_smoothing=0.05, clean Open Pool v17 + Mark Barney 1k (2x), plus per-fold linear
+    # prompt-centered head (CHEN Han style). Pauses cleanly at 11 h and resumes in session 2.
+    "llama8b-full32": {
+        "name": "Llama-3.1-8B (Full 32L, 512-tok, v17 + Mark Barney 1k + Centered Head)",
+        "source": "alexchilton/llama-3-1-8b-base/Transformers/default/1",
+        "base": {"model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 32},
+        "pool_seed": 31,
+        "n_per_label": 9000,
+        "keep": 32,
+        "layers": [4, 8, 12, 16, 20, 24, 28, 32],
+        "max_len": 512,
+        "bs": 16,
+        "micro_bs": 4,
+        "eval_bs": 8,
+        "label_smoothing": 0.05,
+        "stage1": {"epochs": 1, "lr_lora": 1.5e-4, "lr_head": 1e-3},
+        "stage2": {"epochs": 3, "lr_lora": 5e-5, "lr_head": 5e-4},
+        "clean_pool": True,
+        "markbarney": True,
+        "markbarney_repeat": 2,
+        "fit_centered_head": True,
+        "out": "lora_out_llama8b_full32",
+        "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_llama8b_full32.ipynb",
+        "ddp": True,
+        "split": True,
+    },
+}
+
+# Step 3 of references/2026-12-02-top10-zero-budget-plan.md: the 4b-full recipe on a fixed
+# 100,000-passage sample built by step3_pool.py (A: old pool, match-weighted; B: v18 + new Claude
+# and Kimi, uniform), read from the private dataset STEP3_DATASET. C is B with 2 stage-1 epochs.
+STEP3_DATASET = "muhammadkemalhanan/ntl-step3-pool-samples"
+for _key, _file, _s1_epochs in (("a", "pool_A", 1), ("b", "pool_B", 1), ("c", "pool_B", 2)):
+    VARIANTS[f"4b-step3{_key}"] = {
+        **{k: VARIANTS["4b-full"][k] for k in ("name", "source", "base", "ddp")},
+        "pool_seed": 8,
+        "n_per_label": 5744,
+        "pool_sample": f"{_file}.parquet",
+        "pool_dataset": STEP3_DATASET,
+        "pool_step": "step3",
+        "stage1": {"epochs": _s1_epochs, "lr_lora": 1e-4, "lr_head": 1e-3},
+        "out": f"lora_out_4b_step3{_key}",
+        "notebook": PROJ_ROOT / "notebooks" / f"kaggle_lora_train_4b_step3{_key}.ipynb",
+    }
+# D: B's data and recipe on Qwen3-Embedding-4B, read as it was trained to be read: all 36 layers,
+# the final norm kept, passages ending in <|endoftext|>, features at the last token. Its vocabulary
+# (151,665) tells it apart from Qwen3-4B-Base (151,936), which has the same layer sizes.
+VARIANTS["4b-step3d"] = {
+    **VARIANTS["4b-step3b"],
+    "name": "Qwen3-Embedding-4B",
+    "source": "qwen-lm/qwen-3-embedding/Transformers/4b",
+    "base": {
+        "model_type": "qwen3",
+        "hidden_size": 2560,
+        "num_hidden_layers": 36,
+        "vocab_size": 151665,
+    },
+    "keep": 36,
+    "layers": [8, 12, 16, 20, 24, 28, 32, 36],
+    "pooling": "last",
+    "final_norm": True,
+    "end_token": "<|endoftext|>",
+    "out": "lora_out_4b_step3d",
+    "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_4b_step3d.ipynb",
+}
+
+# Step 4 of the same plan (section 22): the 14b-full recipe, one stage-1 pass over the capped
+# clean pool built by step4_pool.py (206,188 passages, at most 13,000 per label; ~1.1x the
+# 186,000 the old 14B saw, so about 34 GPU hours over four 11 h sessions), read from the private
+# dataset STEP4_DATASET. Judged by taking the old 14B's place in refitted V18 (section 20's rule).
+STEP4_DATASET = "muhammadkemalhanan/ntl-step4-pool"
+VARIANTS["14b-step4"] = {
+    **VARIANTS["14b-full"],
+    "pool_seed": 12,
+    "n_per_label": 13000,
+    "pool_sample": "pool_capped.parquet",
+    "pool_dataset": STEP4_DATASET,
+    "pool_step": "step4",
+    "stage1": {"epochs": 1, "lr_lora": 1e-4, "lr_head": 1e-3},  # 14b-full's, one pass
+    "out": "lora_out_14b_step4",
+    "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_14b_step4.ipynb",
+}
+
+# The 12 to 25 December candidate for a non-Qwen member (plan section 32): Gemma 4 12B "Unified"
+# (Google DeepMind, Apache 2.0, google/gemma-4 on Kaggle, version 2), on 14b-step4's recipe and the
+# match_weight draw of the step-4 pool that ModernBERT-large trained on. 11.95B parameters in 48
+# layers; the first 30 (62%, the 14B kept 24 of 40) end on a global-attention layer. The trunk is
+# about 15 GB in fp16, so it is split over both T4s as the 14B's is. Timing run first: fp16 on a T4
+# is untested for Gemma 4, and Gemma 2 and 3 were reported to overflow in fp16.
+STEP4_MW_DATASET = "muhammadkemalhanan/ntl-step4-pool-mw"
+VARIANTS["gemma4-12b-step4"] = {
+    **VARIANTS["14b-step4"],
+    "name": "Gemma-4-12B",
+    "source": "google/gemma-4/Transformers/gemma-4-12b",
+    "source_version": 2,
+    "base": {"model_type": "gemma4_unified"},  # its layer sizes sit in a nested text_config
+    "n_layers": 48,
+    "keep": 30,
+    "layers": [2, 4, 6, 8, 12, 18, 24, 30],
+    "pool_sample": "pool_capped_match_weight.parquet",
+    "pool_dataset": STEP4_MW_DATASET,
+    "out": "lora_out_gemma4_12b_step4",
+    "notebook": PROJ_ROOT / "notebooks" / "kaggle_lora_train_gemma4_12b_step4.ipynb",
 }
 
 # Starts one training process per GPU (what torchrun does, without its launcher, which needs
@@ -149,7 +286,8 @@ import threading
 
 n_proc = torch.cuda.device_count() or 2  # 2 CPU processes for the local smoke test
 env = dict(os.environ, MASTER_ADDR='127.0.0.1', MASTER_PORT='29517', WORLD_SIZE=str(n_proc),
-           USE_LIBUV='0', PYTHONUNBUFFERED='1', TOKENIZERS_PARALLELISM='false')
+           USE_LIBUV='0', PYTHONUNBUFFERED='1', TOKENIZERS_PARALLELISM='false',
+           PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True')
 procs, logs = [], [open(f'rank{r}.log', 'w') for r in range(1, n_proc)]
 for r in range(n_proc):
     out = subprocess.PIPE if r == 0 else logs[r - 1]
@@ -259,7 +397,12 @@ assert proc.wait() == 0, f'training exited with {proc.returncode}'
 
 
 def build_ddp(
-    mode: str, variant: str, tpu: bool = False, need_saved: bool = False
+    mode: str,
+    variant: str,
+    tpu: bool = False,
+    need_saved: bool = False,
+    stop_after_min: int = 660,
+    partial_ckpt: bool = True,
 ) -> nbf.NotebookNode:
     """The multi-GPU (or TPU), 5-fold training notebook: writes lora.py and lora_ddp.py next to
     it and runs one training process per GPU (or TPU chip)."""
@@ -284,19 +427,35 @@ def build_ddp(
             f"# Name That LLM: two-stage LoRA classifier on {v['name']}, {where}, 5 folds "
             "(training)\n\n"
             "Generated by `name_that_llm/kaggle_lora_train.py`; do not edit by hand.\n\n"
-            f"* **Backbone:** first 24 of {v['base']['num_hidden_layers']} layers of {v['name']}, "
-            "LoRA r16 / alpha 32 on all "
-            "linear layers, final norm off.\n"
-            "* **Head:** mean-pooled hidden states at 8 depths, a LayerNorm each, one linear layer.\n"
-            f"* **Stage 1:** 1 epoch on up to {v['n_per_label']:,} match-weighted Open Pool "
-            f"passages per model (draw seed {v['pool_seed']}), {parallel} with "
-            "the same global batch of 8. **Stage 2:** 2 epochs on train.csv.\n"
+            f"* **Backbone:** first {v.get('keep', 24)} of "
+            f"{v.get('n_layers') or v['base']['num_hidden_layers']} layers "
+            f"of {v['name']}, LoRA r16 / alpha 32 on all linear layers, final norm "
+            f"{'kept' if v.get('final_norm') else 'off'}.\n"
+            + (
+                f"* **Head:** hidden states at the last token (`{v['end_token']}`) at 8 depths, "
+                "a LayerNorm each, one linear layer.\n"
+                if v.get("pooling") == "last"
+                else "* **Head:** mean-pooled hidden states at 8 depths, a LayerNorm each, one "
+                "linear layer.\n"
+            )
+            + (
+                f"* **Stage 1:** {v['stage1']['epochs']} epoch(s) on the fixed sample "
+                f"`{v['pool_sample']}` of `{v['pool_dataset']}` (built by "
+                f"`name_that_llm/{v['pool_step']}_pool.py`, up to {v['n_per_label']:,} per "
+                "model), "
+                f"{parallel} with "
+                if v.get("pool_sample")
+                else f"* **Stage 1:** 1 epoch on up to {v['n_per_label']:,} match-weighted "
+                f"Open Pool passages per model (draw seed {v['pool_seed']}), {parallel} with "
+            )
+            + "the same global batch of 8. **Stage 2:** 2 epochs on train.csv.\n"
             "* **Folds:** from the stage-1 weights, stage 2 runs once per prompt-grouped fold "
             "(5) leaving it out and scoring it, then once on all of train.csv. Outputs: "
             "`oof_logits.parquet` for every training passage, `fold0..4/`, `stage1/`, and the "
             "full fit at the top of the folder.\n\n"
             + needs
-            + f"`crtproduction/name-that-llm-open-pool` and `{v['source']}`.\n\n"
+            + f"`{v.get('pool_dataset', 'crtproduction/name-that-llm-open-pool')}`"
+            f" and `{v['source']}`.\n\n"
             "To switch between the timing run and the full run, change `MODE` in the next cell."
             + (
                 "\n\nThe full run takes more than one 12 h session: it saves and stops after 11 h, "
@@ -329,8 +488,13 @@ def build_ddp(
             "recursive=True)\n"
             "             if os.path.exists(os.path.join(os.path.dirname(p), 'test.csv'))]\n"
             "    assert comps, f'Attach the name-that-llm competition data; found {attached}'\n"
-            "    pools = glob.glob('/kaggle/input/**/ntl_open_pool.parquet', recursive=True)\n"
-            "    assert pools, f'Attach crtproduction/name-that-llm-open-pool; found {attached}'\n"
+            + (
+                f"    pools = glob.glob('/kaggle/input/**/{v['pool_sample']}', recursive=True)\n"
+                f"    assert pools, f'Attach {v['pool_dataset']}; found {{attached}}'\n"
+                if v.get("pool_sample")
+                else "    pools = glob.glob('/kaggle/input/**/ntl_open_pool.parquet', recursive=True)\n"
+                "    assert pools, f'Attach crtproduction/name-that-llm-open-pool; found {attached}'\n"
+            )
             + (
                 "    # the TPU chips show up as device files (not opened here, see the launch)\n"
                 "    assert glob.glob('/dev/vfio/[0-9]*') or glob.glob('/dev/accel*'), "
@@ -341,22 +505,58 @@ def build_ddp(
             )
             + "    paths = dict(comp=comps[0], pool=pools[0], base_dir=find_base(BASE_SPEC), "
             f"out={out!r})\n"
-            "    SMOKE = False\n"
+            + ("    paths['pool_sample_path'] = pools[0]\n" if v.get("pool_sample") else "")
+            + (
+                "    mbs = glob.glob('/kaggle/input/**/passages.csv', recursive=True)\n"
+                "    if mbs:\n"
+                "        paths['markbarney_path'] = mbs[0]\n"
+                if v.get("markbarney")
+                else ""
+            )
+            + "    SMOKE = False\n"
             "else:  # smoke test from this project's notebooks/ folder, 2 CPU processes\n"
             "    paths = dict(comp='../data/raw', "
             "pool='../data/external/open_pool/ntl_open_pool.parquet',\n"
             "                 base_dir=os.environ.get('NTL_SMOKE_MODEL', "
             "'../data/interim/tiny_qwen3'),\n"
             "                 out='../data/interim/lora_smoke_out_ddp')\n"
-            "    SMOKE = True\n\n"
+            + (
+                f"    paths['pool_sample_path'] = "
+                f"'../data/interim/{v['pool_step']}/{v['pool_sample']}'\n"
+                if v.get("pool_sample")
+                else ""
+            )
+            + (
+                "    if os.path.exists('../data/external/markbarney_1k/passages.csv'):\n"
+                "        paths['markbarney_path'] = '../data/external/markbarney_1k/passages.csv'\n"
+                if v.get("markbarney")
+                else ""
+            )
+            + "    SMOKE = True\n\n"
             "CFG = dict(\n"
-            "    keep=24, layers=[2, 4, 6, 8, 12, 16, 20, 24], r=16, alpha=32, dropout=0.05,\n"
-            "    max_len=384, bs=8,  # global batch, split across the GPUs\n"
-            "    stage1=dict(epochs=1, lr_lora=1e-4, lr_head=1e-3),\n"
-            "    stage2=dict(epochs=2, lr_lora=5e-5, lr_head=5e-4),\n"
+            f"    keep={v.get('keep', 24)}, layers={v.get('layers', [2, 4, 6, 8, 12, 16, 20, 24])!r}, "
+            f"r={v.get('r', 16)}, alpha={v.get('alpha', 32)}, dropout={v.get('dropout', 0.05)},\n"
+            f"    max_len={v.get('max_len', 384)}, bs={v.get('bs', 8)},  # global batch\n"
+            f"    stage1={v.get('stage1', {'epochs': 1, 'lr_lora': 1e-4, 'lr_head': 1e-3})!r},\n"
+            f"    stage2={v.get('stage2', {'epochs': 2, 'lr_lora': 5e-5, 'lr_head': 5e-4})!r},\n"
             f"    n_per_label={v['n_per_label']}, pool_seed={v['pool_seed']}, folds=5, seed=0,\n"
             f"    timing_steps={150 if tpu else 60}, base=BASE_SPEC, mode=MODE, smoke=SMOKE, "
             "**paths,\n"
+            + "".join(
+                f"    {k}={v[k]!r},\n"
+                for k in (
+                    "micro_bs",
+                    "eval_bs",
+                    "label_smoothing",
+                    "clean_pool",
+                    "markbarney_repeat",
+                    "fit_centered_head",
+                    "pooling",
+                    "final_norm",
+                    "end_token",
+                )
+                if k in v
+            )
             + (
                 "    # TPU: bf16, no gradient checkpointing, 4 ranks load the trunk at a time\n"
                 "    accelerator='tpu' if ON_KAGGLE else 'cpu', ckpt=False, load_parallel=4,\n"
@@ -364,14 +564,18 @@ def build_ddp(
                 else ""
             )
             + (
-                "    # one process over both GPUs; save every 20 min, stop after 11 h\n"
-                "    split=True, save_every_min=20, stop_after_min=660,\n"
+                "    # one process over both GPUs; save every 20 min, stop after "
+                f"{stop_after_min / 60:g} h\n"
+                f"    split=True, save_every_min=20, stop_after_min={stop_after_min},\n"
                 if split
+                else "    save_every_min=20, eval_bs=8,\n"
+                if need_saved
                 else ""
             )
+            + ("" if partial_ckpt else "    partial_ckpt=False,  # every layer checkpointed\n")
             + ")\n"
             "if SMOKE:\n"
-            "    CFG.update(keep=2, layers=[1, 2], max_len=64, bs=4, n_per_label=10)\n"
+            "    CFG.update(keep=2, layers=[1, 2], max_len=64, bs=4, micro_bs=2, n_per_label=10)\n"
             "with open('cfg.json', 'w') as f:\n"
             "    json.dump(CFG, f, indent=1)\n"
             + (
@@ -382,7 +586,7 @@ def build_ddp(
                 "paths['base_dir'])"
             )
         ),
-        *([code(f"NEED_SAVED = {need_saved}\n" + RESTORE_CODE)] if split else []),
+        *([code(f"NEED_SAVED = {need_saved}\n" + RESTORE_CODE)] if (split or need_saved) else []),
         md("## Training code (copied from `name_that_llm/lora.py` and `lora_ddp.py`)"),
         code("%%writefile lora.py\n" + inspect.getsource(lora)),
         code("%%writefile lora_ddp.py\n" + inspect.getsource(lora_ddp)),
@@ -423,8 +627,13 @@ def build_ddp(
             "if os.path.exists(f\"{CFG['out']}/meta.json\"):\n"
             "    meta = json.load(open(f\"{CFG['out']}/meta.json\"))\n"
             "    for fold in meta['folds']:\n"
-            "        print(f\"fold {fold['fold']}: {fold['balanced_accuracy']:.4f} ({fold['n']} passages)\")\n"
+            "        c_s = f\" | centered {fold['centered_balanced_accuracy']:.4f}\" "
+            "if 'centered_balanced_accuracy' in fold else ''\n"
+            "        print(f\"fold {fold['fold']}: {fold['balanced_accuracy']:.4f}{c_s} "
+            "({fold['n']} passages)\")\n"
             "    print(f\"out-of-fold: {meta['oof_balanced_accuracy']:.4f}\")\n"
+            "    if 'oof_centered_balanced_accuracy' in meta:\n"
+            "        print(f\"out-of-fold (centered): {meta['oof_centered_balanced_accuracy']:.4f}\")\n"
             "else:\n"
             "    print('PAUSED before the end: run the next session with this output attached')\n"
             "print('outputs:', sorted(os.listdir(CFG['out'])))\n"
@@ -441,11 +650,16 @@ def build_ddp(
 
 
 def build(
-    mode: str, variant: str = "4b", tpu: bool = False, need_saved: bool = False
+    mode: str,
+    variant: str = "4b",
+    tpu: bool = False,
+    need_saved: bool = False,
+    stop_after_min: int = 660,
+    partial_ckpt: bool = True,
 ) -> nbf.NotebookNode:
     v = VARIANTS[variant]
     if v.get("ddp"):
-        return build_ddp(mode, variant, tpu, need_saved)
+        return build_ddp(mode, variant, tpu, need_saved, stop_after_min, partial_ckpt)
     if tpu:
         raise ValueError(f"variant {variant} is single-GPU; --tpu needs a multi-process variant")
     md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
@@ -627,6 +841,11 @@ def build(
     )
 
 
+PUSH_DIR_OPT = typer.Option(
+    None, help="Step-3 variants: also write the notebook and kernel-metadata.json here."
+)
+
+
 @app.command()
 def main(
     mode: str = "timing",
@@ -636,23 +855,83 @@ def main(
     need_saved: bool = typer.Option(
         False, help="Split variants: fail unless an input holds the state saved by an earlier run."
     ),
+    stop_after_min: int = typer.Option(
+        660,
+        help="Split variants: save and stop after this many minutes. Keep it under the 12 h a "
+        "session may run and well under the GPU quota left (pay-to-scale is on).",
+    ),
+    partial_ckpt: bool = typer.Option(
+        True,
+        help="One training process on GPUs (the split variants): leave as many layers "
+        "unchecked as each batch leaves memory for (lora_ddp.CheckpointPlan). "
+        "--no-partial-ckpt checkpoints every layer, as before 10 December.",
+    ),
+    slug: str | None = typer.Option(
+        None,
+        help="Kernel slug for --push-dir (default ntl-lora-<variant>). Give a test run its "
+        "own while the variant's sessions run under the default: a new version replaces the "
+        "kernel's output, from which the next session's state is taken.",
+    ),
+    push_dir: Path | None = PUSH_DIR_OPT,
 ):
     if mode not in ("timing", "full"):
         raise typer.BadParameter("mode is 'timing' or 'full'")
     if variant not in VARIANTS:
         raise typer.BadParameter(f"variant is one of {', '.join(VARIANTS)}")
+    if stop_after_min != 660 and not VARIANTS[variant].get("split"):
+        raise typer.BadParameter("--stop-after-min is for the split (12-14B) variants")
     path = path or VARIANTS[variant]["notebook"]
     if tpu and path == VARIANTS[variant]["notebook"]:
         path = path.with_name(path.stem + "_tpu.ipynb")
-    nbf.write(build(mode, variant, tpu, need_saved), path)
+    if not partial_ckpt and not VARIANTS[variant].get("ddp"):
+        raise typer.BadParameter("--no-partial-ckpt is for the multi-process notebooks")
+    nb = build(mode, variant, tpu, need_saved, stop_after_min, partial_ckpt)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    nbf.write(nb, path)
     print(f"wrote {path} (variant={variant}, MODE={mode!r}, tpu={tpu})")
+    if push_dir:
+        if not VARIANTS[variant].get("pool_sample"):
+            raise typer.BadParameter(
+                "--push-dir is for the fixed-pool (step 3 and 4) variants only"
+            )
+        push_dir.mkdir(parents=True, exist_ok=True)
+        nbf.write(nb, push_dir / path.name)
+        slug = slug or f"ntl-lora-{variant}"
+        meta = {
+            "id": f"muhammadkemalhanan/{slug}",
+            "title": slug.replace("-", " "),
+            "code_file": path.name,
+            "language": "python",
+            "kernel_type": "notebook",
+            "is_private": True,
+            "enable_gpu": True,
+            "enable_internet": False,
+            "machine_shape": "NvidiaTeslaT4",
+            "competition_sources": ["name-that-llm"],
+            # with --need-saved, also the private dataset remote_train.py backs the run up to
+            # (its progress.bin), so a run started on Colab can finish here
+            "dataset_sources": [VARIANTS[variant]["pool_dataset"]]
+            + (
+                [f"muhammadkemalhanan/{VARIANTS[variant]['out'].replace('_', '-')}"]
+                if need_saved
+                else []
+            ),
+            "model_sources": [
+                f"{VARIANTS[variant]['source']}/{VARIANTS[variant].get('source_version', 1)}"
+            ],
+        }
+        (push_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
+        print(f"wrote {push_dir}")
 
 
 @app.command()
 def smoke_model(
     out: Path | None = None,
     arch: str = typer.Option(
-        "qwen3", help="qwen3, or llama / mistral (tiny models with a BOS token)."
+        "qwen3",
+        help="qwen3, or llama / mistral / gemma4 (tiny models with a BOS token). gemma4 is a "
+        "Gemma 4 Unified model (a text decoder inside a multimodal config) with 30 layers, as "
+        "many as the gemma4-12b-step4 variant keeps.",
     ),
 ):
     """A tiny random model with the real Qwen3 tokenizer, for the local smoke test. The llama
@@ -682,7 +961,29 @@ def smoke_model(
         "num_key_value_heads": 2,
         "head_dim": 16,
     }
-    if arch in ("llama", "mistral"):
+    if arch == "gemma4":
+        from transformers.models.gemma4_unified import Gemma4UnifiedConfig, Gemma4UnifiedModel
+
+        tok.bos_token = "<|im_start|>"  # stands in for Gemma's <bos>
+        n = 30  # every sixth layer attends globally, with a wider head, as in Gemma 4
+        types = ["full_attention" if i % 6 == 5 else "sliding_attention" for i in range(n)]
+        text = {
+            **small,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": n,
+            "layer_types": types,
+            "sliding_window": 16,
+            "per_layer_config": {
+                f"{i:02d}": {"head_dim": 32} for i, t in enumerate(types) if t == "full_attention"
+            },
+            "bos_token_id": tok.bos_token_id,
+            "pad_token_id": tok.pad_token_id,
+        }
+        Gemma4UnifiedModel(
+            Gemma4UnifiedConfig(text_config=text, vision_config=None, audio_config=None)
+        ).save_pretrained(out)
+    elif arch in ("llama", "mistral"):
         tok.bos_token = "<|im_start|>"  # stands in for <|begin_of_text|> / <s>
         config, model = (
             (LlamaConfig, LlamaModel) if arch == "llama" else (MistralConfig, MistralModel)

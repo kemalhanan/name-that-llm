@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Name That LLM · the model in 3D</title>
+<meta name="description" content="A three.js walk through the Name That LLM submission: five judges, a calibrated blend and a GLM-5.3 likelihood stage, measured out of fold.">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<a class="skip" href="#panel">Skip to the description</a>
+
+<div id="stage" aria-hidden="true">
+  <canvas id="scene"></canvas>
+</div>
+
+<header class="top">
+  <div class="brand">
+    <h1>Name That LLM</h1>
+    <p>The V18 model in 3D · public LB <strong>0.705</strong></p>
+  </div>
+  <nav aria-label="Chapters">
+    <ol id="chapters"></ol>
+  </nav>
+</header>
+
+<main id="panel" tabindex="-1">
+  <p class="kicker" id="p-kicker"></p>
+  <h2 id="p-title">Loading the scene…</h2>
+  <div id="p-lede" class="lede"></div>
+  <dl id="p-stats" class="stats"></dl>
+  <div id="p-body" class="body"></div>
+  <div id="p-detail" class="detail" hidden></div>
+  <details id="p-table-wrap" class="table-wrap" hidden>
+    <summary>Show the numbers as a table</summary>
+    <div id="p-table"></div>
+  </details>
+  <div class="pager">
+    <button type="button" id="prev"><span aria-hidden="true">←</span> Back</button>
+    <span id="p-count" class="muted"></span>
+    <button type="button" id="next" class="primary">Next <span aria-hidden="true">→</span></button>
+  </div>
+</main>
+
+<div id="tooltip" role="tooltip" hidden></div>
+<p class="hint" id="hint">Drag to orbit · scroll to zoom · ← → for chapters · hover the shapes for numbers</p>
+<div id="announce" class="visually-hidden" aria-live="polite"></div>
+<div id="fatal" role="alert" hidden></div>
+
+<script src="data.js"></script>
+<script type="module" src="js/main.js"></script>
+<script>
+  // if the scene is not ready after 12 s, say why, unless main.js already did
+  setTimeout(function () {
+    if (window.__ntl3d && window.__ntl3d.ready) return;
+    var f = document.getElementById('fatal');
+    if (!f.hidden) return; // main.js already showed a specific error (e.g. data.js is missing)
+    f.hidden = false;
+    f.textContent = window.__ntl3d
+      ? 'The scene is still loading. If it never appears, open the browser console for the error.'
+      : 'The 3D scripts did not load: three.js from cdn.jsdelivr.net (needs internet), or an error in js/main.js or js/kit.js. Open the browser console for the error.';
+  }, 12000);
+</script>
+</body>
+</html>

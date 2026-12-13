@@ -34,6 +34,26 @@ on from it instead of starting over. ``unattended`` does those four steps in one
 safe to start again at any time; ``scripts/colab/`` starts it on a Colab runtime with no browser
 tab (push.py copies this working tree and the Kaggle credential there, ensure.sh starts or
 reports the run). Nothing is written to Google Drive.
+
+Since 10 December the user runs Colab from a notebook in their own browser instead (the Colab API
+refused every GPU, and its runtimes with no tab dropped within the hour). ``colab`` writes that
+notebook, which clones the pushed ``glm-likelihood-features`` branch and runs ``unattended`` (or a
+timing run), with the Kaggle token from Colab Secrets::
+
+    uv run python -m name_that_llm.remote_train colab gemma4-12b-step4
+
+The same backup joins Kaggle sessions to each other and to Colab. A split variant's Kaggle session
+stops itself, saved (``kaggle_lora_train --stop-after-min``); ``from-kaggle`` puts what it saved
+into the backup, which the next session restores, on Kaggle (``--need-saved``) or on Colab::
+
+    uv run python -m name_that_llm.remote_train from-kaggle gemma4-12b-step4 --user <kaggle user>
+
+The fixed-pool variants (``4b-step3*``, ``14b-step4``) fetch their sample from its private dataset
+instead of the Open Pool. On one A100 the 14B trunk fits without ``split``, so ``run`` trains it in
+one process, in bf16::
+
+    uv run python -m name_that_llm.remote_train fetch 14b-step4
+    uv run python -m name_that_llm.remote_train run 14b-step4 --mode timing
 """
 
 import glob
@@ -55,6 +75,7 @@ app = typer.Typer()
 
 COMPETITION = "name-that-llm"
 POOL_DATASET = "crtproduction/name-that-llm-open-pool"
+MARKBARNEY_DATASET = "markbarney/ntl-matched-passages-five-models-1k"
 REMOTE_DIR = PROJ_ROOT / "data" / "remote"  # downloads, cfg.json and logs
 MODELS_DIR = REMOTE_DIR / "out"  # under data/, which git ignores
 
@@ -78,16 +99,41 @@ def train_cfg(
     """The training notebook's CFG (kaggle_lora_train.build_ddp); keep the two in step."""
     v = VARIANTS[variant]
     cfg = dict(
-        keep=24, layers=[2, 4, 6, 8, 12, 16, 20, 24], r=16, alpha=32, dropout=0.05,
-        max_len=384, bs=8,  # global batch, split across the GPUs
-        stage1={"epochs": 1, "lr_lora": 1e-4, "lr_head": 1e-3},
-        stage2={"epochs": 2, "lr_lora": 5e-5, "lr_head": 5e-4},
-        n_per_label=v["n_per_label"], pool_seed=v["pool_seed"], folds=5, seed=0,
-        timing_steps=60, base=v["base"], mode=mode, smoke=smoke,
-        save_every_min=save_every_min, **paths,
-    )  # fmt: skip
+        keep=v.get("keep", 24),
+        layers=v.get("layers", [2, 4, 6, 8, 12, 16, 20, 24]),
+        r=v.get("r", 16),
+        alpha=v.get("alpha", 32),
+        dropout=v.get("dropout", 0.05),
+        max_len=v.get("max_len", 384),
+        bs=v.get("bs", 8),  # global batch, split across the GPUs
+        stage1=v.get("stage1", {"epochs": 1, "lr_lora": 1e-4, "lr_head": 1e-3}),
+        stage2=v.get("stage2", {"epochs": 2, "lr_lora": 5e-5, "lr_head": 5e-4}),
+        n_per_label=v["n_per_label"],
+        pool_seed=v["pool_seed"],
+        folds=5,
+        seed=0,
+        timing_steps=60,
+        base=v["base"],
+        mode=mode,
+        smoke=smoke,
+        save_every_min=save_every_min,
+        **paths,
+    )
+    for opt_k in (
+        "micro_bs",
+        "eval_bs",
+        "label_smoothing",
+        "clean_pool",
+        "markbarney_repeat",
+        "fit_centered_head",
+        "pooling",
+        "final_norm",
+        "end_token",
+    ):
+        if opt_k in v:
+            cfg[opt_k] = v[opt_k]
     if smoke:
-        cfg.update(keep=2, layers=[1, 2], max_len=64, bs=4, n_per_label=10)
+        cfg.update(keep=2, layers=[1, 2], max_len=64, bs=4, micro_bs=2, n_per_label=10)
     return cfg
 
 
@@ -95,9 +141,15 @@ def launch(cfg_path: Path, n_proc: int, log_dir: Path) -> None:
     """One lora_ddp process per GPU, as the notebook starts them; rank 0 prints here, the others
     log to rank<N>.log. Stops every process as soon as one fails."""
     env = dict(
-        os.environ, MASTER_ADDR="127.0.0.1", MASTER_PORT="29517", WORLD_SIZE=str(n_proc),
-        USE_LIBUV="0", PYTHONUNBUFFERED="1", TOKENIZERS_PARALLELISM="false",
-    )  # fmt: skip
+        os.environ,
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT="29517",
+        WORLD_SIZE=str(n_proc),
+        USE_LIBUV="0",
+        PYTHONUNBUFFERED="1",
+        TOKENIZERS_PARALLELISM="false",
+        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+    )
     cmd = [sys.executable, "-m", "name_that_llm.lora_ddp", str(cfg_path)]
     logs = [open(log_dir / f"rank{r}.log", "w") for r in range(1, n_proc)]  # noqa: SIM115
     procs = []
@@ -139,18 +191,20 @@ def launch(cfg_path: Path, n_proc: int, log_dir: Path) -> None:
         raise SystemExit(f"training processes exited with {codes}")
 
 
-def download_model(source: str) -> str:
-    """The base model's folder. kagglehub can fail on one small file after fetching the rest (it
-    raised ``KaggleApiHTTPError: 1994`` on Qwen3-14B's vocab.json, although the server answered
-    200). The download is then still usable if the config, the tokenizer and every weight file
-    named in the index are there, since the tokenizer loads from tokenizer.json alone."""
+def download_model(source: str, version: int | None = None) -> str:
+    """The base model's folder: ``version`` of it, or the latest. kagglehub can fail on one small
+    file after fetching the rest (it raised ``KaggleApiHTTPError: 1994`` on Qwen3-14B's
+    vocab.json, although the server answered 200). The download is then still usable if the
+    config, the tokenizer and every weight file named in the index are there, since the tokenizer
+    loads from tokenizer.json alone."""
     import kagglehub
 
     try:
-        return kagglehub.model_download(source)
-    except Exception as e:  # noqa: BLE001
+        return kagglehub.model_download(f"{source}/{version}" if version else source)
+    except Exception as e:
         cache = Path(os.environ.get("KAGGLEHUB_CACHE", Path.home() / ".cache" / "kagglehub"))
-        for d in sorted((cache / "models" / source).glob("*"), reverse=True):
+        pattern = str(version) if version else "*"
+        for d in sorted((cache / "models" / source).glob(pattern), reverse=True):
             index = d / "model.safetensors.index.json"
             if not ((d / "config.json").exists() and (d / "tokenizer.json").exists()):
                 continue
@@ -166,16 +220,20 @@ def download_model(source: str) -> str:
 
 @app.command()
 def fetch(variant: str, root: Path = REMOTE_DIR):
-    """Download the competition data, the Open Pool and the variant's base model."""
+    """Download the competition data, the pool (the Open Pool, or the variant's fixed sample) and
+    the variant's base model."""
     import kagglehub
 
     root.mkdir(parents=True, exist_ok=True)
     v = VARIANTS[variant]
     found = {
         "comp": kagglehub.competition_download(COMPETITION),
-        "pool": kagglehub.dataset_download(POOL_DATASET),
-        "model": download_model(v["source"]),
+        "pool": kagglehub.dataset_download(v.get("pool_dataset", POOL_DATASET)),
+        # the version the Kaggle notebook attaches (Gemma 4 12B: 2), else the latest
+        "model": download_model(v["source"], v.get("source_version")),
     }
+    if v.get("markbarney"):
+        found["markbarney"] = kagglehub.dataset_download(MARKBARNEY_DATASET)
     find_base(found["model"], v["base"])  # fail now, not after the pool sample is drawn
     (root / "inputs.json").write_text(json.dumps(found, indent=1))
     print(json.dumps(found, indent=1))
@@ -209,13 +267,27 @@ def run(
             "pool": str(PROJ_ROOT / "data/external/open_pool/ntl_open_pool.parquet"),
             "base_dir": base,
         }
-        n_proc = 2
+        if v.get("pool_sample"):
+            paths["pool_sample_path"] = str(
+                PROJ_ROOT / "data/interim" / v["pool_step"] / v["pool_sample"]
+            )
+        mb_local = PROJ_ROOT / "data/external/markbarney_1k/passages.csv"
+        if v.get("markbarney") and mb_local.exists():
+            paths["markbarney_path"] = str(mb_local)
+        n_proc = gpus or 2
     else:
         found = json.loads((root / "inputs.json").read_text())
-        pools = glob.glob(f"{found['pool']}/**/ntl_open_pool.parquet", recursive=True)
-        assert pools, f"no ntl_open_pool.parquet under {found['pool']}"
+        pool_file = v.get("pool_sample", "ntl_open_pool.parquet")
+        pools = glob.glob(f"{found['pool']}/**/{pool_file}", recursive=True)
+        assert pools, f"no {pool_file} under {found['pool']}"
         base = find_base(found["model"], v["base"])
         paths = {"comp": found["comp"], "pool": pools[0], "base_dir": base}
+        if v.get("pool_sample"):  # a fixed sample (step 3 and 4): trained on as it is
+            paths["pool_sample_path"] = pools[0]
+        if found.get("markbarney"):
+            mbs = glob.glob(f"{found['markbarney']}/**/passages.csv", recursive=True)
+            if mbs:
+                paths["markbarney_path"] = mbs[0]
         n_proc = gpus or torch.cuda.device_count()
         assert n_proc >= 1, "no GPU visible; pass --smoke for the CPU test"
     if out.exists() and any(out.iterdir()) and not resume:
@@ -237,8 +309,17 @@ def run(
         print("timing run: the scores below come from 10 stage-2 steps per fold and only show "
               "that every step runs")  # fmt: skip
     for fold in meta["folds"]:
-        print(f"fold {fold['fold']}: {fold['balanced_accuracy']:.4f} ({fold['n']} passages)")
+        c_str = (
+            f" | centered {fold['centered_balanced_accuracy']:.4f}"
+            if "centered_balanced_accuracy" in fold
+            else ""
+        )
+        print(
+            f"fold {fold['fold']}: {fold['balanced_accuracy']:.4f}{c_str} ({fold['n']} passages)"
+        )
     print(f"out-of-fold: {meta['oof_balanced_accuracy']:.4f}")
+    if "oof_centered_balanced_accuracy" in meta:
+        print(f"out-of-fold (centered): {meta['oof_centered_balanced_accuracy']:.4f}")
     print(f"outputs in {out}: {sorted(os.listdir(out))}")
     print(f"done in {(time.time() - t0) / 60:.1f} min")
 
@@ -248,8 +329,8 @@ def dataset_ref(variant: str, user: str) -> str:
 
 
 def kaggle_cli(*args: str) -> subprocess.CompletedProcess:
-    """The Kaggle CLI (``uv run --with kaggle``: it is not a project dependency)."""
-    cmd = ["uv", "run", "--with", "kaggle", "kaggle", *args]
+    """The Kaggle CLI (``uv run --with six --with kaggle``: not a project dependency)."""
+    cmd = ["uv", "run", "--with", "six", "--with", "kaggle", "kaggle", *args]
     return subprocess.run(cmd, check=False, cwd=PROJ_ROOT, capture_output=True, text=True)
 
 
@@ -294,23 +375,42 @@ def upload(variant: str, user: str, out: Path, note: str, progress: bool = False
 
 
 def newest_change(out: Path) -> float:
-    return max((f.stat().st_mtime for f in out.rglob("*") if f.is_file()), default=0.0)
+    """When ``out`` last changed: the newest mtime of its files, ``*.tmp`` aside. lora_ddp writes
+    each save to a .tmp file and renames it, so a file listed here can be gone when it is read."""
+    newest = 0.0
+    for f in out.rglob("*"):
+        if f.name.endswith(".tmp"):
+            continue
+        try:
+            if f.is_file():
+                newest = max(newest, f.stat().st_mtime)
+        except FileNotFoundError:
+            continue
+    return newest
 
 
 def sync_loop(variant: str, user: str, out: Path, every_min: float, stop=None) -> None:
-    """Upload ``out`` whenever it has changed, until the run has finished or ``stop`` is set."""
+    """Upload ``out`` whenever it has changed, until the run has finished or ``stop`` is set.
+
+    An error in one round (a file renamed while the tar read it, a network failure) is printed and
+    the next round tries again. ``unattended`` runs this in a background thread, where an uncaught
+    error would end the backups without stopping the training (section 35 of the zero-budget
+    plan)."""
     sent = 0.0
     while not (stop and stop.is_set()):
-        if (out / "oof_logits.parquet").exists():
-            return  # the final upload is the caller's
-        changed = out.exists() and newest_change(out) > sent
-        # wait until nothing has been written for a minute, so no file is caught half-written
-        if changed and time.time() - newest_change(out) > 60:
-            stamp = newest_change(out)
-            parts = sorted(p.name for p in out.iterdir())
-            note = f"progress: {', '.join(parts)}"[:200]
-            if upload(variant, user, out, note, progress=True):
-                sent = stamp
+        try:
+            if (out / "oof_logits.parquet").exists():
+                return  # the final upload is the caller's
+            changed = out.exists() and newest_change(out) > sent
+            # wait until nothing has been written for a minute, so no file is caught half-written
+            if changed and time.time() - newest_change(out) > 60:
+                stamp = newest_change(out)
+                parts = sorted(p.name for p in out.iterdir())
+                note = f"progress: {', '.join(parts)}"[:200]
+                if upload(variant, user, out, note, progress=True):
+                    sent = stamp  # a save made during the upload is newer, so it goes up next
+        except Exception as e:  # noqa: BLE001
+            print(f"[sync {time.strftime('%H:%M:%S')}] error, will retry: {e!r}", flush=True)
         if stop:
             stop.wait(60 * every_min)
         else:
@@ -382,6 +482,41 @@ def restore(
     shutil.rmtree(got)
     print(f"restored {ref} into {out}: {sorted(p.name for p in out.iterdir())}")
     return "restored"
+
+
+@app.command("from-kaggle")
+def from_kaggle(
+    variant: str,
+    user: str = typer.Option(..., help="Your Kaggle username (owner of notebook and dataset)."),
+    version: int | None = typer.Option(None, help="The notebook version; default the latest."),
+    dry_run: bool = typer.Option(False, help="Download and check, but do not upload."),
+) -> None:
+    """Put the state a paused Kaggle session saved into the private backup dataset.
+
+    A split variant's Kaggle session stops itself, saved (``kaggle_lora_train --stop-after-min``).
+    This downloads that session's output folder into a new folder and uploads it as
+    ``progress.bin``, the backup the next session restores, whether that runs on Kaggle
+    (``kaggle_lora_train --need-saved``) or in the Colab notebook (``unattended``)."""
+    v = VARIANTS[variant]
+    kernel = f"{user}/ntl-lora-{variant}" + (f"/{version}" if version else "")
+    dest = REMOTE_DIR / "from_kaggle" / time.strftime("%Y%m%d_%H%M%S")
+    dest.mkdir(parents=True)  # new and empty: only the download goes in it
+    r = kaggle_cli("kernels", "output", kernel, "-p", str(dest), "--file-pattern", f"^{v['out']}/")
+    out = dest / v["out"]
+    names = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
+    if not names:
+        raise SystemExit(
+            f"no {v['out']}/ in the output of {kernel}:\n{(r.stdout + r.stderr)[-600:]}"
+        )
+    if (out / "oof_logits.parquet").exists():
+        raise SystemExit(f"{kernel} finished the run: download its output for the blend instead")
+    if not ((out / "stage1_resume.pt").exists() or (out / "stage1" / "meta.json").exists()):
+        raise SystemExit(f"no saved state in the output of {kernel}: {names}")
+    print(f"downloaded {kernel} into {out}: {names}")
+    if dry_run:
+        return
+    note = f"from Kaggle {kernel}: {', '.join(names)}"[:200]
+    raise SystemExit(0 if upload(variant, user, out, note, progress=True) else 1)
 
 
 STATE_FILE = REMOTE_DIR / "state.txt"  # one line: where the unattended run is
@@ -487,6 +622,17 @@ def colab_cells(variant: str) -> list:
 
     v = VARIANTS[variant]
     md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
+    if v.get("split"):  # the 12-14B trunks: Kaggle splits them over both T4s
+        gpu = (
+            "1. **Runtime → Change runtime type → A100 GPU, or else L4.** The trunk needs one GPU "
+            "with more than 16 GB, so not a T4. An L4 trains it about 2.2 times as fast as "
+            "Kaggle's two T4s (the 14B: 1.80 against 4.0 s/step).\n"
+        )
+    else:
+        gpu = (
+            "1. **Runtime → Change runtime type → A100 GPU** (an L4 works, at about the speed of "
+            "Kaggle's two T4s).\n"
+        )
     return [
         md(
             f"# Name That LLM: train the {v['name']} LoRA member on Colab\n\n"
@@ -495,27 +641,28 @@ def colab_cells(variant: str) -> list:
             "without using Kaggle GPU quota, then stages the output for upload as a private "
             "Kaggle dataset.\n\n"
             "**Before running:**\n"
-            "1. **Runtime → Change runtime type → A100 GPU** (an L4 works, at about the speed of "
-            "Kaggle's two T4s).\n"
+            f"{gpu}"
             "2. **Secrets** (key icon on the left): add `KAGGLE_API_TOKEN` (a token from "
             "kaggle.com/settings → API Tokens; or the legacy `KAGGLE_USERNAME` and `KAGGLE_KEY`) and "
             "give this notebook access. You must have joined the competition on Kaggle.\n"
-            "3. Run the timing run first (`MODE = 'timing'`, ~10 min), check its s/step, then "
-            "set `MODE = 'full'` and run all again.\n\n"
+            "3. Set `MODE = 'timing'` in the first code cell and click **Runtime → Run all**: a "
+            "speed check of about 10 minutes after the setup. Then set `MODE = 'full'` for the "
+            "full run, which trains all 5 folds.\n\n"
             "Nothing is written to Google Drive. The full run backs itself up to a private "
-            "Kaggle dataset (stage 1 every 20 minutes, each fold as it finishes) and, when "
+            "Kaggle dataset (stage 1 every 10 minutes, each fold as it finishes) and, when "
             "started again after a disconnect, restores that backup and continues from it. "
             "`scripts/colab/` starts and watches the same run without this tab."
         ),
         code(
             f"VARIANT = {variant!r}\n"
-            "MODE = 'timing'  # 'timing' (~10 min speed check) or 'full'"
+            "MODE = 'full'  # 'full' (auto-resumes & backs up to Kaggle) or 'timing' (~10 min check)"
         ),
         md("## Setup"),
         code(
             "import os\n"
             "import subprocess\n\n"
             "from google.colab import userdata\n\n"
+            "os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'\n"
             "print(subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total', "
             "'--format=csv'],\n"
             "                     capture_output=True, text=True).stdout)\n"
@@ -528,16 +675,16 @@ def colab_cells(variant: str) -> list:
         ),
         code(
             "%cd /content\n"
-            f"!test -d ntl || git clone https://github.com/{REPO}.git ntl\n"
+            f"!test -d ntl || git clone -b glm-likelihood-features https://github.com/{REPO}.git ntl\n"
             "%cd /content/ntl\n"
-            "!git pull -q\n"
+            "!git fetch origin glm-likelihood-features -q && git checkout glm-likelihood-features -q && git pull -q\n"
             "!pip install -q uv\n"
             "!uv sync -q --group lora"
         ),
         md(
             "## Inputs\n\n"
             "The competition data, the Open Pool and the base model, downloaded with kagglehub "
-            "to this runtime's disk (about 15 GB for a 7-8B model)."
+            "to this runtime's disk (about 15 GB for a 7-8B model, 24 to 30 GB for a 12-14B one)."
         ),
         code("!uv run python -m name_that_llm.remote_train fetch {VARIANT}"),
         md(
@@ -545,12 +692,21 @@ def colab_cells(variant: str) -> list:
             "The timing run writes to the runtime's disk and starts fresh each time. The full "
             "run restores the last backup from your private Kaggle dataset "
             f"`{v['out'].replace('_', '-')}` (if there is one), continues from it, uploads every "
-            "new save, and uploads the finished member at the end. Rerun this cell after a "
-            "disconnect; attach the dataset to the submission notebook when it is done."
+            "new save, and uploads the finished member at the end.\n\n"
+            "- **From the timing run to the full run on the same runtime:** set `MODE = 'full'` "
+            "in the first code cell, run that cell, then this one. The setup cells need not run "
+            "again (Run all works too, a little slower).\n"
+            "- **If the runtime is lost:** Run all. The setup cells rebuild the environment and "
+            "this cell restores the last backup. If this cell is still running, leave it.\n"
+            "- **When it has finished:** Runtime → Disconnect and delete runtime, so it stops "
+            "using compute units; attach the dataset to the submission notebook."
         ),
         code(
             "if MODE == 'full':\n"
-            "    !uv run python -m name_that_llm.remote_train unattended {VARIANT}\n"
+            "    # save every 10 min and back up every 2 (as scripts/colab/boot.sh): a lost runtime\n"
+            "    # costs at most ~10 min of training\n"
+            "    !uv run python -m name_that_llm.remote_train unattended {VARIANT} "
+            "--save-every-min 10 --sync-every-min 2\n"
             "else:\n"
             "    !rm -rf /content/timing_out\n"
             "    !uv run python -m name_that_llm.remote_train run {VARIANT} --mode timing "
@@ -571,7 +727,9 @@ def colab(variant: str, path: Path | None = None):
             "kernelspec": {"name": "python3", "display_name": "Python 3"},
             "language_info": {"name": "python"},
             "accelerator": "GPU",
-            "colab": {"provenance": [], "gpuType": "A100", "machine_shape": "hm"},
+            # the standard shape: Colab refused the high-memory A100 while the standard one was
+            # free (2026-11-12), and the standard shape's RAM holds a 14B trunk while it loads
+            "colab": {"provenance": [], "gpuType": "A100"},
         },
     )
     nbf.write(nb, path)
