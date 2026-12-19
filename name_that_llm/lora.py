@@ -16,6 +16,7 @@ verbatim into a Kaggle notebook. See references/lora-plan.md for the recipe and 
   program for every new tensor shape.
 """
 
+from collections import UserDict
 import contextlib
 import json
 import math
@@ -68,6 +69,19 @@ def add_lora(model: nn.Module, r: int, alpha: float, dropout: float) -> int:
     return len(targets)
 
 
+def unwrap_lora(model: nn.Module) -> int:
+    """Restore ``base`` linear layers wrapped in ``LoRALinear``; preserves trunk device splits."""
+    targets = [
+        (parent, name)
+        for parent in model.modules()
+        for name, child in parent.named_children()
+        if isinstance(child, LoRALinear)
+    ]
+    for parent, name in targets:
+        setattr(parent, name, getattr(parent, name).base)
+    return len(targets)
+
+
 def _to_device(x, device):
     """``x`` with every tensor in it (also inside tuples, lists and dicts) on ``device``."""
     if torch.is_tensor(x):
@@ -99,13 +113,20 @@ def split_trunk(trunk: nn.Module, device, device2) -> int:
         layer.to(device if i < first else device2)
         if i >= first:
             layer.register_forward_pre_hook(
-                lambda mod, args, kwargs: (_to_device(args, device2), _to_device(kwargs, device2)),
+                lambda mod, args, kwargs: (
+                    (args, kwargs)
+                    if getattr(trunk, "_manual_split", False)
+                    else (_to_device(args, device2), _to_device(kwargs, device2))
+                ),
                 with_kwargs=True,
             )
     if first < len(trunk.layers):
         trunk.layers[first - 1].register_forward_hook(
-            lambda mod, args, output: _to_device(output, device2)
+            lambda mod, args, output: (
+                output if getattr(trunk, "_manual_split", False) else _to_device(output, device2)
+            )
         )
+    trunk._split_info = (first, torch.device(device), torch.device(device2))
     return first
 
 
@@ -175,7 +196,7 @@ class LoRAClassifier(nn.Module):
         super().__init__()
         assert pooling in ("mean", "last"), pooling
         self.trunk, self.layers, self.pooling = trunk, list(layers), pooling
-        self.n_lora = add_lora(trunk, r, alpha, dropout)
+        self.n_lora = add_lora(trunk, r, alpha, dropout) if r > 0 else 0
         # Gradient checkpointing recomputes each layer's forward in backward: far less memory,
         # but +50% work, since a frozen trunk's backward is one forward's worth (6P instead of 4P
         # FLOPs a token). lora_ddp.CheckpointPlan switches it off layer by layer where it fits.
@@ -484,3 +505,532 @@ def load_checkpoint(model, ckpt_dir: str):
     missing = model.load_state_dict(state, strict=False)
     assert not missing.unexpected_keys, missing.unexpected_keys
     return model
+
+
+class MultiLoRALinear(nn.Module):
+    """Frozen linear layer paired with ``k`` stacked inference-only LoRA adapters."""
+
+    def __init__(self, base: nn.Linear, k: int, r: int, alpha: float):
+        super().__init__()
+        self.base = base
+        self.k = k
+        self.scale = alpha / r
+        dev = base.weight.device
+        self.lora_A = nn.Parameter(
+            torch.empty(k, r, base.in_features, device=dev), requires_grad=False
+        )
+        self.lora_B = nn.Parameter(
+            torch.zeros(k, base.out_features, r, device=dev), requires_grad=False
+        )
+
+    def forward(self, x):
+        a, b_w = self.lora_A.to(x.dtype), self.lora_B.to(x.dtype)
+        xk = x.reshape(self.k, -1, x.shape[-1])
+        h = torch.bmm(xk, a.transpose(1, 2)) * self.scale
+        delta = torch.bmm(h, b_w.transpose(1, 2)).reshape(*x.shape[:-1], b_w.shape[1])
+        return self.base(x) + delta
+
+
+def add_multi_lora(model: nn.Module, k: int, r: int, alpha: float) -> int:
+    """Wrap every target linear layer of ``model`` in ``MultiLoRALinear``; returns how many."""
+    targets = [
+        (parent, name)
+        for parent in model.modules()
+        for name, child in parent.named_children()
+        if isinstance(child, nn.Linear) and name in LORA_TARGETS
+    ]
+    for parent, name in targets:
+        setattr(parent, name, MultiLoRALinear(getattr(parent, name), k, r, alpha))
+    return len(targets)
+
+
+class MultiLoRAClassifier(nn.Module):
+    """Batched multi-adapter LoRAClassifier sharing one frozen trunk forward pass per batch."""
+
+    def __init__(
+        self,
+        trunk: nn.Module,
+        layers,
+        n_classes: int,
+        k: int,
+        r: int = 16,
+        alpha: float = 32,
+        pooling: str = "mean",
+    ):
+        super().__init__()
+        assert pooling in ("mean", "last"), pooling
+        self.trunk, self.layers, self.pooling, self.k = trunk, list(layers), pooling, k
+        self.n_lora = add_multi_lora(trunk, k, r, alpha)
+        H = trunk.config.hidden_size
+        dev = trunk.embed_tokens.weight.device
+        self.norms = nn.ModuleList(
+            [nn.ModuleList([nn.LayerNorm(H) for _ in self.layers]) for _ in range(k)]
+        ).to(dev)
+        self.heads = nn.ModuleList(
+            [nn.Linear(H * len(self.layers), n_classes) for _ in range(k)]
+        ).to(dev)
+
+    def extract_features(self, input_ids, attention_mask):
+        bsz, seqlen = input_ids.shape
+        rep_ids = input_ids.repeat(self.k, 1)
+        rep_mask = attention_mask.repeat(self.k, 1)
+        hs = self.trunk(
+            input_ids=rep_ids, attention_mask=rep_mask, output_hidden_states=True
+        ).hidden_states
+        dev = self.heads[0].weight.device
+        if self.pooling == "last":
+            pos = torch.arange(seqlen, device=attention_mask.device)
+            last = (attention_mask * pos).argmax(1)
+            rows = torch.arange(bsz, device=last.device)
+            with no_autocast(input_ids.device.type):
+                per_k = [[] for _ in range(self.k)]
+                for li, layer_idx in enumerate(self.layers):
+                    h_l = hs[layer_idx]
+                    h_sel = (
+                        h_l.view(self.k, bsz, seqlen, -1)[
+                            :, rows.to(h_l.device), last.to(h_l.device)
+                        ]
+                        .float()
+                        .to(dev)
+                    )
+                    for ki in range(self.k):
+                        per_k[ki].append(self.norms[ki][li](h_sel[ki]))
+                return torch.stack([torch.cat(chunks, -1) for chunks in per_k], dim=0)
+
+        m = attention_mask.unsqueeze(-1).float().to(dev)
+        m[:, 0] = 0
+        den = m.sum(1).clamp(min=1)
+        with no_autocast(input_ids.device.type):
+            per_k = [[] for _ in range(self.k)]
+            for li, layer_idx in enumerate(self.layers):
+                pooled_l = (
+                    hs[layer_idx].view(self.k, bsz, seqlen, -1).to(dev).float() * m.unsqueeze(0)
+                ).sum(2) / den.unsqueeze(0)
+                for ki in range(self.k):
+                    per_k[ki].append(self.norms[ki][li](pooled_l[ki]))
+            return torch.stack([torch.cat(chunks, -1) for chunks in per_k], dim=0)
+
+    def forward(self, input_ids, attention_mask):
+        feats = self.extract_features(input_ids, attention_mask)
+        return torch.stack([self.heads[ki](feats[ki]) for ki in range(self.k)], dim=0)
+
+
+def load_multi_states(model: MultiLoRAClassifier, states: list[dict[str, torch.Tensor]]):
+    """Load ``k`` single-adapter ``trainable_state()`` dicts into ``MultiLoRAClassifier``."""
+    assert len(states) == model.k, (len(states), model.k)
+    params = dict(model.named_parameters())
+    expected_lora = {name for name in params if name.endswith((".lora_A", ".lora_B"))}
+    expected_other = {name for name in params if name.startswith(("norms.", "heads."))}
+    loaded_slots: set[tuple[int, str]] = set()
+    loaded_other: set[str] = set()
+
+    with torch.no_grad():
+        for ki, state in enumerate(states):
+            for key, val in state.items():
+                if key.endswith((".lora_A", ".lora_B")):
+                    assert key in params, f"Unexpected LoRA key: {key}"
+                    params[key][ki].copy_(
+                        val.to(device=params[key].device, dtype=params[key].dtype)
+                    )
+                    loaded_slots.add((ki, key))
+                elif key.startswith("norms."):
+                    mapped = f"norms.{ki}." + key.removeprefix("norms.")
+                    assert mapped in params, f"Unexpected norm key: {key}"
+                    params[mapped].copy_(
+                        val.to(device=params[mapped].device, dtype=params[mapped].dtype)
+                    )
+                    loaded_other.add(mapped)
+                elif key.startswith("head."):
+                    mapped = f"heads.{ki}." + key.removeprefix("head.")
+                    assert mapped in params, f"Unexpected head key: {key}"
+                    params[mapped].copy_(
+                        val.to(device=params[mapped].device, dtype=params[mapped].dtype)
+                    )
+                    loaded_other.add(mapped)
+                else:
+                    raise KeyError(f"Unexpected state key: {key}")
+
+    missing_lora = {(ki, name) for ki in range(model.k) for name in expected_lora} - loaded_slots
+    missing_other = expected_other - loaded_other
+    assert not missing_lora, f"Missing LoRA slots: {sorted(missing_lora)[:5]}"
+    assert not missing_other, f"Missing norm/head keys: {sorted(missing_other)[:5]}"
+    return model
+
+
+def load_multi_checkpoints(model: MultiLoRAClassifier, ckpt_dirs: list[str]):
+    """Load ``k`` saved ``lora_classifier.safetensors`` checkpoints into ``MultiLoRAClassifier``."""
+    from safetensors.torch import load_file
+
+    states = [load_file(os.path.join(d, "lora_classifier.safetensors")) for d in ckpt_dirs]
+    return load_multi_states(model, states)
+
+
+@torch.no_grad()
+def predict_logits_multi(
+    model: MultiLoRAClassifier, tok, texts, *, bs: int, max_len: int, amp_dtype
+) -> np.ndarray:
+    """Logits of shape ``(k, len(texts), n_classes)`` for ``texts`` in one trunk sweep."""
+    device = model.heads[0].weight.device
+    ids = tokenize(tok, texts, max_len)
+    out = np.zeros((model.k, len(ids), model.heads[0].out_features), np.float32)
+    model.eval()
+    for idx in batches(ids, bs, shuffle=False):
+        input_ids, mask = collate(tok, ids, idx, device)
+        with torch.autocast(
+            device_type=device.type, dtype=amp_dtype, enabled=device.type == "cuda"
+        ):
+            out[:, idx] = model(input_ids, mask).float().cpu().numpy()
+    return out
+
+
+def _normalize_soup_weights(n: int, weights: list[float] | None) -> list[float]:
+    if weights is None:
+        return [1.0 / n] * n
+    assert len(weights) == n, (len(weights), n)
+    w = [float(x) for x in weights]
+    s = sum(w)
+    assert s > 0, w
+    return [x / s for x in w]
+
+
+def soup_lora_states(
+    states: list[dict[str, torch.Tensor]], weights: list[float] | None = None
+) -> dict[str, torch.Tensor]:
+    """Weighted float32 average of matching ``LoRAClassifier.trainable_state()`` dicts."""
+    assert len(states) >= 1
+    norm_w = _normalize_soup_weights(len(states), weights)
+    keys = list(states[0].keys())
+    for st in states[1:]:
+        assert list(st.keys()) == keys, "Checkpoint state keys differ across adapters"
+    out = {}
+    for k in keys:
+        acc = torch.zeros_like(states[0][k], dtype=torch.float32)
+        for wk, st in zip(norm_w, states):
+            assert st[k].shape == acc.shape, (k, st[k].shape, acc.shape)
+            acc.add_(st[k].detach().float(), alpha=wk)
+        out[k] = acc.to(states[0][k].dtype)
+    return out
+
+
+def load_souped_checkpoints(
+    model: LoRAClassifier, ckpt_dirs: list[str], weights: list[float] | None = None
+) -> LoRAClassifier:
+    """Average saved adapters in ``ckpt_dirs`` directly in LoRA/norm/head parameter space."""
+    from safetensors.torch import load_file
+
+    states = [load_file(os.path.join(d, "lora_classifier.safetensors")) for d in ckpt_dirs]
+    souped = soup_lora_states(states, weights=weights)
+    missing = model.load_state_dict(souped, strict=False)
+    assert not missing.unexpected_keys, missing.unexpected_keys
+    return model
+
+
+def merge_souped_lora(
+    trunk: nn.Module,
+    states: list[dict[str, torch.Tensor]],
+    layers,
+    n_classes: int,
+    r: int,
+    alpha: float,
+    pooling: str = "mean",
+    weights: list[float] | None = None,
+) -> LoRAClassifier:
+    """Fold exact ``sum_k w_k (B_k @ A_k) * alpha / r`` deltas into ``trunk`` linear weights."""
+    assert len(states) >= 1 and r > 0
+    norm_w = _normalize_soup_weights(len(states), weights)
+    scale = float(alpha) / float(r)
+    keys = list(states[0].keys())
+    for st in states[1:]:
+        assert list(st.keys()) == keys, "Checkpoint state keys differ across adapters"
+
+    a_keys = [k for k in keys if k.endswith(".lora_A")]
+    consumed: set[str] = set()
+    with torch.no_grad():
+        for ak in a_keys:
+            bk = ak[:-7] + ".lora_B"
+            assert bk in states[0], f"Missing matching lora_B for {ak}"
+            assert ak.startswith("trunk."), f"Expected trunk.* prefix, got {ak}"
+            mod_path = ak[len("trunk.") : -len(".lora_A")]
+            linear = trunk.get_submodule(mod_path)
+            assert isinstance(linear, nn.Linear), (mod_path, type(linear))
+            dev = linear.weight.device
+            delta = torch.zeros_like(linear.weight, dtype=torch.float32, device=dev)
+            for wk, st in zip(norm_w, states):
+                a_t = st[ak].detach().to(device=dev, dtype=torch.float32)
+                b_t = st[bk].detach().to(device=dev, dtype=torch.float32)
+                delta.add_((b_t @ a_t) * (wk * scale))
+            linear.weight.data.copy_((linear.weight.data.float() + delta).to(linear.weight.dtype))
+            consumed.add(ak)
+            consumed.add(bk)
+
+    classifier = LoRAClassifier(
+        trunk, layers, n_classes, r=0, alpha=alpha, dropout=0.0, ckpt=False, pooling=pooling
+    )
+    non_lora_states = [
+        {k: v for k, v in st.items() if k.startswith(("norms.", "head."))} for st in states
+    ]
+    souped_head = soup_lora_states(non_lora_states, weights=norm_w)
+    consumed.update(souped_head.keys())
+    assert consumed == set(keys), f"Unconsumed keys in merge_souped_lora: {set(keys) - consumed}"
+    missing = classifier.load_state_dict(souped_head, strict=False)
+    assert not missing.unexpected_keys, missing.unexpected_keys
+    assert not any(k.startswith(("norms.", "head.")) for k in missing.missing_keys), (
+        missing.missing_keys
+    )
+    return classifier
+
+
+def merge_souped_checkpoints(
+    trunk: nn.Module,
+    ckpt_dirs: list[str],
+    layers,
+    n_classes: int,
+    r: int,
+    alpha: float,
+    pooling: str = "mean",
+    weights: list[float] | None = None,
+) -> LoRAClassifier:
+    """Load saved safetensors checkpoints and fold their exact souped LoRA deltas into ``trunk``."""
+    from safetensors.torch import load_file
+
+    states = [load_file(os.path.join(d, "lora_classifier.safetensors")) for d in ckpt_dirs]
+    return merge_souped_lora(
+        trunk, states, layers, n_classes, r=r, alpha=alpha, pooling=pooling, weights=weights
+    )
+
+
+@torch.no_grad()
+def predict_logits_pipelined(
+    model,
+    tok,
+    texts,
+    *,
+    bs: int,
+    max_len: int,
+    amp_dtype,
+    static: bool = False,
+    _allow_cpu_test: bool = False,
+    _fallback=predict_logits,
+) -> np.ndarray:
+    """Single-threaded 2-stage ping-pong pipeline overlapping ``split_trunk`` over two GPUs."""
+    split_info = getattr(model.trunk, "_split_info", None)
+    if split_info is None:
+        return _fallback(
+            model, tok, texts, bs=bs, max_len=max_len, amp_dtype=amp_dtype, static=static
+        )
+    first, dev0, dev1 = split_info
+    is_cuda = dev0.type == "cuda" and dev1.type == "cuda" and dev0 != dev1
+    if first <= 0 or first >= len(model.trunk.layers) or (not is_cuda and not _allow_cpu_test):
+        return _fallback(
+            model, tok, texts, bs=bs, max_len=max_len, amp_dtype=amp_dtype, static=static
+        )
+
+    ids = tokenize(tok, texts, max_len)
+    batch_list = batches(ids, bs, shuffle=False)
+    if len(batch_list) < 2:
+        return _fallback(
+            model, tok, texts, bs=bs, max_len=max_len, amp_dtype=amp_dtype, static=static
+        )
+
+    from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
+
+    trunk = model.trunk
+    keep = len(trunk.layers)
+    needed = set(model.layers)
+    is_gemma4 = hasattr(trunk, "unique_layer_types") and "gemma4" in getattr(
+        trunk.config, "model_type", ""
+    )
+    has_per_layer = bool(getattr(trunk, "hidden_size_per_layer_input", 0))
+    layer_types = getattr(trunk.config, "layer_types", None) or ["full_attention"] * keep
+    has_sliding = is_gemma4 or getattr(trunk, "has_sliding_layers", False)
+
+    s0 = torch.cuda.Stream(device=dev0) if is_cuda else None
+    s1 = torch.cuda.Stream(device=dev1) if is_cuda else None
+    s0_head = torch.cuda.Stream(device=dev0) if is_cuda else None
+    out = np.zeros((len(ids), model.head.out_features), np.float32)
+    model.eval()
+
+    def _stream(s):
+        return torch.cuda.stream(s) if s is not None else contextlib.nullcontext()
+
+    def _stage0(idx):
+        rows = idx
+        if static and len(idx) < bs:
+            rows = np.concatenate([idx, np.repeat(idx[-1:], bs - len(idx))])
+        length = static_len(ids, rows, max_len) if static else None
+        input_ids, mask = collate(tok, ids, rows, dev0, length)
+        seqlen = input_ids.shape[1]
+        with _stream(s0), torch.autocast(device_type=dev0.type, dtype=amp_dtype, enabled=is_cuda):
+            inputs_embeds = trunk.embed_tokens(input_ids)
+            per_layer = None
+            if is_gemma4 and has_per_layer:
+                per_layer = trunk.project_per_layer_inputs(
+                    inputs_embeds, trunk.get_per_layer_inputs(input_ids, inputs_embeds)
+                )
+            pos_ids = torch.arange(seqlen, device=dev0).unsqueeze(0)
+            mask_kw = {
+                "config": trunk.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": mask,
+                "past_key_values": None,
+                "position_ids": pos_ids,
+            }
+            causal_map = {"full_attention": create_causal_mask(**mask_kw)}
+            if has_sliding:
+                causal_map["sliding_attention"] = create_sliding_window_causal_mask(**mask_kw)
+            if is_gemma4:
+                pos_emb = {
+                    lt: trunk.rotary_emb(inputs_embeds, pos_ids, lt)
+                    for lt in trunk.unique_layer_types
+                }
+            else:
+                pos_emb = trunk.rotary_emb(inputs_embeds, pos_ids)
+
+            hidden = inputs_embeds
+            shared_kv = UserDict() if is_gemma4 else None
+            hs_map = {0: hidden} if 0 in needed else {}
+            for i in range(first):
+                lt = layer_types[i]
+                if is_gemma4:
+                    kw = {
+                        "shared_kv_states": shared_kv,
+                        "position_embeddings": pos_emb[lt],
+                        "attention_mask": causal_map[lt],
+                        "position_ids": pos_ids,
+                    }
+                    if has_per_layer:
+                        kw["per_layer_input"] = per_layer[:, :, i, :]
+                    hidden = trunk.layers[i](hidden, **kw)
+                else:
+                    hidden = trunk.layers[i](
+                        hidden,
+                        attention_mask=causal_map[lt],
+                        position_embeddings=pos_emb,
+                        position_ids=pos_ids,
+                    )
+                if isinstance(hidden, tuple):
+                    hidden = hidden[0]
+                if (i + 1) in needed:
+                    hs_map[i + 1] = hidden
+            ev0 = s0.record_event() if s0 is not None else None
+
+        return {
+            "idx": idx,
+            "mask": mask,
+            "seqlen": seqlen,
+            "hidden": hidden,
+            "causal_map": causal_map,
+            "pos_emb": pos_emb,
+            "pos_ids": pos_ids,
+            "per_layer": per_layer,
+            "shared_kv": shared_kv,
+            "hs_map": hs_map,
+            "ev0": ev0,
+        }
+
+    def _stage1_and_head(st):
+        with _stream(s1):
+            if s1 is not None and st["ev0"] is not None:
+                s1.wait_event(st["ev0"])
+            with torch.autocast(device_type=dev1.type, dtype=amp_dtype, enabled=is_cuda):
+                hidden = _to_device(st["hidden"], dev1)
+                causal_map = _to_device(st["causal_map"], dev1)
+                pos_emb = _to_device(st["pos_emb"], dev1)
+                pos_ids = _to_device(st["pos_ids"], dev1)
+                per_layer = (
+                    _to_device(st["per_layer"][:, :, first:, :], dev1)
+                    if st["per_layer"] is not None
+                    else None
+                )
+                shared_kv = (
+                    UserDict({k: _to_device(v, dev1) for k, v in st["shared_kv"].items()})
+                    if st["shared_kv"] is not None
+                    else None
+                )
+                hs_map = st["hs_map"]
+                for i in range(first, keep):
+                    lt = layer_types[i]
+                    if is_gemma4:
+                        kw = {
+                            "shared_kv_states": shared_kv,
+                            "position_embeddings": pos_emb[lt],
+                            "attention_mask": causal_map[lt],
+                            "position_ids": pos_ids,
+                        }
+                        if has_per_layer:
+                            kw["per_layer_input"] = per_layer[:, :, i - first, :]
+                        hidden = trunk.layers[i](hidden, **kw)
+                    else:
+                        hidden = trunk.layers[i](
+                            hidden,
+                            attention_mask=causal_map[lt],
+                            position_embeddings=pos_emb,
+                            position_ids=pos_ids,
+                        )
+                    if isinstance(hidden, tuple):
+                        hidden = hidden[0]
+                    if (i + 1) in needed:
+                        hs_map[i + 1] = hidden
+                hidden = trunk.norm(hidden)
+                if keep in needed:
+                    hs_map[keep] = hidden
+            ev1 = s1.record_event() if s1 is not None else None
+
+        mask = st["mask"]
+        hs_map = st["hs_map"]
+        with _stream(s0_head):
+            if s0_head is not None:
+                if st["ev0"] is not None:
+                    s0_head.wait_event(st["ev0"])
+                if ev1 is not None:
+                    s0_head.wait_event(ev1)
+            with torch.autocast(device_type=dev0.type, dtype=amp_dtype, enabled=is_cuda):
+                if model.pooling == "last":
+                    pos = torch.arange(st["seqlen"], device=dev0)
+                    last = (mask * pos).argmax(1)
+                    r_idx = torch.arange(len(last), device=dev0)
+                    with no_autocast(dev0.type):
+                        feat = torch.cat(
+                            [
+                                nm(
+                                    hs_map[l][
+                                        r_idx.to(hs_map[l].device), last.to(hs_map[l].device)
+                                    ]
+                                    .float()
+                                    .to(dev0)
+                                )
+                                for l, nm in zip(model.layers, model.norms)
+                            ],
+                            -1,
+                        )
+                else:
+                    m = mask.unsqueeze(-1).float()
+                    m[:, 0] = 0
+                    den = m.sum(1).clamp(min=1)
+                    with no_autocast(dev0.type):
+                        feat = torch.cat(
+                            [
+                                nm((hs_map[l].to(dev0).float() * m).sum(1) / den)
+                                for l, nm in zip(model.layers, model.norms)
+                            ],
+                            -1,
+                        )
+                logits = model.head(feat)
+            return logits.float().cpu().numpy()[: len(st["idx"])]
+
+    trunk._manual_split = True
+    try:
+        prev = None
+        for idx in batch_list:
+            cur = _stage0(idx)
+            if prev is not None:
+                out[prev["idx"]] = _stage1_and_head(prev)
+            prev = cur
+        if prev is not None:
+            out[prev["idx"]] = _stage1_and_head(prev)
+    finally:
+        trunk._manual_split = False
+        if is_cuda:
+            torch.cuda.synchronize(dev0)
+            torch.cuda.synchronize(dev1)
+    return out

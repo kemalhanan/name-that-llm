@@ -52,6 +52,93 @@ def balanced_accuracy(y_idx: np.ndarray, pred_idx: np.ndarray, k: int) -> float:
     return float(np.mean(hits[present] / support[present]))
 
 
+def fmapls_prior(
+    proba: np.ndarray,
+    pi_src: np.ndarray | None = None,
+    alpha: float = 2.0,
+    n_iter: int = 100,
+    tol: float = 1e-7,
+) -> np.ndarray:
+    """Dirichlet-hyperprior MAP-EM test class prior estimate (``arXiv:2511.18615``)."""
+    p = np.clip(np.asarray(proba, dtype=np.float64), 1e-12, 1.0)
+    p = p / p.sum(axis=1, keepdims=True)
+    k = p.shape[1]
+    src = (
+        np.full(k, 1.0 / k, dtype=np.float64)
+        if pi_src is None
+        else np.clip(np.asarray(pi_src, dtype=np.float64), 1e-12, None)
+    )
+    src = src / src.sum()
+    pi = src.copy()
+    for _ in range(n_iter):
+        q = p * (pi / src)[None, :]
+        q = q / np.clip(q.sum(axis=1, keepdims=True), 1e-12, None)
+        counts = q.sum(axis=0) + (alpha - 1.0)
+        pi_new = np.clip(counts, 1e-6, None)
+        pi_new = pi_new / pi_new.sum()
+        if np.max(np.abs(pi_new - pi)) < tol:
+            return pi_new
+        pi = pi_new
+    return pi
+
+
+def leip_prior(
+    proba: np.ndarray,
+    pi_src: np.ndarray | None = None,
+    n_steps: int = 30,
+    lr0: float = 0.5,
+    decay: float = 0.6,
+    alpha: float = 1.5,
+    temp: float = 1.2,
+) -> np.ndarray:
+    """Permutation-invariant damped incremental test prior estimator (``arXiv:2604.01651``)."""
+    p = np.clip(np.asarray(proba, dtype=np.float64), 1e-12, 1.0)
+    if temp != 1.0:
+        lp = np.log(p) / temp
+        lp = lp - lp.max(axis=1, keepdims=True)
+        p = np.exp(lp)
+    p = p / p.sum(axis=1, keepdims=True)
+    k = p.shape[1]
+    src = (
+        np.full(k, 1.0 / k, dtype=np.float64)
+        if pi_src is None
+        else np.clip(np.asarray(pi_src, dtype=np.float64), 1e-12, None)
+    )
+    src = src / src.sum()
+    pi = src.copy()
+    for t in range(n_steps):
+        q = p * (pi / src)[None, :]
+        q = q / np.clip(q.sum(axis=1, keepdims=True), 1e-12, None)
+        target = np.clip(q.mean(axis=0) + (alpha - 1.0) / max(len(p), 1), 1e-6, None)
+        target = target / target.sum()
+        eta = lr0 / ((1.0 + t) ** decay)
+        pi = (1.0 - eta) * pi + eta * target
+        pi = pi / pi.sum()
+    return pi
+
+
+def sinkhorn_target(
+    proba: np.ndarray,
+    target_prior: np.ndarray,
+    strength: float = 1.0,
+    n_iter: int = 50,
+) -> np.ndarray:
+    """Geometric mix of ``proba`` and Sinkhorn projection targeting ``n * target_prior``."""
+    p_in = np.asarray(proba, dtype=np.float64)
+    if strength <= 0:
+        return p_in
+    n = p_in.shape[0]
+    tp = np.clip(np.asarray(target_prior, dtype=np.float64), 1e-6, None)
+    tp = (tp / tp.sum()) * n
+    q = p_in + 1e-12
+    for _ in range(n_iter):
+        q = q / np.clip(q.sum(axis=0, keepdims=True), 1e-12, None) * tp[None, :]
+        q = q / np.clip(q.sum(axis=1, keepdims=True), 1e-12, None)
+    logp = (1.0 - strength) * np.log(p_in + 1e-12) + strength * np.log(q + 1e-12)
+    p = np.exp(logp - logp.max(axis=1, keepdims=True))
+    return p / p.sum(axis=1, keepdims=True)
+
+
 @app.command()
 def evaluate(
     tag: str = "baseline",

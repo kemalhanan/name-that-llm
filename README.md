@@ -2,7 +2,7 @@
 
 My solution for the Kaggle code competition [Name That LLM](https://www.kaggle.com/competitions/name-that-llm). The task is to tell which of 18 LLMs wrote a passage of text, scored by balanced accuracy.
 
-**Best public LB: 0.705**. That submission replaces Mistral-7B with a 5-fold bidirectional `ModernBERT-large` encoder trained on Open Pool v17 + Mark Barney 1k (`0.6157` OOF; about 17 min at test time on Kaggle, nearly all of it before scoring), blended with temperature-calibrated TF-IDF + stylometry LinearSVC (29 punctuation/style features), 5-fold Qwen3-14B LoRA, and CHEN Han's 5-fold Qwen3-Embedding-8B and WeMM-Embedding-4B experts (WeMM4 parallelized across both T4s), followed by a `hybrid_rbf_svc` PB-115 GLM-5.3 likelihood head (`1.25×3way_rbf_svc + 0.35×18c_lr`, top 30% GLM-mass passages, 512-token cap, no Sinkhorn). Using TF-IDF prompt groups on the blend itself (centring within a group, or assigning one model per passage) gains out-of-fold but lost on the public leaderboard, so both stay off.
+**Best public LB: 0.712** (V25). That build extends V24 with a 5-fold **ATLAS-4B** (`Qwen3-4B-Base`) soft-prompt generative likelihood reranker (`clipped_ll`, `pre_glm`, `top4_budget40`, `w=0.25`, `alpha=41.96`; `0.7572` TF-IDF OOF / `0.7424` nested plain OOF), on top of V24's calibrated ensemble: 5-fold bidirectional `ModernBERT-large` encoder trained on Open Pool v17 + Mark Barney 1k (`0.6157` OOF; about 17 min at test time on Kaggle, nearly all of it before scoring), temperature-calibrated TF-IDF + stylometry LinearSVC (29 punctuation/style features, `--pool-clean`), 5-fold Qwen3-14B LoRA and late 5-fold Gemma 4 12B LoRA (`0.16375` share of 14B weight, `T=1.7678`; souped + pipelined), and CHEN Han's 5-fold Qwen3-Embedding-8B and WeMM-Embedding-4B experts (WeMM4 parallelized across both T4s), followed by a bounded `hybrid_rbf_svc` PB-115 GLM-5.3 likelihood head (`1.25×3way_rbf_svc + 0.35×18c_lr`, `llr_cap=2.0`, top 30% GLM-mass passages, 512-token cap, no Sinkhorn). Using TF-IDF prompt groups on the blend itself (centring within a group, or assigning one model per passage) gains out-of-fold but lost on the public leaderboard, so both stay off.
 
 ## Approach
 
@@ -46,9 +46,13 @@ All cross-validation is `GroupKFold(5)` by `prompt_id`. Every model answered eve
 | the same re-weighted on a test-like validation: LoRA weights ×0.3, Sinkhorn 0.15, GLM weight 3 | 0.689 |
 | the same with the 8B LoRA on its own base (since v8 it had loaded Qwen3-Embedding-8B) | 0.687 |
 | Tier 1: calibrated 5m (`SVM + 14B + Mistral-7B + Q8 + 2-GPU WeMM4`, drop 4B/8B) + 3-way RBF-SVC on `PB-115` (`C=1.0`, cov 30%, w 1.5, no Sinkhorn; OOF 0.7491, plain 0.7305, mean `testlike` 0.7378) | 0.704 |
-| **Phase 1+2 (V18): drop Mistral-7B + 5-fold `ModernBERT-large` v17 (`w=0.14`, `T=1.08`, 0.6157 OOF, ~40 min faster) + `PB-115` `hybrid_rbf_svc` (full OOF 0.7517, mean drifted `testlike` 0.7418)** | **0.705** |
+| Phase 1+2 (V18): drop Mistral-7B + 5-fold `ModernBERT-large` v17 (`w=0.14`, `T=1.08`, 0.6157 OOF, ~40 min faster) + `PB-115` `hybrid_rbf_svc` (full OOF 0.7517, mean drifted `testlike` 0.7418) | 0.705 |
 | V19: V18 + prefit 236k 4-view `DocSVC-07nov` (`w=0.10`) + dense `Qwen3-Embedding-8B` prompt grouping (`sim=0.70`) | 0.701 |
 | V21: V18 + 5-fold full-depth `Llama-3.1-8B` (32L, 512-tok, clean v17 + Mark Barney 1k) prompt-centered head (`wc=0.18`, `T=0.80`; 0.6161 plain / 0.6275 centered OOF; full OOF 0.7554, mean drifted `testlike` 0.7439) | 0.704 |
+| V22: V18 + 5-fold `Gemma 4 12B` step-4 LoRA scored after the experts (half the 14B's weight, `T=1.7678`; 0.6305 OOF) + SVM pool sample without the post-ruling proxy texts | 0.704 |
+| V23: V18 + `PB-115` `hybrid_rbf_svc_len` (OOD short-passage length-interaction failure) | 0.696 |
+| V24: V18 + souped/pipelined `Gemma 4 12B` late + `PB-115` `hybrid_rbf_svc` (`llr_cap=2.0`) + hardened Open Pool (`--pool-clean`) | 0.706 |
+| **V25: V24 + 5-fold `ATLAS-4B` (`Qwen3-4B-Base` soft-prompt generative reranker, `clipped_ll`, `pre_glm`, `top4_budget40`; `0.7572` TF-IDF / `0.7424` nested plain OOF)** | **0.712** |
 
 The GLM-5.3 features computed at test time drift from the stored train features: its sparse attention depends on which passages share a batch. Simulated on the out-of-fold blend, the drift costs at most about 0.002 ([reports/glm_drift_sim.csv](reports/glm_drift_sim.csv)), so the member is left as it is.
 

@@ -1,0 +1,108 @@
+{
+ "note": "Aggregate metrics only (no passage text). GroupKFold(5) within 400 IPAD pilot rows.",
+ "pilot_summary": {
+  "n_pilot": 400,
+  "n_paired_cols": 61,
+  "total_s": 4308.31,
+  "archetypes": {
+   "brief_summary": 122,
+   "structured_list": 113,
+   "question_or_advice": 47,
+   "single_para": 34,
+   "analytic_prose": 32,
+   "narrative_prose": 30,
+   "dialogue_or_quote": 19,
+   "code_or_math": 3
+  }
+ },
+ "results": {
+  "hybrid_rbf_svc": {
+   "n_pilot": 400,
+   "n_short100_glm_vs_claude": 295,
+   "short100_glm_vs_claude_auc": {
+    "base_pb115": 0.7119,
+    "ipad_only": 0.663,
+    "base_plus_ipad": 0.7128,
+    "ipad_vs_base_ci": {
+     "mean_diff": -0.05,
+     "ci95": [
+      -0.1151,
+      0.0125
+     ],
+     "win_rate": 0.0635
+    },
+    "both_vs_base_ci": {
+     "mean_diff": 0.0005,
+     "ci95": [
+      -0.0316,
+      0.0343
+     ],
+     "win_rate": 0.506
+    }
+   },
+   "all_3way_nll": {
+    "base_pb115": 0.6552,
+    "ipad_only": 0.7236,
+    "base_plus_ipad": 0.6462
+   },
+   "v18_pilot_short100": {
+    "base_ba": 0.609,
+    "ipad_ba": 0.575,
+    "both_ba": 0.6011,
+    "base_nll": 0.9865,
+    "ipad_nll": 1.0452,
+    "both_nll": 0.9852,
+    "claude_glm_errors": {
+     "base": 67,
+     "ipad": 66,
+     "both": 62
+    }
+   },
+   "per_archetype_short100_auc": {
+    "analytic_prose": {
+     "n": 16,
+     "base_auc": 0.9091,
+     "ipad_auc": 0.6182,
+     "both_auc": 0.9273
+    },
+    "brief_summary": {
+     "n": 100,
+     "base_auc": 0.5759,
+     "ipad_auc": 0.5665,
+     "both_auc": 0.5809
+    },
+    "dialogue_or_quote": {
+     "n": 11,
+     "base_auc": 0.9167,
+     "ipad_auc": 0.75,
+     "both_auc": 0.875
+    },
+    "narrative_prose": {
+     "n": 17,
+     "base_auc": 0.7714,
+     "ipad_auc": 0.7714,
+     "both_auc": 0.7714
+    },
+    "question_or_advice": {
+     "n": 43,
+     "base_auc": 0.7196,
+     "ipad_auc": 0.5804,
+     "both_auc": 0.6783
+    },
+    "single_para": {
+     "n": 30,
+     "base_auc": 0.6852,
+     "ipad_auc": 0.8426,
+     "both_auc": 0.7824
+    },
+    "structured_list": {
+     "n": 77,
+     "base_auc": 0.7592,
+     "ipad_auc": 0.702,
+     "both_auc": 0.7687
+    }
+   }
+  }
+ },
+ "passes_scale_gate_ci95_gt_0": false
+}

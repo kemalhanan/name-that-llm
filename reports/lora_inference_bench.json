@@ -1,0 +1,255 @@
+{
+ "note": "Aggregate benchmark and analytical roofline metrics only (no passage text).",
+ "roofline_catch": "LoRALinear wraps layers 0..keep-1 so hidden states diverge across adapters after layer 0; at bs=16 (~2240 tok/step) T4 SM 7.5 is ~20x compute-bound, so MultiLoRALinear saves HBM weight reads but executes ~95.8%-100% of sequential FLOPs.",
+ "tiny_qwen3_parity_and_cpu": {
+  "n_texts": 64,
+  "k_adapters": 6,
+  "max_len": 256,
+  "layers": [
+   2,
+   4
+  ],
+  "pooling": {
+   "mean": {
+    "bs_1": {
+     "t_seq_s": 7.6088,
+     "t_multi_s": 2.4557,
+     "cpu_speedup": 3.098,
+     "max_abs_diff": 3.576e-07,
+     "mean_abs_diff": 6.252e-08,
+     "top1_agreement": 1.0,
+     "mean_prob_diff": 2.708e-09
+    },
+    "bs_4": {
+     "t_seq_s": 3.4656,
+     "t_multi_s": 1.8314,
+     "cpu_speedup": 1.892,
+     "max_abs_diff": 4.172e-07,
+     "mean_abs_diff": 1.983e-08,
+     "top1_agreement": 1.0,
+     "mean_prob_diff": 1.002e-09
+    },
+    "bs_16": {
+     "t_seq_s": 3.0124,
+     "t_multi_s": 2.0174,
+     "cpu_speedup": 1.493,
+     "max_abs_diff": 3.576e-07,
+     "mean_abs_diff": 7.862e-09,
+     "top1_agreement": 1.0,
+     "mean_prob_diff": 4.269e-10
+    }
+   },
+   "last": {
+    "bs_1": {
+     "t_seq_s": 9.3485,
+     "t_multi_s": 3.659,
+     "cpu_speedup": 2.555,
+     "max_abs_diff": 4.768e-07,
+     "mean_abs_diff": 9.083e-08,
+     "top1_agreement": 1.0,
+     "mean_prob_diff": 3.153e-09
+    },
+    "bs_4": {
+     "t_seq_s": 3.6698,
+     "t_multi_s": 2.1721,
+     "cpu_speedup": 1.689,
+     "max_abs_diff": 6.557e-07,
+     "mean_abs_diff": 5.519e-08,
+     "top1_agreement": 1.0,
+     "mean_prob_diff": 1.905e-09
+    },
+    "bs_16": {
+     "t_seq_s": 2.6711,
+     "t_multi_s": 1.9432,
+     "cpu_speedup": 1.375,
+     "max_abs_diff": 5.96e-07,
+     "mean_abs_diff": 1.532e-08,
+     "top1_agreement": 1.0,
+     "mean_prob_diff": 5.691e-10
+    }
+   }
+  }
+ },
+ "t4_roofline_projection": {
+  "qwen3_14b_24l": {
+   "bs_1": {
+    "tokens_per_step": 140,
+    "arithmetic_intensity_seq": 140.0,
+    "arithmetic_intensity_multi": 810.8,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": false,
+    "multi_flop_ratio": 0.9653,
+    "multi_mem_ratio": 0.1667,
+    "roofline_speedup": 1.503
+   },
+   "bs_4": {
+    "tokens_per_step": 560,
+    "arithmetic_intensity_seq": 560.0,
+    "arithmetic_intensity_multi": 3243.3,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": true,
+    "multi_flop_ratio": 0.9653,
+    "multi_mem_ratio": 0.1667,
+    "roofline_speedup": 1.036
+   },
+   "bs_8": {
+    "tokens_per_step": 1120,
+    "arithmetic_intensity_seq": 1120.0,
+    "arithmetic_intensity_multi": 6486.7,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": true,
+    "multi_flop_ratio": 0.9653,
+    "multi_mem_ratio": 0.1667,
+    "roofline_speedup": 1.036
+   },
+   "bs_16": {
+    "tokens_per_step": 2240,
+    "arithmetic_intensity_seq": 2240.0,
+    "arithmetic_intensity_multi": 12973.3,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": true,
+    "multi_flop_ratio": 0.9653,
+    "multi_mem_ratio": 0.1667,
+    "roofline_speedup": 1.036
+   }
+  },
+  "gemma4_12b_24l": {
+   "bs_1": {
+    "tokens_per_step": 140,
+    "arithmetic_intensity_seq": 140.0,
+    "arithmetic_intensity_multi": 810.8,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": false,
+    "multi_flop_ratio": 0.9653,
+    "multi_mem_ratio": 0.1667,
+    "roofline_speedup": 1.503
+   },
+   "bs_4": {
+    "tokens_per_step": 560,
+    "arithmetic_intensity_seq": 560.0,
+    "arithmetic_intensity_multi": 3243.3,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": true,
+    "multi_flop_ratio": 0.9653,
+    "multi_mem_ratio": 0.1667,
+    "roofline_speedup": 1.036
+   },
+   "bs_8": {
+    "tokens_per_step": 1120,
+    "arithmetic_intensity_seq": 1120.0,
+    "arithmetic_intensity_multi": 6486.7,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": true,
+    "multi_flop_ratio": 0.9653,
+    "multi_mem_ratio": 0.1667,
+    "roofline_speedup": 1.036
+   },
+   "bs_16": {
+    "tokens_per_step": 2240,
+    "arithmetic_intensity_seq": 2240.0,
+    "arithmetic_intensity_multi": 12973.3,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": true,
+    "multi_flop_ratio": 0.9653,
+    "multi_mem_ratio": 0.1667,
+    "roofline_speedup": 1.036
+   }
+  },
+  "qwen3_emb_8b_36l": {
+   "bs_1": {
+    "tokens_per_step": 140,
+    "arithmetic_intensity_seq": 140.0,
+    "arithmetic_intensity_multi": 684.4,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": false,
+    "multi_flop_ratio": 0.9778,
+    "multi_mem_ratio": 0.2,
+    "roofline_speedup": 1.484
+   },
+   "bs_4": {
+    "tokens_per_step": 560,
+    "arithmetic_intensity_seq": 560.0,
+    "arithmetic_intensity_multi": 2737.8,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": true,
+    "multi_flop_ratio": 0.9778,
+    "multi_mem_ratio": 0.2,
+    "roofline_speedup": 1.023
+   },
+   "bs_8": {
+    "tokens_per_step": 1120,
+    "arithmetic_intensity_seq": 1120.0,
+    "arithmetic_intensity_multi": 5475.6,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": true,
+    "multi_flop_ratio": 0.9778,
+    "multi_mem_ratio": 0.2,
+    "roofline_speedup": 1.023
+   },
+   "bs_16": {
+    "tokens_per_step": 2240,
+    "arithmetic_intensity_seq": 2240.0,
+    "arithmetic_intensity_multi": 10951.1,
+    "t4_ridge_flops_per_byte": 203.1,
+    "compute_bound_seq": true,
+    "multi_flop_ratio": 0.9778,
+    "multi_mem_ratio": 0.2,
+    "roofline_speedup": 1.023
+   }
+  }
+ },
+ "fold_checkpoint_cosine": {
+  "qwen3_14b_step4": {
+   "n_folds": 5,
+   "n_lora_modules": 168,
+   "delta_w_global_cos": {
+    "mean": 0.9969,
+    "min": 0.9968,
+    "max": 0.9971
+   },
+   "delta_w_per_module_mean_cos": 0.9966,
+   "delta_w_per_module_min_cos": 0.9894,
+   "norms_cos": {
+    "mean": 1.0,
+    "min": 1.0,
+    "max": 1.0
+   },
+   "head_weight_cos": {
+    "mean": 0.9934,
+    "min": 0.9933,
+    "max": 0.9937
+   },
+   "head_bias_cos": {
+    "mean": 0.9999,
+    "min": 0.9998,
+    "max": 0.9999
+   }
+  },
+  "gemma4_12b_step4": {
+   "n_folds": 5,
+   "n_lora_modules": 205,
+   "delta_w_global_cos": {
+    "mean": 0.9956,
+    "min": 0.9955,
+    "max": 0.9957
+   },
+   "delta_w_per_module_mean_cos": 0.9949,
+   "delta_w_per_module_min_cos": 0.9824,
+   "norms_cos": {
+    "mean": 1.0,
+    "min": 1.0,
+    "max": 1.0
+   },
+   "head_weight_cos": {
+    "mean": 0.9886,
+    "min": 0.9876,
+    "max": 0.9894
+   },
+   "head_bias_cos": {
+    "mean": 0.9997,
+    "min": 0.9996,
+    "max": 0.9999
+   }
+  }
+ }
+}

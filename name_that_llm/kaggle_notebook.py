@@ -28,9 +28,11 @@ GLM inputs to its ``kernel-metadata.json``.
 
 ``--late-lora`` scores a LoRA member after CHEN Han's experts and before the GLM stage, adapter by
 adapter while the GLM reserve allows, and moves a share of an earlier member's weight to it; with
-no time or an error in the rerun the blend keeps its earlier weights. ``--drop-after-ruling`` keeps
-the post-ruling proxy texts (SPECS.md 2.3) out of the SVM's Open Pool sample. V22 is V18 with
-half of the 14B's weight moved to Gemma 4 12B (plan sections 39 to 42):
+no time or an error in the rerun the blend keeps its earlier weights. ``--drop-after-ruling`` keeps the post-ruling proxy texts (SPECS.md 2.3) out of the SVM's Open
+Pool sample. ``--lora-soup`` folds a member's adapters into the trunk before scoring once
+(``lora.merge_souped_checkpoints``), and ``--lora-pipeline`` enables 2-GPU ping-pong pipelining
+(``lora.predict_logits_pipelined``) on split trunks. V22 is V18 with half of the 14B's weight
+moved to Gemma 4 12B (plan sections 39 to 42):
 
     uv run python -m name_that_llm.kaggle_notebook \\
       --path notebooks/kaggle_submission_v22_cal_14b_gemma4late_mbert18_q8_wemm4_tfidfgroup_pb115hybrid.ipynb \\
@@ -53,6 +55,7 @@ import nbformat as nbf
 import typer
 
 from name_that_llm import (
+    atlas,
     docsvc_member,
     features,
     glm_member,
@@ -99,6 +102,44 @@ POOL_DRAW_CODE = (
     "    rng = np.random.default_rng([POOL_SEED, len(parts)])\n"
     "    keys = rng.random(len(d)) ** (1.0 / d.match_weight.clip(lower=1e-6).to_numpy())\n"
     "    parts.append(d.iloc[np.argsort(-keys)[:min(N_PER_LABEL, len(d))]])\n"
+    "pool_sample = pd.concat(parts, ignore_index=True)\n"
+    "del pool\n"
+)
+POOL_READ_CLEAN_CODE = (
+    "import hashlib\n"
+    "_POOL_OPT_COLS = ['id', 'max_cos_train', 'flag_kb_proxy_after_ruling', "
+    "'flag_near_train_prompt', 'flag_train_prompt_regen']\n"
+    "_schema = set(pq.ParquetFile(POOL).schema_arrow.names)\n"
+    "_want = ['text', 'model', 'match_weight'] + [c for c in _POOL_OPT_COLS if c in _schema]\n"
+    "pool = pd.read_parquet(POOL, columns=_want)\n"
+    "_n_raw = len(pool)\n"
+    "_keep = np.ones(_n_raw, dtype=bool)\n"
+    "if 'flag_kb_proxy_after_ruling' in pool:\n"
+    "    _after = set(pool.text[pool['flag_kb_proxy_after_ruling'].fillna(False).astype(bool).to_numpy()])\n"
+    "    _keep &= ~pool.text.isin(_after).to_numpy()\n"
+    "    del _after\n"
+    "for _fc in ('flag_near_train_prompt', 'flag_train_prompt_regen'):\n"
+    "    if _fc in pool:\n"
+    "        _keep &= ~pool[_fc].fillna(False).astype(bool).to_numpy()\n"
+    "if 'max_cos_train' in pool:\n"
+    "    _keep &= pool['max_cos_train'].fillna(0.0).to_numpy(np.float64) > 0.0\n"
+    "print(f'Open Pool (--pool-clean): keeping {int(_keep.sum())} of {_n_raw} rows '\n"
+    "      f'({int(_n_raw - _keep.sum())} dropped)')\n"
+    "_keep_cols = ['text', 'model', 'match_weight'] + (['id'] if 'id' in pool else [])\n"
+    "pool = pool.loc[_keep, _keep_cols]\n"
+    "del _keep\n\n"
+)
+POOL_HASH_DRAW_CODE = (
+    "# Hash-keyed Efraimidis-Spirakis by match_weight: invariant to unrelated adds/drops\n"
+    "parts = []\n"
+    "for label, d in pool.groupby('model', sort=True):\n"
+    "    _keys = (d['id'].astype(str) if 'id' in d else d['text'].fillna('').astype(str)).to_numpy()\n"
+    "    _mw = d.match_weight.clip(lower=1e-6).to_numpy(np.float64)\n"
+    "    _u = np.fromiter((\n"
+    "        (int.from_bytes(hashlib.blake2b(f'{POOL_SEED}:{label}:{_k}'.encode('utf-8', 'surrogatepass'), "
+    "digest_size=8).digest(), 'little') + 0.5) / 18446744073709551616.0\n"
+    "        for _k in _keys), dtype=np.float64, count=len(_keys))\n"
+    "    parts.append(d.iloc[np.argsort(-(_u ** (1.0 / _mw)), kind='stable')[:min(N_PER_LABEL, len(d))]])\n"
     "pool_sample = pd.concat(parts, ignore_index=True)\n"
     "del pool\n"
 )
@@ -276,19 +317,26 @@ if REPLAY:
         'ba': round(_ba, 4), 'ba_local': SVM_REF['train_only_ba'], 'seconds': round(time.time() - t0)})
     assert not _stop, 'the SVM without the pool does not match the local one'
 
-    if sha_of(pool_sample.model + chr(9) + pool_sample.text) == SVM_REF['pool_sample_sha256']:
-        t0 = time.time()
-        _p, _ba = svm_fold0(
-            pd.concat([train.text.iloc[_tr], pool_sample.text], ignore_index=True),
-            np.concatenate([train.model.to_numpy()[_tr], pool_sample.model.to_numpy()]),
-            np.concatenate([np.ones(len(_tr)), np.full(len(pool_sample), POOL_WEIGHT)]))
-        replay_save('svm fold 0, with the pool', {
-            'status': 'OK' if abs(_ba - SVM_FOLD0_BA) <= 0.01 else 'MISMATCH', 'ba': round(_ba, 4),
-            'ba_local': SVM_FOLD0_BA, 'seconds': round(time.time() - t0)})
+    t0 = time.time()
+    _p, _ba = svm_fold0(
+        pd.concat([train.text.iloc[_tr], pool_sample.text], ignore_index=True),
+        np.concatenate([train.model.to_numpy()[_tr], pool_sample.model.to_numpy()]),
+        np.concatenate([np.ones(len(_tr)), np.full(len(pool_sample), POOL_WEIGHT)]))
+    _is_local = sha_of(pool_sample.model + chr(9) + pool_sample.text) == SVM_REF['pool_sample_sha256']
+    _cnt = pd.Series(_p).value_counts(normalize=True)
+    _recalls = [float(np.mean(_p[_yv == c] == c)) for c in np.unique(_yv)]
+    _min_rec = float(min(_recalls))
+    _max_share = float(_cnt.max())
+    if _is_local:
+        _status = 'OK' if abs(_ba - SVM_FOLD0_BA) <= 0.01 else 'MISMATCH'
     else:
-        replay_save('svm fold 0, with the pool', {
-            'status': 'SKIPPED', 'why': 'this Open Pool sample is not the local one',
-            'pool_rows_here': POOL_ROWS, 'pool_rows_local': SVM_REF['pool_rows']})
+        _status = 'OK' if _ba >= 0.44 else 'FAILED'
+    replay_save('svm fold 0, with the pool', {
+        'status': _status, 'ba': round(_ba, 4),
+        'ba_local': SVM_FOLD0_BA, 'is_local_pool': bool(_is_local),
+        'pool_rows_here': POOL_ROWS, 'min_class_recall': round(_min_rec, 4),
+        'max_pred_share': round(_max_share, 4), 'seconds': round(time.time() - t0)})
+    assert _status != 'FAILED', f'SVM fold 0 with pool collapsed: ba={_ba:.4f}'
 """
 
 # ---------------------------------------------------------------- GLM-5.3 likelihood member
@@ -320,7 +368,7 @@ import sys
 from pathlib import Path
 
 GLM_COVER, GLM_WEIGHT, GLM_C, GLM_C18 = {cover}, {weight}, {C}, {C18}
-GLM_MODE, GLM_W18 = {mode!r}, {w18}
+GLM_MODE, GLM_W18, GLM_LLR_CAP = {mode!r}, {w18}, {llr_cap!r}
 GLM_PREFIX = {prefix!r}
 GLM_MAX_TEXT_TOKENS = {max_tokens}
 GLM_SEGMENTS = {segments}
@@ -417,16 +465,22 @@ def run_glm(csv, flash_segs, glm53_segs, bin_dir):
     spec = importlib.util.spec_from_file_location('glm_ll_features', GLM_WORK / 'features.py')
     glm_features = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(glm_features)
-    text_of = pd.read_csv(csv, dtype={'id': str}).set_index('id').text
+    text_of = pd.read_csv(csv, dtype={'id': str, 'text': str}, keep_default_na=False).set_index('id').text
     out = {}
     for tag in GLM_TAGS:
         with np.load(GLM_OUT / f'{tag}_scores.npz', allow_pickle=True) as z:
             ids, off, sc = z['ids'].astype(str), z['offsets'], z['scores']
-        rows = [glm_features.one(sc[off[i]:off[i + 1]][:GLM_MAX_TEXT_TOKENS], len(text_of[t]))
-                for i, t in enumerate(ids)]
+        rows = []
+        for i, t in enumerate(ids):
+            sl = sc[off[i]:off[i + 1]][:GLM_MAX_TEXT_TOKENS]
+            if len(sl) == 0 or not np.isfinite(sl).all():
+                rows.append({})
+            else:
+                rows.append(glm_features.one(sl, len(text_of[t])))
         out[tag] = pd.DataFrame(rows, index=pd.Index(ids, name='id'))
-        print(f'{tag}: {(off[1:] - off[:-1] > GLM_MAX_TEXT_TOKENS).sum()} of {len(ids)} passages longer than '
-              f'{GLM_MAX_TEXT_TOKENS} tokens (longest {(off[1:] - off[:-1]).max()})', flush=True)
+        lens = off[1:] - off[:-1] if len(off) > 1 else np.array([0])
+        print(f'{tag}: {(lens > GLM_MAX_TEXT_TOKENS).sum()} of {len(ids)} passages longer than '
+              f'{GLM_MAX_TEXT_TOKENS} tokens (longest {int(lens.max())})', flush=True)
     return out
 
 
@@ -438,11 +492,13 @@ def glm_stage(logp):
         fit_feats, fit_paired, pb_cols = pb115_inputs()
     else:
         fit_feats, fit_paired, pb_cols = stored, None, None
-    xtr = member_inputs(fit_feats, fit_paired, pb_cols, train.id).to_numpy()
+    xtr_df = member_inputs(fit_feats, fit_paired, pb_cols, train.id)
+    xtr = xtr_df.to_numpy()
     ok = np.isfinite(xtr).all(axis=1)
     assert ok.mean() > 0.99, f'{(~ok).sum()} train passages have no stored likelihood features'
     member = fit_glm_head(
-        xtr[ok], train.model.to_numpy()[ok], CLASSES, mode=GLM_MODE, C=GLM_C, C18=GLM_C18
+        xtr[ok], train.model.to_numpy()[ok], CLASSES, mode=GLM_MODE, C=GLM_C, C18=GLM_C18,
+        col_names=list(xtr_df.columns),
     )
     print(f'GLM member ({GLM_FEATURES}, {GLM_MODE}): {xtr.shape[1]} features, fitted on {ok.sum()} train passages',
           flush=True)
@@ -458,9 +514,11 @@ def glm_stage(logp):
         return None
     sel = np.argsort(-glm_mass(logp, CLASSES), kind='stable')[:n]
     # ids by position, so that no id is read back as a number
-    texts = pd.DataFrame({'id': [f'test:{i}' for i in range(n)], 'text': test.text.to_numpy()[sel]})
+    texts = pd.DataFrame({'id': [f'test:{i}' for i in range(n)],
+                          'text': test.text.fillna('').astype(str).to_numpy()[sel]})
     k = 0 if RERUN else GLM_CHECK_ROWS
-    check = pd.DataFrame({'id': [f'train:{i}' for i in range(k)], 'text': train.text.to_numpy()[:k]})
+    check = pd.DataFrame({'id': [f'train:{i}' for i in range(k)],
+                          'text': train.text.fillna('').astype(str).to_numpy()[:k]})
     csv = GLM_WORK / 'texts.csv'
     pd.concat([texts, check], ignore_index=True).to_csv(csv, index=False)
     if 'torch' in globals() and torch.cuda.is_available():
@@ -487,7 +545,35 @@ def glm_stage(logp):
     if GLM_FEATURES == 'pb115':
         sys.path.insert(0, str(GLM_WORK))  # token_features.py is written there with the pipeline
         import token_features
-        paired = token_features.extract_paired_score_features(GLM_OUT / 'flash_scores.npz', GLM_OUT / 'glm53_scores.npz')
+        f_npz, g_npz = GLM_OUT / 'flash_scores.npz', GLM_OUT / 'glm53_scores.npz'
+        bad_ids = set()
+        for npz_p in (f_npz, g_npz):
+            with np.load(npz_p, allow_pickle=True) as _z:
+                _ids, _off, _sc = _z['ids'].astype(str), _z['offsets'], _z['scores']
+                for _i, _tid in enumerate(_ids):
+                    _sl = _sc[_off[_i]:_off[_i + 1]]
+                    if len(_sl) == 0 or not np.isfinite(_sl).all():
+                        bad_ids.add(_tid)
+        if not bad_ids:
+            paired = token_features.extract_paired_score_features(f_npz, g_npz)
+        else:
+            print(f'PB-115 warning: masking {len(bad_ids)} empty/non-finite passages before token_features', flush=True)
+            def _clean_npz(src_p, dst_p):
+                with np.load(src_p, allow_pickle=True) as _z:
+                    _ids, _off, _sc = _z['ids'].astype(str), _z['offsets'], _z['scores']
+                    _keep_idx = [_i for _i, _tid in enumerate(_ids) if _tid not in bad_ids]
+                    if not _keep_idx:
+                        return False
+                    _chunks = [_sc[_off[_i]:_off[_i + 1]] for _i in _keep_idx]
+                    _noff = np.zeros(len(_chunks) + 1, dtype=np.int64)
+                    _noff[1:] = np.cumsum([len(_c) for _c in _chunks])
+                    np.savez(dst_p, ids=_ids[_keep_idx], scores=np.concatenate(_chunks), offsets=_noff)
+                    return True
+            cf, cg = GLM_WORK / 'clean_flash.npz', GLM_WORK / 'clean_glm53.npz'
+            if _clean_npz(f_npz, cf) and _clean_npz(g_npz, cg):
+                paired = token_features.extract_paired_score_features(cf, cg)
+            else:
+                paired = pd.DataFrame(index=pd.Index([], name='id'), columns=pb_cols)
         if len(check):
             # the check passages against lumibee's stored PB-115 features (his own run: GLM-5.3 drifts more)
             a = member_inputs(scored, paired, pb_cols, check.id)
@@ -499,10 +585,17 @@ def glm_stage(logp):
                   f'{(glm_head_predict(member, a.to_numpy()) == glm_head_predict(member, b.to_numpy())).sum()} of {len(check)}', flush=True)
             assert np.isfinite(a.to_numpy()).all()
 
-    x = member_inputs(scored, paired, pb_cols, texts.id).to_numpy()
+    x_df = member_inputs(scored, paired, pb_cols, texts.id)
+    assert list(x_df.columns) == list(xtr_df.columns), 'GLM column alignment mismatch'
+    x = x_df.to_numpy()
     ok = np.isfinite(x).all(axis=1)
+    if not ok.any():
+        print('GLM stage: 0 finite passages scored; leaving base blend unchanged', flush=True)
+        return None
     out = logp.copy()
-    out[sel[ok]] = log_softmax(out[sel[ok]] + glm_log_delta(member, x[ok], GLM_WEIGHT, GLM_W18))
+    out[sel[ok]] = log_softmax(
+        out[sel[ok]] + glm_log_delta(member, x[ok], GLM_WEIGHT, GLM_W18, llr_cap=GLM_LLR_CAP)
+    )
     print(f'GLM stage: {ok.sum()} of {n} passages scored in {time.time() - t0:.0f} s', flush=True)
     return out
 
@@ -955,6 +1048,7 @@ def glm_cells(glm: dict) -> list:
         C18=glm.get("C18", 0.02),
         mode=glm.get("mode", "18class"),
         w18=glm.get("w18", 0.4),
+        llr_cap=glm.get("llr_cap"),
         prefix=prefix,
         max_tokens=MAX_TEXT_TOKENS,
         segments=json.dumps(SEGMENTS),
@@ -1023,9 +1117,16 @@ LATE_LORA_FN_CODE = """
 # below, defines a load_tokenizer, load_checkpoint and predict_logits of its own
 from types import SimpleNamespace
 
-LORA_FN = SimpleNamespace(load_tokenizer=load_tokenizer, load_trunk=load_trunk,
-                          LoRAClassifier=LoRAClassifier, load_checkpoint=load_checkpoint,
-                          predict_logits=predict_logits)
+LORA_FN = SimpleNamespace(
+    load_tokenizer=load_tokenizer,
+    load_trunk=load_trunk,
+    LoRAClassifier=LoRAClassifier,
+    load_checkpoint=load_checkpoint,
+    unwrap_lora=unwrap_lora,
+    merge_souped_checkpoints=merge_souped_checkpoints,
+    predict_logits=predict_logits,
+    predict_logits_pipelined=predict_logits_pipelined,
+)
 """
 
 # appended to the settings cell: a missing output or base model fails the commit at its start
@@ -1070,39 +1171,79 @@ def late_lora_stage(logp, name, spec):
     base = (find_base(cfg.get('base', DEFAULT_BASE)) if ON_KAGGLE
             else os.environ.get('NTL_LORA_BASE', '../data/interim/tiny_qwen3'))
     eval_bs = int(cfg.get('eval_bs', 16))
+    pooling = cfg.get('pooling', 'mean')
+    _pred_fn = (LORA_FN.predict_logits_pipelined if globals().get('LORA_PIPELINE', False)
+                else LORA_FN.predict_logits)
+    use_soup = globals().get('LORA_SOUP', False) and len(adapters) > 1
     trunk = lora_model = None
     try:
         tok = LORA_FN.load_tokenizer(base)
         device2 = torch.device('cuda:1') if torch.cuda.device_count() > 1 else None
         trunk = LORA_FN.load_trunk(base, cfg['keep'], amp, device, device2=device2)
-        lora_model = LORA_FN.LoRAClassifier(trunk, cfg['layers'], len(CLASSES), cfg['r'],
-                                            cfg['alpha'], 0.0, ckpt=False)
         print(f'{name}: loaded from {base} in {time.time() - t0:.0f} s', flush=True)
         # interactive runs: each fold adapter also scores train passages its fold held out
         probes = (replay_probes(f'{lora_dir}/oof_logits.parquet')
                   if 'replay_probes' in globals() and len(adapters) > 1 else {})
         pairs, logps, took = [], [], []
-        for adapter in adapters:
+        if use_soup:
+            for adapter in adapters:
+                assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)
+            if probes:
+                lora_model = LORA_FN.LoRAClassifier(
+                    trunk, cfg['layers'], len(CLASSES), cfg['r'], cfg['alpha'], 0.0, ckpt=False,
+                    pooling=pooling)
+                for adapter in adapters:
+                    fold = re.search(r'fold(\\d+)$', adapter)
+                    if fold and int(fold.group(1)) in probes:
+                        LORA_FN.load_checkpoint(lora_model, adapter)
+                        k = int(fold.group(1))
+                        texts, want, lab = probes[k]
+                        got = _pred_fn(lora_model, tok, texts, bs=eval_bs, max_len=cfg['max_len'],
+                                       amp_dtype=amp)
+                        pairs.append((k, got, want, lab))
+                del lora_model
+                lora_model = None
+                LORA_FN.unwrap_lora(trunk)
+                gc.collect()
             if time.time() + per_adapter > deadline:
-                print(f'{name}: no time for {os.path.basename(adapter)} or the adapters after it',
-                      flush=True)
-                break
+                print(f'{name}: no time for souped inference', flush=True)
+                return None
             t1 = time.time()
-            assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)
-            LORA_FN.load_checkpoint(lora_model, adapter)
-            z = LORA_FN.predict_logits(lora_model, tok, test.text, bs=eval_bs,
-                                       max_len=cfg['max_len'], amp_dtype=amp)
-            assert np.isfinite(z).all(), f'{adapter}: non-finite LoRA logits'
+            lora_model = LORA_FN.merge_souped_checkpoints(
+                trunk, adapters, cfg['layers'], len(CLASSES), cfg['r'], cfg['alpha'],
+                pooling=pooling)
+            z = _pred_fn(lora_model, tok, test.text, bs=eval_bs, max_len=cfg['max_len'],
+                         amp_dtype=amp)
+            assert np.isfinite(z).all(), f'{name}: non-finite souped LoRA logits'
             logps.append(log_softmax(z / spec['temp']))
             took.append(time.time() - t1)
-            per_adapter = 1.1 * max(took)
-            fold = re.search(r'fold(\\d+)$', adapter)
-            if fold and int(fold.group(1)) in probes:
-                k = int(fold.group(1))
-                texts, want, lab = probes[k]
-                got = LORA_FN.predict_logits(lora_model, tok, texts, bs=eval_bs,
-                                             max_len=cfg['max_len'], amp_dtype=amp)
-                pairs.append((k, got, want, lab))
+            print(f'{name}: merged soup of {len(adapters)} adapters '
+                  f"(pipeline={globals().get('LORA_PIPELINE', False)}) in {took[0]:.0f} s",
+                  flush=True)
+        else:
+            lora_model = LORA_FN.LoRAClassifier(trunk, cfg['layers'], len(CLASSES), cfg['r'],
+                                                cfg['alpha'], 0.0, ckpt=False, pooling=pooling)
+            for adapter in adapters:
+                if time.time() + per_adapter > deadline:
+                    print(f'{name}: no time for {os.path.basename(adapter)} or the adapters after it',
+                          flush=True)
+                    break
+                t1 = time.time()
+                assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)
+                LORA_FN.load_checkpoint(lora_model, adapter)
+                z = _pred_fn(lora_model, tok, test.text, bs=eval_bs,
+                             max_len=cfg['max_len'], amp_dtype=amp)
+                assert np.isfinite(z).all(), f'{adapter}: non-finite LoRA logits'
+                logps.append(log_softmax(z / spec['temp']))
+                took.append(time.time() - t1)
+                per_adapter = 1.1 * max(took)
+                fold = re.search(r'fold(\\d+)$', adapter)
+                if fold and int(fold.group(1)) in probes:
+                    k = int(fold.group(1))
+                    texts, want, lab = probes[k]
+                    got = _pred_fn(lora_model, tok, texts, bs=eval_bs,
+                                   max_len=cfg['max_len'], amp_dtype=amp)
+                    pairs.append((k, got, want, lab))
     finally:
         del lora_model, trunk  # both GPUs go to the GLM stage
         gc.collect()
@@ -1110,7 +1251,7 @@ def late_lora_stage(logp, name, spec):
             torch.cuda.empty_cache()
     if not logps:
         return None
-    if probes and len(logps) == len(adapters):
+    if probes and (use_soup or len(logps) == len(adapters)):
         replay_finish(name, pairs, probes)
     elif probes:
         replay_save(name, {'status': 'SKIPPED', 'why': f'{len(logps)} of {len(adapters)} adapters in time'})
@@ -1161,6 +1302,338 @@ def late_lora_cells(late: dict) -> list:
     ]
 
 
+ATLAS_KERNEL = "muhammadkemalhanan/ntl-atlas-4b-5fold"
+ATLAS_MODEL = "qwen-lm/qwen-3/Transformers/4b-base/1"
+
+ATLAS_WORKER_SOURCE = '''
+"""Standalone GPU worker scoring candidate classes for assigned ATLAS-4B folds."""
+
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import atlas
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--ckpt-dir", required=True)
+    ap.add_argument("--in-npz", required=True)
+    ap.add_argument("--out-npz", required=True)
+    ap.add_argument("--folds", required=True)
+    ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--bs", type=int, default=16)
+    ap.add_argument("--max-len", type=int, default=384)
+    ap.add_argument("--variant", default="clipped_ll")
+    args = ap.parse_args()
+
+    meta = json.loads(open(os.path.join(args.ckpt_dir, "meta.json")).read())
+    cfg = meta["cfg"]
+    in_z = np.load(args.in_npz, allow_pickle=False)
+    in_labels = in_z["labels"].astype(str).tolist()
+    assert meta["labels"] == in_labels, "ATLAS label order differs from blend CLASSES"
+    texts = in_z["texts"].astype(str).tolist()
+    cand = in_z["cand"].astype(np.int64)
+    probe_texts = in_z["probe_texts"].astype(str).tolist() if "probe_texts" in in_z else []
+
+    if args.gpu >= 0 and torch.cuda.is_available():
+        torch.cuda.set_device(args.gpu)
+        dev = torch.device(f"cuda:{args.gpu}")
+        amp = (
+            torch.bfloat16
+            if torch.cuda.get_device_capability(args.gpu)[0] >= 8
+            else torch.float16
+        )
+    else:
+        dev = torch.device("cpu")
+        amp = torch.float32
+
+    tok = atlas.load_atlas_tokenizer(args.base)
+    lm = atlas.load_causal_lm(args.base, dtype=amp, device=dev, ckpt=False)
+    core = atlas.AtlasLikelihoodModel(
+        lm,
+        n_classes=len(in_labels),
+        n_prefix=int(cfg["n_prefix"]),
+        r=int(cfg["r"]),
+        alpha=float(cfg["alpha"]),
+        dropout=0.0,
+        chunk_size=int(cfg["chunk_size"]),
+        clip_tok_nll=float(cfg["clip_tok_nll"]),
+    )
+
+    out_dict = {}
+    folds = [int(x) for x in args.folds.split(",") if x.strip()]
+    n_cls = len(in_labels)
+    for k in folds:
+        ckpt_path = os.path.join(args.ckpt_dir, f"fold{k}")
+        atlas.load_atlas_checkpoint(core, ckpt_path)
+        scores = atlas.score_candidate_classes(
+            core, tok, texts, cand, bs=args.bs, max_len=args.max_len, amp_dtype=amp
+        )
+        arr = scores[args.variant].astype(np.float32)
+        assert np.isfinite(arr).all(), f"ATLAS fold {k} non-finite candidate scores"
+        out_dict[f"fold{k}"] = arr
+        if k == 0 and probe_texts:
+            cand_all = np.broadcast_to(np.arange(n_cls, dtype=np.int64), (len(probe_texts), n_cls))
+            pscores = atlas.score_candidate_classes(
+                core, tok, probe_texts, cand_all, bs=args.bs, max_len=args.max_len, amp_dtype=amp
+            )
+            parr = pscores[args.variant].astype(np.float32)
+            assert np.isfinite(parr).all(), "ATLAS fold 0 non-finite probe scores"
+            out_dict["probe_fold0"] = parr
+        tmp_p = f"{args.out_npz}.tmp.npz"
+        np.savez(tmp_p, **out_dict)
+        os.replace(tmp_p, args.out_npz)
+        print(
+            f"[atlas gpu={args.gpu}] fold {k} done: {arr.shape}",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+ATLAS_SETUP_CODE = """
+ATLAS_W, ATLAS_ALPHA, ATLAS_COVER, ATLAS_TOPK, ATLAS_VARIANT = {weight}, {alpha}, {cover}, {topk}, {variant!r}
+ATLAS_WORK = Path('/kaggle/temp/atlas')
+ATLAS_WORK.mkdir(parents=True, exist_ok=True)
+"""
+
+ATLAS_STAGE_CODE = """
+import signal
+import subprocess
+import sys
+
+
+def atlas_stage(logp):
+    t0 = time.time()
+    meta_hits = sorted(glob.glob('/kaggle/input/**/atlas_4b_5fold/meta.json', recursive=True))
+    assert meta_hits, f'Attach {ATLAS_KERNEL}; found {sorted(glob.glob("/kaggle/input/*/*", recursive=False))}'
+    ckpt_dir = os.path.dirname(meta_hits[0])
+    meta = json.loads(open(meta_hits[0]).read())
+    assert meta['labels'] == list(CLASSES), 'ATLAS label order differs from CLASSES'
+
+    bases = []
+    for cp in sorted(glob.glob('/kaggle/input/**/config.json', recursive=True)):
+        if 'embedding' in cp.lower():
+            continue
+        try:
+            c = json.load(open(cp))
+        except Exception:
+            continue
+        if (
+            c.get('model_type') == 'qwen3'
+            and c.get('hidden_size') == 2560
+            and c.get('num_hidden_layers') == 36
+        ):
+            bases.append(os.path.dirname(cp))
+    assert bases, 'Attach qwen-lm/qwen-3/Transformers/4b-base/1 for ATLAS-4B'
+    base_dir = bases[0]
+
+    reserve = GLM_SAFETY * (GLM_FIXED_S + GLM_PER_PASSAGE_S * max(1, round(GLM_COVER * len(test))))
+    deadline = T_START + DEADLINE_S - reserve
+    left = deadline - t0
+    if left < 180.0:
+        print(f'ATLAS stage skipped: only {left:.0f}s before GLM reserve', flush=True)
+        return None
+
+    n_sel = max(1, round(ATLAS_COVER * len(test)))
+    top1_p = np.exp(logp).max(axis=1)
+    sel = np.argsort(top1_p, kind='stable')[:n_sel]
+    cand = np.argsort(-logp[sel], axis=1, kind='stable')[:, :ATLAS_TOPK]
+    sel_texts = test.text.fillna('').astype(str).to_numpy()[sel].tolist()
+
+    probe_texts = []
+    probe_want = None
+    if not RERUN:
+        oof_p = os.path.join(ckpt_dir, 'oof_atlas_scores.parquet')
+        assert os.path.exists(oof_p), f'Missing {oof_p} for commit replay check'
+        oof_df = pd.read_parquet(oof_p)
+        oof_df['id'] = oof_df['id'].astype(str)
+        f0 = oof_df[oof_df['fold'] == 0].copy()
+        tr_map = dict(zip(train.id.astype(str), train.text.fillna('').astype(str)))
+        f0 = f0[f0['id'].isin(tr_map)].iloc[:24]
+        assert len(f0) >= 8, f'Too few Fold-0 probe rows: {len(f0)}'
+        probe_texts = [tr_map[i] for i in f0['id']]
+        probe_want = f0[[f'{ATLAS_VARIANT}__{c}' for c in CLASSES]].to_numpy(dtype=np.float64)
+
+    if 'torch' in globals() and torch.cuda.is_available():
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    in_npz = ATLAS_WORK / 'atlas_in.npz'
+    np.savez(
+        in_npz,
+        texts=np.asarray(sel_texts, dtype=np.str_),
+        cand=cand.astype(np.int64),
+        labels=np.asarray(list(CLASSES), dtype=np.str_),
+        probe_texts=np.asarray(probe_texts, dtype=np.str_),
+    )
+
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if n_gpus >= 2:
+        specs = [(0, '0,1,2'), (1, '3,4')]
+    else:
+        specs = [(0 if n_gpus == 1 else -1, '0,1,2,3,4')]
+
+    env = dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', TOKENIZERS_PARALLELISM='false')
+    procs = []
+    out_files = []
+    for gpu, flist in specs:
+        out_p = ATLAS_WORK / f'atlas_out_g{gpu}.npz'
+        if out_p.exists():
+            out_p.unlink()
+        cmd = [
+            sys.executable, '-u', str(ATLAS_WORK / 'atlas_worker.py'),
+            '--base', base_dir,
+            '--ckpt-dir', ckpt_dir,
+            '--in-npz', str(in_npz),
+            '--out-npz', str(out_p),
+            '--folds', flist,
+            '--gpu', str(gpu),
+            '--bs', str(int(meta['cfg'].get('eval_bs', 16))),
+            '--max-len', str(int(meta['cfg'].get('max_len', 384))),
+            '--variant', ATLAS_VARIANT,
+        ]
+        p = subprocess.Popen(cmd, env=env, start_new_session=True)
+        procs.append((gpu, flist, p, out_p))
+        out_files.append(out_p)
+
+    def _stop_all():
+        for _, _, p, _ in procs:
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except Exception:
+                    pass
+        for _, _, p, _ in procs:
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=15)
+                except Exception:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except Exception:
+                        pass
+                    p.wait()
+
+    codes = {}
+    try:
+        for gpu, flist, p, _ in procs:
+            rem = max(30.0, deadline - time.time())
+            codes[gpu] = p.wait(timeout=rem)
+    except subprocess.TimeoutExpired:
+        _stop_all()
+        print('ATLAS stage hit deadline reserve; merging completed folds', flush=True)
+    except BaseException:
+        _stop_all()
+        raise
+
+    fold_arrs = []
+    completed_folds = []
+    probe_got = None
+    for out_p in out_files:
+        if not out_p.exists():
+            continue
+        with np.load(out_p, allow_pickle=False) as z:
+            for k in range(5):
+                key = f'fold{k}'
+                if key in z:
+                    arr = z[key].astype(np.float64)
+                    if arr.shape == (n_sel, ATLAS_TOPK) and np.isfinite(arr).all():
+                        fold_arrs.append(arr)
+                        completed_folds.append(k)
+            if 'probe_fold0' in z:
+                probe_got = z['probe_fold0'].astype(np.float64)
+
+    assert fold_arrs, f'ATLAS stage finished no valid folds (codes={codes})'
+    if not RERUN:
+        assert sorted(completed_folds) == [0, 1, 2, 3, 4], f'Incomplete commit ATLAS folds: {completed_folds}'
+        if probe_want is not None:
+            assert probe_got is not None and probe_got.shape == probe_want.shape
+            g_c = probe_got - probe_got.mean(axis=1, keepdims=True)
+            w_c = probe_want - probe_want.mean(axis=1, keepdims=True)
+            gap = np.abs(g_c - w_c)
+            same_top = float((g_c.argmax(1) == w_c.argmax(1)).mean())
+            mean_gap, max_gap = float(gap.mean()), float(gap.max())
+            ok = max_gap < 0.05 and same_top >= 0.90
+            info = {
+                'status': 'OK' if ok else 'MISMATCH',
+                'rows': int(len(probe_want)),
+                'same_top': round(same_top, 4),
+                'mean_gap': round(mean_gap, 4),
+                'max_gap': round(max_gap, 4),
+                'variant': ATLAS_VARIANT,
+            }
+            if 'replay_save' in globals():
+                replay_save('atlas_4b_fold0', info)
+            print(f'REPLAY {info["status"]} atlas_4b_fold0: {info}', flush=True)
+            assert ok, f'ATLAS Fold-0 probe check failed: {info}'
+
+    ll_mean = np.mean(fold_arrs, axis=0)
+    sub = ATLAS_ALPHA * (ll_mean - ll_mean.mean(axis=1, keepdims=True))
+    out = logp.copy()
+    out[sel[:, None], cand] += ATLAS_W * sub
+    print(
+        f'ATLAS stage: {len(completed_folds)}/5 folds ({ATLAS_VARIANT}) scored {n_sel}x{ATLAS_TOPK} '
+        f'in {time.time() - t0:.0f}s (codes={codes})',
+        flush=True,
+    )
+    return log_softmax(out)
+
+
+try:
+    logp_atlas = atlas_stage(logp)
+except Exception as e:
+    if not RERUN:
+        raise
+    logp_atlas = None
+    print(f'ATLAS stage failed; blend continues without it: {e!r}', flush=True)
+gc.collect()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
+if logp_atlas is not None:
+    before = submission.model.to_numpy()
+    logp = logp_atlas
+    submission = write_submission(logp)
+    print(
+        f'the ATLAS-4B reranker changed {(submission.model.to_numpy() != before).sum()} predictions',
+        flush=True,
+    )
+"""
+
+
+def atlas_cells(atlas_cfg: dict) -> list:
+    """Budgeted 2-GPU 5-fold ATLAS-4B candidate reranker stage, before glm_stage."""
+    md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
+    return [
+        md(
+            "## ATLAS-4B 5-fold candidate reranker (copied from `name_that_llm/atlas.py`)\n\n"
+            f"Scores the bottom {atlas_cfg['cover']:.0%} of test passages by base `max(p)` across "
+            f"their top-{atlas_cfg['topk']} candidates using 5-fold `Qwen3-4B-Base` ATLAS-4B "
+            f"(`{atlas_cfg['variant']}`, `alpha={atlas_cfg['alpha']}`, `w={atlas_cfg['weight']}`) "
+            "on both T4 GPUs in parallel before `glm_stage`."
+        ),
+        code(
+            f"ATLAS_KERNEL = {ATLAS_KERNEL!r}\n"
+            + ATLAS_SETUP_CODE.format(**atlas_cfg).strip()
+            + "\n"
+        ),
+        code("%%writefile /kaggle/temp/atlas/atlas.py\n" + module_body(atlas)),
+        code(
+            "%%writefile /kaggle/temp/atlas/atlas_worker.py\n" + ATLAS_WORKER_SOURCE.strip() + "\n"
+        ),
+        code(ATLAS_STAGE_CODE.strip() + "\n"),
+    ]
+
+
 def build(
     lora_weights: dict[str, float] | None = None,
     t_svm: float = 1.0,
@@ -1177,6 +1650,10 @@ def build(
     svm_check: bool = False,
     late_lora: dict[str, dict] | None = None,
     drop_after_ruling: bool = False,
+    pool_clean: bool = False,
+    lora_soup: bool = False,
+    lora_pipeline: bool = False,
+    atlas_cfg: dict | None = None,
 ) -> nbf.NotebookNode:
     """The submission notebook; ``lora_weights`` ({checkpoint folder: weight}) adds LoRA members,
     ``lora_temps`` ({checkpoint folder: T}) divides each LoRA member's logits by T before
@@ -1302,6 +1779,7 @@ def build(
             "C, STYLE_WEIGHT = 0.5, 0.2\n"
             f"BALANCE_TEMPERATURE, BALANCE_STRENGTH = 1.0, {balance}\n"
             f"USE_LORA, LORA_WEIGHTS, LORA_TEMPS = {use_lora}, {lora_weights!r}, {lora_temps!r}\n"
+            f"LORA_SOUP, LORA_PIPELINE = {lora_soup}, {lora_pipeline}\n"
             f"LORA_CENT_WEIGHTS, LORA_CENT_TEMPS = {lora_cent_weights!r}, {lora_cent_temps!r}\n"
             f"MBERT_WEIGHT = {float((modernbert_cfg or {}).get('weight', 0.0))}\n"
             f"MBERT_TEMP = {float((modernbert_cfg or {}).get('temp', 1.0797))}\n"
@@ -1324,10 +1802,16 @@ def build(
         code(
             "import pyarrow.parquet as pq\n\n"
             "POOL_ROWS = pq.ParquetFile(POOL).metadata.num_rows\n"
-            "train = pd.read_csv(f'{COMP}/train.csv')\n"
-            "test = pd.read_csv(f'{COMP}/test.csv')\n"
-            + (POOL_READ_AFTER_RULING_CODE if drop_after_ruling else POOL_READ_CODE)
-            + POOL_DRAW_CODE
+            "train = pd.read_csv(f'{COMP}/train.csv', dtype={'id': str})\n"
+            "test = pd.read_csv(f'{COMP}/test.csv', dtype={'id': str})\n"
+            + (
+                POOL_READ_CLEAN_CODE + POOL_HASH_DRAW_CODE
+                if pool_clean
+                else (
+                    (POOL_READ_AFTER_RULING_CODE if drop_after_ruling else POOL_READ_CODE)
+                    + POOL_DRAW_CODE
+                )
+            )
             + "\nLABELS = sorted(train.model.unique())\n"
             "assert len(LABELS) == 18 and set(pool_sample.model) <= set(LABELS)\n"
             "print(f'train {len(train)}, pool {POOL_ROWS} rows, sample {len(pool_sample)}, test {len(test)}')"
@@ -1408,9 +1892,10 @@ def build(
                 "    # a trunk too large for one GPU (Qwen3-14B / Llama-3.1-8B 32L) is split over both\n"
                 "    device2 = torch.device('cuda:1') if torch.cuda.device_count() > 1 else None\n"
                 "    trunk = load_trunk(base, cfg['keep'], amp, device, device2=device2)\n"
-                "    lora_model = LoRAClassifier(trunk, cfg['layers'], len(CLASSES), cfg['r'], "
-                "cfg['alpha'], 0.0, ckpt=False)\n"
+                "    pooling = cfg.get('pooling', 'mean')\n"
+                "    _pred_fn = predict_logits_pipelined if LORA_PIPELINE else predict_logits\n"
                 "    use_cent = name in LORA_CENT_WEIGHTS\n"
+                "    use_soup = LORA_SOUP and not use_cent and len(LORA_ADAPTERS[name]) > 1\n"
                 "    if use_cent:\n"
                 "        from safetensors.torch import load_file as _load_st\n"
                 "    logps, cents = [], []\n"
@@ -1425,32 +1910,66 @@ def build(
                 + ""
                 "    t_lora = LORA_TEMPS.get(name, 1.0)\n"
                 "    eval_bs = int(cfg.get('eval_bs', 16))\n"
-                "    for adapter in LORA_ADAPTERS[name]:\n"
-                "        assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)\n"
-                "        load_checkpoint(lora_model, adapter)\n"
-                "        if use_cent:\n"
-                "            z, feats = predict_features(lora_model, tok, test.text, bs=eval_bs, "
-                "max_len=cfg['max_len'], amp_dtype=amp)\n"
-                "            st = _load_st(f'{adapter}/centered_head.safetensors')\n"
-                "            c_raw = (feats.astype(np.float32) @ st['weight'].float().numpy().T).astype(np.float32)\n"
-                "            c_bias = st['bias'].float().numpy().astype(np.float32)\n"
-                "            assert np.isfinite(c_raw).all() and np.isfinite(c_bias).all(), "
-                "f'{adapter}: non-finite centered head'\n"
-                "            cents.append((c_raw, c_bias))\n"
-                "            del feats\n"
-                "        else:\n"
-                "            z = predict_logits(lora_model, tok, test.text, bs=eval_bs, "
-                "max_len=cfg['max_len'], amp_dtype=amp)\n"
-                "        assert np.isfinite(z).all(), f'{adapter}: non-finite LoRA logits'\n"
-                "        logps.append(log_softmax(z / t_lora))\n"
+                "    if use_soup:\n"
+                "        for adapter in LORA_ADAPTERS[name]:\n"
+                "            assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)\n"
                 + (
-                    "        fold = re.search(r'fold(\\d+)$', adapter)  # the full fit has no held-out rows\n"
-                    "        if fold and int(fold.group(1)) in probes:\n"
-                    "            k = int(fold.group(1))\n"
-                    "            texts, want, lab = probes[k]\n"
-                    "            got = predict_logits(lora_model, tok, texts, bs=eval_bs, "
+                    "        if probes:\n"
+                    "            lora_model = LoRAClassifier(trunk, cfg['layers'], len(CLASSES), "
+                    "cfg['r'], cfg['alpha'], 0.0, ckpt=False, pooling=pooling)\n"
+                    "            for adapter in LORA_ADAPTERS[name]:\n"
+                    "                fold = re.search(r'fold(\\d+)$', adapter)\n"
+                    "                if fold and int(fold.group(1)) in probes:\n"
+                    "                    load_checkpoint(lora_model, adapter)\n"
+                    "                    k = int(fold.group(1))\n"
+                    "                    texts, want, lab = probes[k]\n"
+                    "                    got = _pred_fn(lora_model, tok, texts, bs=eval_bs, "
                     "max_len=cfg['max_len'], amp_dtype=amp)\n"
-                    "            pairs.append((k, got, want, lab))\n"
+                    "                    pairs.append((k, got, want, lab))\n"
+                    "            del lora_model\n"
+                    "            unwrap_lora(trunk)\n"
+                    "            gc.collect()\n"
+                    if use_replay
+                    else ""
+                )
+                + ""
+                "        lora_model = merge_souped_checkpoints(trunk, LORA_ADAPTERS[name], "
+                "cfg['layers'], len(CLASSES), cfg['r'], cfg['alpha'], pooling=pooling)\n"
+                "        z = _pred_fn(lora_model, tok, test.text, bs=eval_bs, "
+                "max_len=cfg['max_len'], amp_dtype=amp)\n"
+                "        assert np.isfinite(z).all(), f'{name}: non-finite souped LoRA logits'\n"
+                "        logps.append(log_softmax(z / t_lora))\n"
+                "        print(f'{name}: merged soup of {len(LORA_ADAPTERS[name])} adapters "
+                "(pipeline={LORA_PIPELINE})')\n"
+                "    else:\n"
+                "        lora_model = LoRAClassifier(trunk, cfg['layers'], len(CLASSES), "
+                "cfg['r'], cfg['alpha'], 0.0, ckpt=False, pooling=pooling)\n"
+                "        for adapter in LORA_ADAPTERS[name]:\n"
+                "            assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)\n"
+                "            load_checkpoint(lora_model, adapter)\n"
+                "            if use_cent:\n"
+                "                z, feats = predict_features(lora_model, tok, test.text, bs=eval_bs, "
+                "max_len=cfg['max_len'], amp_dtype=amp)\n"
+                "                st = _load_st(f'{adapter}/centered_head.safetensors')\n"
+                "                c_raw = (feats.astype(np.float32) @ st['weight'].float().numpy().T).astype(np.float32)\n"
+                "                c_bias = st['bias'].float().numpy().astype(np.float32)\n"
+                "                assert np.isfinite(c_raw).all() and np.isfinite(c_bias).all(), "
+                "f'{adapter}: non-finite centered head'\n"
+                "                cents.append((c_raw, c_bias))\n"
+                "                del feats\n"
+                "            else:\n"
+                "                z = _pred_fn(lora_model, tok, test.text, bs=eval_bs, "
+                "max_len=cfg['max_len'], amp_dtype=amp)\n"
+                "            assert np.isfinite(z).all(), f'{adapter}: non-finite LoRA logits'\n"
+                "            logps.append(log_softmax(z / t_lora))\n"
+                + (
+                    "            fold = re.search(r'fold(\\d+)$', adapter)  # the full fit has no held-out rows\n"
+                    "            if fold and int(fold.group(1)) in probes:\n"
+                    "                k = int(fold.group(1))\n"
+                    "                texts, want, lab = probes[k]\n"
+                    "                got = _pred_fn(lora_model, tok, texts, bs=eval_bs, "
+                    "max_len=cfg['max_len'], amp_dtype=amp)\n"
+                    "                pairs.append((k, got, want, lab))\n"
                     if use_replay
                     else ""
                 )
@@ -1521,6 +2040,7 @@ def build(
             *glm_part[:-1],
             *(native_cells(groups) if groups and experts(groups) else []),
             *(late_lora_cells(late_lora) if late_lora else []),
+            *(atlas_cells(atlas_cfg) if atlas_cfg else []),
             glm_part[-1],
         ]
         return nbf.v4.new_notebook(
@@ -1640,7 +2160,12 @@ def main(
         help=f"GLM likelihood head mode: {', '.join(glm_member.GLM_MODES)}.",
     ),
     glm_w18: float = typer.Option(
-        0.4, help="Weight of the 18-class LR component when --glm-mode hybrid or hybrid_rbf_svc."
+        0.4,
+        help="Weight of the 18-class LR component when --glm-mode is a hybrid mode.",
+    ),
+    glm_llr_cap: float = typer.Option(
+        0.0,
+        help="Optional soft tanh LLR cap in glm_log_delta (0: uncapped).",
     ),
     glm_prefix: str = typer.Option(
         "max", help=f"Prompt prefix of the GLM models: {' or '.join(GLM_FEATURE_SETS)}."
@@ -1711,6 +2236,31 @@ def main(
         help="Leave out of the SVM's Open Pool sample every text that a row made through Kaggle's "
         "Benchmarks proxy after staff's ruling holds (SPECS.md 2.3). Pass it for new submissions.",
     ),
+    pool_clean: bool = typer.Option(
+        False,
+        help="Harden SVM Open Pool draw: drop proxy/near-train/zero-audited rows and use "
+        "hash-keyed Efraimidis-Spirakis sampling invariant to adds/drops.",
+    ),
+    lora_soup: bool = typer.Option(
+        False,
+        help="Merge each multi-adapter LoRA member's checkpoints into its base trunk before "
+        "scoring once (5.7x-6.1x faster on T4s, exact delta folding).",
+    ),
+    lora_pipeline: bool = typer.Option(
+        False,
+        help="Use 2-GPU ping-pong pipelining (predict_logits_pipelined) for split-trunk LoRA inference.",
+    ),
+    atlas_w: float = typer.Option(0.0, help="Weight of 5-fold ATLAS-4B reranker (0: disabled)."),
+    atlas_alpha: float = typer.Option(41.96, help="Temperature multiplier on ATLAS-4B LL."),
+    atlas_cover: float = typer.Option(
+        0.40, help="Bottom share of test passages by base max(p) scored by ATLAS-4B."
+    ),
+    atlas_topk: int = typer.Option(
+        4, help="Top-k candidate classes per passage scored by ATLAS-4B."
+    ),
+    atlas_variant: str = typer.Option(
+        "clipped_ll", help="ATLAS-4B score variant: clipped_ll, mean_ll, or sum_ll."
+    ),
     push_dir: Path = PUSH_DIR_OPT,
 ):
     weights = {k: float(w) for k, w in (s.split("=", 1) for s in lora)}
@@ -1737,6 +2287,7 @@ def main(
             "C18": glm_c18,
             "mode": glm_mode,
             "w18": glm_w18,
+            "llr_cap": float(glm_llr_cap) if glm_llr_cap > 0 else None,
             "prefix": glm_prefix,
             "features": glm_features,
         }
@@ -1763,6 +2314,20 @@ def main(
         else None
     )
     docsvc_cfg = {"weight": docsvc_w, "alpha": docsvc_alpha} if docsvc_w > 0 else None
+    atlas_cfg = (
+        {
+            "weight": atlas_w,
+            "alpha": atlas_alpha,
+            "cover": atlas_cover,
+            "topk": atlas_topk,
+            "variant": atlas_variant,
+        }
+        if atlas_w > 0
+        else None
+    )
+    if atlas_cfg:
+        assert glm, "ATLAS-4B stage is wired onto the GLM notebook"
+        assert atlas_variant in ("clipped_ll", "mean_ll", "sum_ll"), atlas_variant
     nb = build(
         weights,
         t_svm,
@@ -1779,13 +2344,18 @@ def main(
         svm_check=svm_check,
         late_lora=late,
         drop_after_ruling=drop_after_ruling,
+        pool_clean=pool_clean,
+        lora_soup=lora_soup,
+        lora_pipeline=lora_pipeline,
+        atlas_cfg=atlas_cfg,
     )
     nbf.write(nb, path)
     print(
         f"wrote {path} (lora={weights}, lora_temps={temps}, lora_cent={cent_weights}, "
         f"lora_cent_temps={cent_temps}, t_svm={t_svm}, w_svm={w_svm}, "
-        f"modernbert={mbert_cfg}, docsvc={docsvc_cfg}, glm={glm}, groups={group_steps}, balance={balance}, "
-        f"late_lora={late}, drop_after_ruling={drop_after_ruling})"
+        f"modernbert={mbert_cfg}, docsvc={docsvc_cfg}, atlas={atlas_cfg}, glm={glm}, groups={group_steps}, balance={balance}, "
+        f"late_lora={late}, drop_after_ruling={drop_after_ruling}, pool_clean={pool_clean}, "
+        f"lora_soup={lora_soup}, lora_pipeline={lora_pipeline})"
     )
     if push_dir is not None:
         meta_path = push_dir / "kernel-metadata.json"
@@ -1801,6 +2371,13 @@ def main(
             )
             meta["model_sources"] = list(
                 dict.fromkeys([*meta.get("model_sources", []), MODERNBERT_MODEL])
+            )
+        if atlas_cfg:
+            meta["kernel_sources"] = list(
+                dict.fromkeys([*meta.get("kernel_sources", []), ATLAS_KERNEL])
+            )
+            meta["model_sources"] = list(
+                dict.fromkeys([*meta.get("model_sources", []), ATLAS_MODEL])
             )
         if "lora_out_llama8b_full32" in weights or "lora_out_llama8b_full32" in cent_weights:
             meta["kernel_sources"] = list(
