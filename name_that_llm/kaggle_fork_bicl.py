@@ -126,12 +126,8 @@ V28_EDITS = [
 FLASH_CELL = "print('Gemini Flash changes'"
 
 
-@app.command()
-def main(
-    practice: bool = typer.Option(False, help="The timing kernel on train passages."),
-) -> None:
-    name, push, slug, title = TARGETS[practice]
-    path, push_dir = PROJ_ROOT / "notebooks" / name, INTERIM_DATA_DIR / push
+def build_notebook(practice: bool) -> nbf.NotebookNode:
+    """lightningv08's notebook with every V27b, V27c and V28 edit; no cell outputs."""
     source = SOURCE_DIR / f"{SLUG}.ipynb"
     digest = fork.sha256(source)
     if digest != SOURCE_SHA:
@@ -146,12 +142,16 @@ def main(
     fork.apply_edits(nb.cells, V28_EDITS)
     flash = fork.find_cell(nb.cells, FLASH_CELL)
     nb.cells.insert(flash + 1, nbf.v4.new_code_cell('LEDGER.mark("flash")'))
-    warning = "**PRACTICE TIMING RUN: never submit this notebook.**\n\n" if practice else ""
-    nb.cells.insert(0, nbf.v4.new_markdown_cell(warning + CREDITS))
     nb.metadata.pop("widgets", None)
-    for i, cell in enumerate(nb.cells):
-        cell["id"] = f"v28-{i:03d}"  # fixed ids, so that a rebuild gives the same file
+    return nb
 
+
+def write_kernel(nb, target: tuple[str, str, str, str], extra_datasets=(), prefix="v28") -> None:
+    """Write the notebook, its push directory and a private, offline, T4 kernel-metadata.json."""
+    name, push, slug, title = target
+    path, push_dir = PROJ_ROOT / "notebooks" / name, INTERIM_DATA_DIR / push
+    for i, cell in enumerate(nb.cells):
+        cell["id"] = f"{prefix}-{i:03d}"  # fixed ids, so that a rebuild gives the same file
     push_dir.mkdir(parents=True, exist_ok=True)
     nbf.write(nb, path)
     nbf.write(nb, push_dir / path.name)
@@ -172,8 +172,19 @@ def main(
         "machine_shape": src.get("machine_shape", "NvidiaTeslaT4"),
         **{key: src[key] for key in keep},
     }
+    meta["dataset_sources"] = [*meta["dataset_sources"], *extra_datasets]
     (push_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"wrote {path} and {push_dir} ({len(nb.cells)} cells)")
+
+
+@app.command()
+def main(
+    practice: bool = typer.Option(False, help="The timing kernel on train passages."),
+) -> None:
+    nb = build_notebook(practice)
+    warning = "**PRACTICE TIMING RUN: never submit this notebook.**\n\n" if practice else ""
+    nb.cells.insert(0, nbf.v4.new_markdown_cell(warning + CREDITS))
+    write_kernel(nb, TARGETS[practice])
 
 
 if __name__ == "__main__":
