@@ -1,0 +1,2 @@
+Notice shown to user on 2026-12-08T22:19:21-05:00:
+Please review the arXiv API Terms of Use at https://info.arxiv.org/help/api/index.html and always check the individual license of any paper retrieved via arXiv for usage or redistribution restrictions.
