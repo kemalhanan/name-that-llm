@@ -1,0 +1,52 @@
+{
+  "schema": "ntl-v27-blend-params/1",
+  "source": "ws12 example: V25's exact blend (0.712 public) in the --blend-params format",
+  "params": {
+    "t_svm": 3.5298,
+    "w_svm": 0.1176,
+    "lora": {
+      "lora_out_14b_full": 0.3275
+    },
+    "lora_temp": {
+      "lora_out_14b_full": 1.6615,
+      "lora_out_gemma4_12b_step4": 1.7678
+    },
+    "late_lora": {
+      "lora_out_gemma4_12b_step4": {
+        "share": 0.16375,
+        "source": "lora_out_14b_full"
+      }
+    },
+    "pool_clean": true,
+    "lora_soup": true,
+    "lora_pipeline": true,
+    "modernbert_w": 0.14,
+    "modernbert_temp": 1.0797,
+    "modernbert_dir": "modernbert_out",
+    "groups": true,
+    "group_embed": false,
+    "centre_f": 0.0,
+    "assign": false,
+    "native_w": 0.4203,
+    "native_temp": 1.0259,
+    "wemm_w": 0.2254,
+    "wemm_temp": 1.0411,
+    "atlas_w": 0.25,
+    "atlas_alpha": 41.96,
+    "atlas_cover": 0.4,
+    "atlas_topk": 4,
+    "atlas_variant": "clipped_ll",
+    "glm_cover": 0.3,
+    "glm_weight": 1.25,
+    "glm_c": 1.0,
+    "glm_c18": 0.02,
+    "glm_mode": "hybrid_rbf_svc",
+    "glm_w18": 0.35,
+    "glm_llr_cap": 2.0,
+    "glm_prefix": "user-turn",
+    "glm_features": "pb115",
+    "balance": 0.0,
+    "replay_rows": 24,
+    "svm_check": true
+  }
+}

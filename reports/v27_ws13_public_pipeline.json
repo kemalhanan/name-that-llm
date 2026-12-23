@@ -1,0 +1,589 @@
+{
+ "workstream": "ws13",
+ "date": "2026-12-19",
+ "scope": "Map of four public 0.752-0.754 notebooks (read as data, never executed) and routes to >0.720 for V27",
+ "notebooks": {
+  "kozykappa/lb-0-754-ntl-qwen3-8-27b-nf4-weight-2-20": {
+   "claimed_public": 0.754,
+   "parent": "paysis/ntl-743-pub27lp20 (0.752, r27 w=2.0)",
+   "change": "r27 log-prob weight 2.0 -> 2.2",
+   "code_cells": 51
+  },
+  "sanpier/0-752-qwen3-8-27b-reader-at-weight-3-0": {
+   "claimed_public": 0.752,
+   "parent": "paysis/ntl-743-pub27lp20",
+   "change": "r27 weight 2.0 -> 3.0; the only code difference from kozykappa is that one number",
+   "diff_vs_kozykappa": {
+    "hunks": 1,
+    "lines_removed": 1,
+    "lines_added": 1
+   }
+  },
+  "ozertuu/0-754-dual-svc-residual-refinement-apex": {
+   "claimed_public": 0.754,
+   "parent": "kozykappa V1 (verbatim)",
+   "change": "none in scoring code: adds an HTML header and a FAST_COMMIT-only plotting cell; 'Dual-SVC residual' names components already in the base (svc4 prefit core + lumibee Residual)",
+   "diff_vs_kozykappa": {
+    "hunks": 1,
+    "lines_removed": 0,
+    "lines_added": 109
+   }
+  },
+  "aikhmelnytskyy/0-754-beauty-r27w22-tiebreak-lora24-cl5-nohouse": {
+   "claimed_public": 0.754,
+   "parent": "prvsiyan beauty-in-residual-voices = lightningv08 V65 + r27 w=2.2 + ATLAS 0.44 (runtime patch)",
+   "change": "one 8.75 h stage deadline (Kimi/ATLAS timeouts), ATLAS review cap 1% -> 2%, Sinkhorn kept at 0.30, HOUSE_ZERO off, and a late sibling tie-break by its own LoRA24 (OLMo-2-7B .4, Gemma-3-4B .4, Llama-3.2-3B .2; 5-fold OOF 0.604/0.604/0.593) + cl5 (Llama-3.2-3B, OLMo-2-1B, SmolLM2-1.7B, Qwen3-4B; 4-model OOF 0.6386) mixed 0.3/0.7, applied only where stack top-2 gap < 0.2 and its prob of the stack's 2nd class >= 0.69, siblings (claude/gpt/gemini) only, never GLM or rows changed by Kimi/CLM/ATLAS",
+   "extra_inputs": [
+    "aikhmelnytskyy/name-that-llm-merged-part-01",
+    "aikhmelnytskyy/name-that-llm-merged-part-02",
+    "tbn12321/ntl-stack-oof (labs only)"
+   ],
+   "diff_vs_kozykappa": {
+    "hunks": 40,
+    "lines_removed": 25,
+    "lines_added": 1027
+   }
+  }
+ },
+ "lineage_public_lb": [
+  [
+   "lightningv08 V57",
+   "GPT-5.6 contrast head, stricter Flash check",
+   0.729
+  ],
+  [
+   "lightningv08 V59",
+   "adaptive prompt groups from 8, GPT consensus, ATLAS 0.40",
+   0.737
+  ],
+  [
+   "lightningv08 V61",
+   "ATLAS 0.30 within families",
+   0.736
+  ],
+  [
+   "banany338 V4",
+   "exact+approx prompt posterior mixed from 6",
+   0.738
+  ],
+  [
+   "kozykappa V48",
+   "reduced Claude vote near boundary",
+   0.736
+  ],
+  [
+   "kozykappa V49",
+   "robust Gemini calibration + reduced Claude vote",
+   0.738
+  ],
+  [
+   "kozykappa V51",
+   "prompt-matched comparisons in both families",
+   0.741
+  ],
+  [
+   "lightningv08 V65",
+   "Qwen3.8-27B GSQ3 + Kimi margin handoff + paired ATLAS",
+   0.743
+  ],
+  [
+   "dennis6886 V42",
+   "paired ATLAS weight 0.44",
+   0.744
+  ],
+  [
+   "paysis ntl-743-pub27lp20",
+   "+ nischaydnk/tbn12321 e162 Qwen3.8-27B NF4 reader at log weight 2.0, GSQ share 0",
+   0.752
+  ],
+  [
+   "kozykappa V1 (this map)",
+   "r27 weight 2.2",
+   0.754
+  ],
+  [
+   "sanpier",
+   "r27 weight 3.0",
+   0.752
+  ],
+  [
+   "ozertuu",
+   "verbatim kozykappa",
+   0.754
+  ],
+  [
+   "aikhmelnytskyy",
+   "kozykappa-equivalent + LoRA24/cl5 sibling tie-break + deadlines",
+   0.754
+  ]
+ ],
+ "base_blend": {
+  "rule": "sum of per-member weighted log-softmax terms, divided by the number of active terms (sk_div=1), softmax; then decide = 0.70*log P + 0.30*log Sinkhorn(P) toward 0.65*predicted mix + 0.35*train prior; then CHEN Han Q8 at share 0.40 in log space per fold (each fold re-decided with the Sinkhorn mix, probs averaged over 5 folds)",
+  "prompt_groups": "Qwen3-Embedding-8B (CHEN Han assets) cosine groups, capped average-link, sim 0.70, cap 18 (fallback TF-IDF thr 0.15)",
+  "members": [
+   {
+    "name": "svc4",
+    "kind": "prefit LinearSVC (ntl666 prefit core, 190,588 pool rows, lightningv08 cache)",
+    "weight": 12.0,
+    "scale": "log_softmax of raw SVC scores",
+    "train": "pool v13",
+    "oof_public": false
+   },
+   {
+    "name": "tfidf",
+    "kind": "prefit TF-IDF linear (same cache)",
+    "weight": 0.25,
+    "oof_public": false
+   },
+   {
+    "name": "distort",
+    "kind": "prefit distorted-text view (same cache)",
+    "weight": 0.1,
+    "oof_public": false
+   },
+   {
+    "name": "q14v5",
+    "kind": "Qwen3-14B-Base 27 layers, L24 multi-depth LoRA head, 5 folds + full (dhruvtibarewal v5)",
+    "weight": 3.0,
+    "twin_centred": 0.35,
+    "gauss_prompt_head": 0.7,
+    "max_len": 384,
+    "oof_public": "yes: kaushikkaushik/ntl-honest-oof-l24-readers (have it: data/external/honest_readers)"
+   },
+   {
+    "name": "q8v5",
+    "kind": "Qwen3-8B-Base L24 LoRA, 5 folds + full (dhruvtibarewal)",
+    "weight": 2.0,
+    "twin_centred": 0.35,
+    "gauss_prompt_head": 0.44,
+    "oof_public": "yes (have it)"
+   },
+   {
+    "name": "ll8v5",
+    "kind": "Llama-3.1-8B L24 LoRA, 5 folds + full (dhruvtibarewal)",
+    "weight": 1.0,
+    "twin_centred": 0.35,
+    "oof_public": "yes (have it)"
+   },
+   {
+    "name": "n14b_clean",
+    "kind": "Qwen3-14B-Base, adapters nuridudak q14-lora-v4 (0.72) + nishantdahal lora_qwen3_14b (0.28)",
+    "weight": 2.5,
+    "twin_centred": 0.35,
+    "oof_public": false
+   },
+   {
+    "name": "q25_14",
+    "kind": "Qwen2.5-14B LoRA (nishantdahal handwriting-blend; vnton37nguyn in-style recipe)",
+    "weight": 1.0,
+    "twin_centred": 0.35,
+    "oof_public": false
+   },
+   {
+    "name": "r27",
+    "kind": "Qwen3.8-27B NF4 (nischaydnk shards) + e162 SEQ_CLS LoRA (nischaydnk/tbn12321), last-token head, 512 tokens, bs 4, layers 0-29 cuda:0 / 30-63 cuda:1, transformers 5.14.1 wheels in a subprocess",
+    "weight": 2.2,
+    "time_limit_h": 1.15,
+    "unscored_rows": "zero logits (uniform)",
+    "oof_public": false,
+    "note": "single adapter; training rows unknown; takasuh168 publishes separate 5-fold 27B adapters (fold*_e3) without OOF"
+   },
+   {
+    "name": "deb",
+    "kind": "DeBERTa-v3-large encoder + linear head (nishantdahal handwriting-blend; Lucas Boesen extraction)",
+    "weight": 1.0,
+    "oof_public": false
+   },
+   {
+    "name": "gsq3_27b",
+    "kind": "lightningv08 Qwen3.8-27B GSQ3 reader",
+    "weight": 0.0,
+    "note": "share 3.25% in V65, set to 0 once r27 was added"
+   },
+   {
+    "name": "native_q8",
+    "kind": "CHEN Han 5-fold multi-depth Qwen3-Embedding-8B (same asset as our V25)",
+    "share": 0.4,
+    "centred_by_groups": true,
+    "oof_public": "yes (we have CHEN Han's OOF)"
+   }
+  ]
+ },
+ "post_stages_in_order": [
+  {
+   "stage": "GLM pair (V1)",
+   "what": "GLM-5.3 INT4 streamed PyTorch reader (rameshln store, siddhantrajhans glm_reader) + GLM-5.3-Flash IQ3_XXS via ntl-segrun (jinghengwu segs, estopadilla binary); user-turn prefix; lumibee PB-115 LR+LightGBM 18-class head + 3-way marginal, hybrid alpha 0.55 (+0.10 ramp at queue end); queue = rows by GLM mass, token-capped 184,000 tokens (max cover 0.40), 512-token cap; abort if > 25% rows change; guarded Fable return (dennis6886)",
+   "runtime_practice_h": 1.22
+  },
+  {
+   "stage": "sibling residual + sibling odds + typography",
+   "what": "lumibee Apex Residual: per-family (claude/gpt/gemini/glm) LR (C=0.03, balanced) on 52 style features, mixed into the family with gate strength 0.10 when the in-family top-2 prob gap < 0.65; ranjeet258 Sibling Odds: 0.55*clip(GLM-stage delta centred within family, +-3) on rows with top-2 gap < 0.8 and same family; typography hard rules: ' \\u2014 ' (spaced em-dash) only claude-opus-4-6/claude-opus-5/glm-5.3/glm-5.3-flash, curly quotes exclude claude-* and glm-*, any em-dash excludes gemini-*; GLM winners protected",
+   "runtime_practice_h": 0.0
+  },
+  {
+   "stage": "Kimi-K3 probe",
+   "what": "Kimi-K3 int3 (andy2709, 94 shards, ~1.19 TB) layer-streamed on both T4s, 104,000 token positions; layer-69 pooled-state probe (siddhantrajhans weights, marumarukun method) at weight 0.10 + Kimi/GLM likelihood contrast (mean/tail LL, top-3) on rows where kimi-k3 is rank<=3 with margin < 2 or top-2 gap < 1; vote restricted to top-2 (+ Kimi challenger); abort if > 25% of read rows or > 8% of all rows change; Kimi margin handed to ATLAS (Kaliden Aiarys)",
+   "runtime_practice_h": 1.04
+  },
+  {
+   "stage": "class-tagged GPT LM",
+   "what": "sanpier (Saner Turhaner) Qwen3-4B-Base + LoRA r16 read under 4 tags 'Model: <class>', 54 tag-difference features, multinomial LR head; adds 0.60*log p to the 4 GPT classes (gpt-5.5, luna, sol, terra; astra excluded) on routed rows; abort if > 25% of rows change",
+   "runtime_practice_h": 0.07
+  },
+  {
+   "stage": "paired ATLAS duel",
+   "what": "Harshita Kumari ATLAS-4B (Qwen3-4B-Base, single adapter, CC BY-SA 4.0) scores top-2 classes; LLR calibrated per ordered pair on the bundle's archived train OOF likelihoods (sqrt(n)*(LL_b-LL_a)); flip if gap - 0.44*vote < 0 with gap < 1.75, clip 8; skip GLM/GPT pairs and Kimi when Kimi applied; kozykappa prompt-matched 3-feature contrast for claude/gemini pairs inside |residual| <= 0.35; review cancelled if > 1% of rows (aikhmelnytskyy 2%)",
+   "runtime_practice_h": 0.02
+  }
+ ],
+ "runtime": {
+  "practice_run_aikhmelnytskyy": "2xT4, 4,000 passages (2,699 train + 1,301 one-sentence-dropped copies): base ensemble ends 4.39 h; GLM 5.61 h (151 changed); sibling 5.61 h (24); Kimi 6.65 h (34); CLM 6.72 h (38); ATLAS 6.74 h (25); 121 min before its 8.75 h deadline; then its own tie-break <= 30 min",
+  "constants": {
+   "r27_time_limit_h": 1.15,
+   "glm_cost_model_s": {
+    "fixed_flash": 638.4,
+    "per_row_flash": 0.01172,
+    "fixed_glm53": 1325.7,
+    "per_row_glm53": 0.019489
+   },
+   "glm_token_limit": 184000,
+   "kimi_positions": 104000,
+   "aik_comments": "LoRA24 Llama-3.2-3B ~10 min, OLMo-2-7B ~30 min, cl5 ~14 min on the test"
+  },
+  "our_v25_ws07": "pre-GLM 190/230/258 min (low/mid/high), GLM reserve 176 min, planned headroom 144/104/75 min"
+ },
+ "inputs": {
+  "total_mounted_GB": 2185.23,
+  "kimi_k3_int3_GB": 1188.64,
+  "glm53_int4_store_GB": 433.83,
+  "glm_iq3xxs_segments_GB": 395.7,
+  "per_input": {
+   "datasets/dhruvtibarewal/nlm-l24-adapters-v5": {
+    "files": 54,
+    "bytes": 2591835972,
+    "GB": 2.59
+   },
+   "datasets/harshitakumari256/ntl-atlas-bundle": {
+    "files": 4,
+    "bytes": 518827851,
+    "GB": 0.52
+   },
+   "datasets/jinghengwu/ntl-flash-iq3xxs-segs": {
+    "files": 6,
+    "bytes": 117614748000,
+    "GB": 117.61
+   },
+   "datasets/jinghengwu/ntl-glm53-iq3xxs-segs-a": {
+    "files": 10,
+    "bytes": 145071845248,
+    "GB": 145.07
+   },
+   "datasets/jinghengwu/ntl-glm53-iq3xxs-segs-b": {
+    "files": 9,
+    "bytes": 133012209216,
+    "GB": 133.01
+   },
+   "datasets/lightningv08/ntl-olmo2-native24-final-inference-assets": {
+    "files": 69,
+    "bytes": 13013321629,
+    "GB": 13.01
+   },
+   "datasets/lumibee/ntl-prefixb-full-115": {
+    "files": 4,
+    "bytes": 2737537,
+    "GB": 0.0
+   },
+   "datasets/nischaydnk/ntl-27b-adapters-pub": {
+    "files": 6,
+    "bytes": 701332038,
+    "note": "e142/e152/e162 adapters; only e162 is used",
+    "GB": 0.7
+   },
+   "datasets/nischaydnk/ntl-27b-nf4-shard1": {
+    "files": 1,
+    "bytes": 3967729345,
+    "GB": 3.97
+   },
+   "datasets/nischaydnk/ntl-27b-nf4-shard2": {
+    "files": 1,
+    "bytes": 3973498935,
+    "GB": 3.97
+   },
+   "datasets/nischaydnk/ntl-27b-nf4-shard3": {
+    "files": 1,
+    "bytes": 3992447327,
+    "GB": 3.99
+   },
+   "datasets/nischaydnk/ntl-27b-nf4-shard4": {
+    "files": 1,
+    "bytes": 3177373561,
+    "GB": 3.18
+   },
+   "datasets/nishantdahal/ntl-handwriting-blend": {
+    "files": 15,
+    "bytes": 1281363560,
+    "GB": 1.28
+   },
+   "datasets/nuridudak/ntl-q14-lora-v4": {
+    "files": 4,
+    "bytes": 179686820,
+    "GB": 0.18
+   },
+   "datasets/sanpier/ntl-classlm-gpt4": {
+    "files": 4,
+    "bytes": 132199627,
+    "GB": 0.13
+   },
+   "datasets/siddhantrajhans/name-that-llm-pipeline-code": {
+    "files": 4,
+    "bytes": 2599221,
+    "GB": 0.0
+   },
+   "datasets/siddhantrajhans/name-that-llm-pipeline-weights": {
+    "files": 1,
+    "bytes": 1208418,
+    "GB": 0.0
+   },
+   "datasets/takasuh168/qwen38-27b-nf4-name-that-llm": {
+    "files": ">=39",
+    "bytes": 17968519712,
+    "note": "used only as the config/tokenizer reference; also holds fold0..4_e3 + fold4_e4 27B adapters, no OOF file",
+    "GB": 17.97
+   },
+   "datasets/tbn12321/ntl-stack-oof": {
+    "files": 2,
+    "bytes": 274455,
+    "note": "stack_oof.npz + README.md; aikhmelnytskyy labs only",
+    "GB": 0.0
+   },
+   "datasets/teddybrown414/glm53-user-prefix-likelihood-ntl-train": {
+    "files": 7,
+    "bytes": 14173057,
+    "GB": 0.01
+   },
+   "models/alexchilton/llama-3-1-8b-base/transformers/default/1": {
+    "files": 13,
+    "bytes": 16069770769,
+    "GB": 16.07
+   },
+   "models/andy2709/kimi-k3-int3-t4/pytorch/int3-t4-p0/1": {
+    "files": 30,
+    "bytes": 161993579105,
+    "GB": 161.99
+   },
+   "models/andy2709/kimi-k3-int3-t4/pytorch/int3-t4-p1/1": {
+    "files": 29,
+    "bytes": 167003579601,
+    "GB": 167.0
+   },
+   "models/andy2709/kimi-k3-int3-t4/pytorch/int3-t4-p2/1": {
+    "files": 29,
+    "bytes": 167003579601,
+    "GB": 167.0
+   },
+   "models/andy2709/kimi-k3-int3-t4/pytorch/int3-t4-p3/1": {
+    "files": 29,
+    "bytes": 166580169727,
+    "GB": 166.58
+   },
+   "models/andy2709/kimi-k3-int3-t4/pytorch/int3-t4-p4/1": {
+    "files": 29,
+    "bytes": 167003579601,
+    "GB": 167.0
+   },
+   "models/andy2709/kimi-k3-int3-t4/pytorch/int3-t4-p5/1": {
+    "files": 29,
+    "bytes": 167003579601,
+    "GB": 167.0
+   },
+   "models/andy2709/kimi-k3-int3-t4/pytorch/int3-t4-p6/1": {
+    "files": 29,
+    "bytes": 167003579601,
+    "GB": 167.0
+   },
+   "models/andy2709/kimi-k3-int3-t4/pytorch/int3-t4-p7/2": {
+    "files": 18,
+    "bytes": 25043995412,
+    "GB": 25.04
+   },
+   "models/qwen-lm/qwen-3-embedding/transformers/8b/1": {
+    "files": 12,
+    "bytes": 15150557397,
+    "GB": 15.15
+   },
+   "models/qwen-lm/qwen-3/transformers/14b-base/1": {
+    "files": 16,
+    "bytes": 29548195881,
+    "GB": 29.55
+   },
+   "models/qwen-lm/qwen-3/transformers/4b-base/1": {
+    "files": 11,
+    "bytes": 8056508540,
+    "GB": 8.06
+   },
+   "models/qwen-lm/qwen-3/transformers/8b-base/1": {
+    "files": 13,
+    "bytes": 16393043378,
+    "GB": 16.39
+   },
+   "models/qwen-lm/qwen2.5/transformers/14b/1": {
+    "files": 18,
+    "bytes": 29551686396,
+    "GB": 29.55
+   },
+   "models/rameshln/ntl-glm53-int4-store/pytorch/int4-g64-p1/1": {
+    "files": 22,
+    "bytes": 63238314652,
+    "GB": 63.24
+   },
+   "models/rameshln/ntl-glm53-int4-store/pytorch/int4-g64-p2/1": {
+    "files": 14,
+    "bytes": 74114306140,
+    "GB": 74.11
+   },
+   "models/rameshln/ntl-glm53-int4-store/pytorch/int4-g64-p3/1": {
+    "files": 14,
+    "bytes": 74133443676,
+    "GB": 74.13
+   },
+   "models/rameshln/ntl-glm53-int4-store/pytorch/int4-g64-p4/1": {
+    "files": 14,
+    "bytes": 74114306140,
+    "GB": 74.11
+   },
+   "models/rameshln/ntl-glm53-int4-store/pytorch/int4-g64-p5/1": {
+    "files": 14,
+    "bytes": 74114306140,
+    "GB": 74.11
+   },
+   "models/rameshln/ntl-glm53-int4-store/pytorch/int4-g64-p6/1": {
+    "files": 14,
+    "bytes": 74114306140,
+    "GB": 74.11
+   },
+   "notebooks/estopadilla/ntl-glm-prefix-ab": {
+    "files": 18,
+    "bytes": 775801470,
+    "GB": 0.78
+   }
+  },
+  "note": "Kaggle mounts these; nothing is downloaded to run a notebook on Kaggle. Sizes are from the notebook's own MOUNT_FILES table and the Kaggle CLI file listing."
+ },
+ "v25_comparison": {
+  "overlap": [
+   "CHEN Han native Q8 (same lightningv08 asset)",
+   "lumibee PB-115 features and GLM 3-way idea",
+   "José Padilla ntl-segrun + user-turn prefix (prvsiyan)",
+   "jinghengwu Flash IQ3 segments",
+   "capped_agglo prompt groups",
+   "Qwen3-14B LoRA family (different adapters)",
+   "4B ATLAS family (theirs Harshita single adapter, ours own 5-fold)",
+   "TF-IDF/style linear SVM family"
+  ],
+  "they_have_we_lack": [
+   "Qwen3.8-27B NF4 e162 reader (+0.008 public on their stack)",
+   "Kimi-K3 int3 probe",
+   "class-tagged GPT LM",
+   "GLM-5.3 INT4 streamed (vs our IQ3) at up to 40% cover with alpha ramp",
+   "soft prompt-group DP posterior (exact+approx, Gaussian heads) and twin centred heads",
+   "Sinkhorn 0.30 toward a train-prior mix",
+   "lumibee Residual, Sibling Odds, typography hard rules",
+   "Harshita paired ATLAS duel with prompt-matched sibling contrast",
+   "L24 readers q14v5/q8v5/ll8v5, n14b_clean, Qwen2.5-14B, DeBERTa-v3-large, 190k-pool prefit SVC"
+  ],
+  "we_have_they_lack": [
+   "CHEN Han WeMM-Embedding-4B 5-fold (2 GPU)",
+   "ModernBERT-large 5-fold (0.6157 OOF)",
+   "Gemma 4 12B 5-fold LoRA soup (0.6305 OOF)",
+   "our Qwen3-14B 5-fold soup",
+   "our ATLAS-4B 5-fold generative reranker (clipped_ll, top4 budget40)",
+   "PB-115 hybrid RBF-SVC 3-way head",
+   "nested-CV calibrated weights/temperatures"
+  ],
+  "prior_evidence": "reports/honest_readers_v18.json: adding their q14v5/q8v5/ll8v5 to our V18 gave +0.0026 [0.0007, 0.0048], -0.0011, -0.0019 and all three -0.0004: their reader layer is largely redundant with ours; the gap is in the 27B reader and the post stages"
+ },
+ "routes": {
+  "A_add_r27_and_or_kimi_to_v25": {
+   "offline_validation": "not possible as is: e162 has no OOF and its training rows are unknown. Options: (1) a ~1 h Kaggle 2xT4 run scoring the 2,699 train passages with e162 tells whether it saw train.csv (train BA near 1 = in-sample); (2) takasuh168's 5 fold 27B adapters scored on train (about 4 h GPU if their folds must be recovered honest_readers-style, ~1 h if the README gives GroupKFold-by-prompt folds) give a proxy OOF. Kimi probe: no train OOF published; its contrast needs the GLM INT4 queue.",
+   "time": "r27 ~69 min cap + ~10 min load/pre-read 15 GB: mid headroom 104 -> ~24 min (below the 30 min safety line); drop ModernBERT (-20) -> ~44. Kimi adds ~62 min plus the INT4 GLM reader it borrows from: does not fit beside r27.",
+   "expected_public": [
+    0.712,
+    0.728
+   ],
+   "risk": "weight unvalidated on our calibrated blend; reader trained by others on unknown data; time"
+  },
+  "B_public_0754_plus_our_members": {
+   "offline_validation": "whole-stack OOF impossible (r27, n14b_clean, q25_14, deb, prefit core, Kimi probe, CLM have no OOF). Partial proxy: honest L24 OOF + CHEN Han Q8 OOF + Harshita ATLAS oof_all + PB-115 (have most) + tbn12321 stack_oof (0.797 OOF, composition and folds unknown; needs download). A straight fork needs no tuning and three forks already scored 0.752-0.754.",
+   "time": "practice run finished 6.74 h on 4,000 rows; ~120 min free before an 8.75 h deadline. Fits: Gemma-4 soup 7.5 + our 14B soup 8 + ModernBERT 20 (+ TF-IDF SVM 14 CPU, can overlap); WeMM4 50 and ATLAS-4B 45 fit only one at a time.",
+   "expected_public": [
+    0.75,
+    0.758
+   ],
+   "evidence_for_additions": "aikhmelnytskyy added two 5-fold reader groups of 0.60-0.64 OOF as a late sibling tie-break and stayed at 0.754 (no visible gain)",
+   "risk": "0.754 is a public-board hill-climb (14 forks, 2.0/2.2/3.0 move it 0.002): expect private regression; the submission is mostly others' work (credit + licences: Apache-2.0 code, CC BY-SA 4.0 ATLAS derivative, Kimi K3, GLM-5.3, Llama 3.1 licences); 2.15 TB of mounts and a ~7 h hidden run with fixed queues; FAST_COMMIT means a normal commit does not exercise the scoring path"
+  },
+  "C_late_blend_of_final_probabilities": {
+   "offline_validation": "same gap as B; the public final answer is labels edited by GLM/Kimi/CLM/ATLAS rules, so its only probability output is FINAL_LOGITS before those stages",
+   "time": "does not fit: ~6.7 h (public, practice) + ~6.3 h (V25 pre-GLM 230 + GLM 147 min) > 9 h. Any reduced form is route B.",
+   "expected_public": null
+  }
+ },
+ "recommendation": "B0 then B1: first submit the public pipeline unchanged as a reproduction (expected 0.750-0.756, clears 0.720 on three forks' evidence); in parallel ask for the tbn12321 stack OOF and the ATLAS bundle OOF to build a proxy gate, and add at most one of our members (Gemma-4 12B soup or WeMM4) only if that proxy gate passes. Route A only if the user wants to keep the solution our own: needs a GPU diagnostic of e162 on train first.",
+ "approvals_needed": [
+  "download tbn12321/ntl-stack-oof (stack_oof.npz 272,700 B + README.md 1,755 B)",
+  "download harshitakumari256/ntl-atlas-bundle oof_all.parquet (~0.6 MB; atlas_config.json tiny)",
+  "download takasuh168/qwen38-27b-nf4-name-that-llm adapters/fold0_e3/README.md (5,156 B) and nischaydnk/ntl-27b-adapters-pub e162_adapter/adapter_config.json (1,362 B)",
+  "optionally pull kirilltym/glm-kimi-atlas-which-vote-changed-the-score, lightningv08/0-753-qwen3-8-27b-nf4-kimi-paired-atlas, paysis/ntl-743-pub27lp20 (~0.5 MB each) for ablations",
+  "Kaggle GPU: a ~7 h run of the forked pipeline in PRACTICE/rehearsal mode or a direct submission; ~1 h to score train.csv with e162 (route A)",
+  "a competition submission (user chooses)"
+ ],
+ "credits": [
+  "lightningv08 (Vladislav Lavrentev)",
+  "paysis",
+  "kozykappa (Kydyrbek Kozykorpesh)",
+  "sanpier (Saner Turhaner)",
+  "ozertuu (Ertugrul Ozer)",
+  "aikhmelnytskyy",
+  "prvsiyan",
+  "nischaydnk",
+  "tbn12321",
+  "takasuh168",
+  "kirilltym (Kirill Tymchishin)",
+  "banany338",
+  "dennis6886",
+  "kalidenaiarys (Kaliden Aiarys)",
+  "harshitakumari256 (Harshita Kumari)",
+  "siddhantrajhans (Siddhant Rajhans)",
+  "marumarukun",
+  "andy2709",
+  "rameshln",
+  "jinghengwu",
+  "estopadilla (José Padilla)",
+  "lumibee",
+  "ranjeet258",
+  "zayd88903",
+  "mathleteutd",
+  "goodpjw",
+  "teddybrown414",
+  "concyclics (CHEN Han)",
+  "dhruvtibarewal",
+  "kaushikkaushik",
+  "nuridudak",
+  "nishantdahal",
+  "vnton37nguyn",
+  "lucasboesen",
+  "crtproduction",
+  "alexchilton",
+  "romanrozen",
+  "areebbb"
+ ],
+ "lb_transfer_check": {
+  "source": "ws02 audit relayed by the orchestrator: public LB ~= 0.91*plain_OOF + 0.03, one public score SE ~= 0.013",
+  "implied_plain_oof_for_0754": 0.796,
+  "tbn12321_stack_oof_claimed": 0.797,
+  "reading": "0.754 implies plain OOF ~0.796, consistent with the 0.797 OOF tbn12321 reports for a public stack, so the pipeline level (~0.75) is real, not board noise. But every step after 0.737 (0.738, 0.741, 0.743, 0.744, 0.752, 0.754) is under 1 SE apart and was picked on the public board: r27 weight 2.0/2.2/3.0 -> 0.752/0.754/0.752, ATLAS 0.40/0.30/0.44, Sinkhorn, review caps. Expect the knob-level gains (~0.002-0.01) not to survive to private; the ~0.04 level gap over V25 should.",
+  "route_A_requirement": "V25 + r27 needs plain OOF >= +0.012 for ~70% odds of >= 0.720; unmeasurable without a 27B OOF",
+  "route_B_requirement": "our gate cannot reproduce 0.754 (needs plain ~0.789-0.796); route B rests on three public forks, not on our gate",
+  "glm_iq4xs": "GLM-5.3 IQ4_XS segments exist on Kaggle (tbn12321 mirrors, per ws02); the public pipeline instead scores GLM-5.3 from the rameshln INT4 g64 store (433.8 GB) and Flash from IQ3_XXS"
+ }
+}

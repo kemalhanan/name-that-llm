@@ -45,6 +45,29 @@ moved to Gemma 4 12B (plan sections 39 to 42):
       --glm-cover 0.3 --glm-weight 1.25 --glm-c 1.0 --glm-c18 0.02 --glm-mode hybrid_rbf_svc \\
       --glm-w18 0.35 --glm-prefix user-turn --glm-features pb115 --balance 0.0 --svm-check \\
       --push-dir data/interim/kaggle_push_v22_gemma4
+
+V27 branches from V25 (0.712 public), not V26 (0.704). ``--preset v27`` fills every option not
+given on the command line with V25's exact values, A3b and A3a off; with no other V27 option the
+notebook equals V25's cell for cell (``modeling/v27_ws12_verify.py``). The V27 options, each a
+no-op when off (all of them off by default):
+
+  * ``--atlas8b-w W --atlas8b-alpha A --atlas8b-mode replace|average|second [--atlas8b-mix M]``:
+    5-fold ATLAS-8B (Qwen3-8B-Base GenCE, split over both T4s); ``replace`` drops ATLAS-4B,
+    ``average`` gives ATLAS-4B ``1 - M`` of its delta and ATLAS-8B ``M * W``.
+  * ``--llama3b-w W [--llama3b-alpha 24.4592]``: Llama-3.2-3B SimPO ATLAS as a second reranker.
+    Both rerankers take ``-cover``/``-topk`` (0: ATLAS-4B's), ``-variant``, ``-folds``,
+    ``-max-min`` (stage budget; each also stops at the GLM reserve) and ``-sec-per-pass``.
+  * ``--blend-params FILE``: option values from a JSON (schema ``ntl-v27-blend-params/1``, see
+    ``load_blend_params``; ws06 writes ``reports/v27_ws06_params.json``).
+  * ``--glm-cover`` (V25: 0.3), ``--glm-segments FILE`` (alternative GGUF quantization),
+    ``--glm-fixed-s``, ``--glm-per-passage-s`` (time-guard costs), ``--glm-check-tol``.
+  * ``--lora-ens6 MEMBER [--lora-ens6-max-h 2.0]``: the exact mean of a member's 6 adapters
+    instead of the soup (14B and/or Gemma-4).
+
+    uv run python -m name_that_llm.kaggle_notebook --preset v27 \\
+      --path notebooks/kaggle_submission_v27_<members_and_steps>.ipynb \\
+      --blend-params reports/v27_ws06_params.json --llama3b-w 0.0378 \\
+      --push-dir data/interim/kaggle_push_v27
 """
 
 import inspect
@@ -1051,11 +1074,11 @@ def glm_cells(glm: dict) -> list:
         llr_cap=glm.get("llr_cap"),
         prefix=prefix,
         max_tokens=MAX_TEXT_TOKENS,
-        segments=json.dumps(SEGMENTS),
+        segments=json.dumps(glm.get("segments", SEGMENTS)),
         train_features=train_features,
         features=glm.get("features", "stored"),
-        fixed=GLM_FIXED_S,
-        per_passage=GLM_PER_PASSAGE_S,
+        fixed=glm.get("fixed_s", GLM_FIXED_S),
+        per_passage=glm.get("per_passage_s", GLM_PER_PASSAGE_S),
     )
     cells = [
         md(
@@ -1083,6 +1106,14 @@ def glm_cells(glm: dict) -> list:
                 if glm.get("features") == "pb115"
                 else ""
             )
+            + (
+                "\n\nV27: the segments are an alternative quantization ("
+                + ", ".join(f"`{ref}`" for ref in glm["segments"])
+                + "); train.csv's likelihood features were computed with the IQ3_XXS ones, so "
+                "the commit's check passages show the drift."
+                if "segments" in glm
+                else ""
+            )
         ),
         code(setup.strip() + "\n"),
         code(module_body(glm_member)),
@@ -1092,7 +1123,12 @@ def glm_cells(glm: dict) -> list:
     )
     for name in names:
         cells.append(code(f"%%writefile /kaggle/temp/glm_ll/{name}.py\n" + pipeline_source(name)))
-    cells.append(code(GLM_STAGE_CODE.strip() + "\n"))
+    stage = GLM_STAGE_CODE
+    if "check_tol" in glm:  # V27: an alternative quantization drifts more on the check passages
+        old = "index('flash:lp_mean')]).max() < 0.05"
+        assert stage.count(old) == 1, "GLM check anchor not found"
+        stage = stage.replace(old, f"index('flash:lp_mean')]).max() < {float(glm['check_tol'])!r}")
+    cells.append(code(stage.strip() + "\n"))
     return cells
 
 
@@ -1613,6 +1649,30 @@ if logp_atlas is not None:
 def atlas_cells(atlas_cfg: dict) -> list:
     """Budgeted 2-GPU 5-fold ATLAS-4B candidate reranker stage, before glm_stage."""
     md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
+    if atlas_cfg.get("adaptive_budget", 0.0) > 0.0:
+        return [
+            md(
+                "## ATLAS-4B 5-fold adaptive conformal reranker (A3b; copied from `name_that_llm/atlas.py`)\n\n"
+                f"Selection-safe APS conformal top-k (`k in {{0, 2, 3, 4, 6}}`, nested budget "
+                f"`{atlas_cfg['adaptive_budget']:.2f}` passes/row, `thr_easy={atlas_cfg['thr_easy']}`, "
+                f"`q_aps={atlas_cfg['q_aps']}`, safety cap `{atlas_cfg['max_mean_passes']}`) using "
+                f"5-fold `Qwen3-4B-Base` ATLAS-4B (`{atlas_cfg['variant']}`, "
+                f"`alpha={atlas_cfg['alpha']}`, `w={atlas_cfg['weight']}`) on both T4 GPUs in parallel "
+                "before `glm_stage`."
+            ),
+            code(
+                f"ATLAS_KERNEL = {ATLAS_KERNEL!r}\n"
+                + ATLAS_ADAPTIVE_SETUP_CODE.format(**atlas_cfg).strip()
+                + "\n"
+            ),
+            code("%%writefile /kaggle/temp/atlas/atlas.py\n" + module_body(atlas)),
+            code(
+                "%%writefile /kaggle/temp/atlas/atlas_worker.py\n"
+                + ATLAS_ADAPTIVE_WORKER_SOURCE.strip()
+                + "\n"
+            ),
+            code(ATLAS_ADAPTIVE_STAGE_CODE.strip() + "\n"),
+        ]
     return [
         md(
             "## ATLAS-4B 5-fold candidate reranker (copied from `name_that_llm/atlas.py`)\n\n"
@@ -1632,6 +1692,1393 @@ def atlas_cells(atlas_cfg: dict) -> list:
         ),
         code(ATLAS_STAGE_CODE.strip() + "\n"),
     ]
+
+
+ATLAS_ADAPTIVE_WORKER_SOURCE = '''
+"""Standalone GPU worker scoring bucketed conformal top-k classes for ATLAS-4B folds."""
+
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import atlas
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--ckpt-dir", required=True)
+    ap.add_argument("--in-npz", required=True)
+    ap.add_argument("--out-npz", required=True)
+    ap.add_argument("--folds", required=True)
+    ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--bs", type=int, default=16)
+    ap.add_argument("--max-len", type=int, default=384)
+    ap.add_argument("--variant", default="clipped_ll")
+    args = ap.parse_args()
+
+    meta = json.loads(open(os.path.join(args.ckpt_dir, "meta.json")).read())
+    cfg = meta["cfg"]
+    in_z = np.load(args.in_npz, allow_pickle=False)
+    in_labels = in_z["labels"].astype(str).tolist()
+    assert meta["labels"] == in_labels, "ATLAS label order differs from blend CLASSES"
+    texts = in_z["texts"].astype(str).tolist()
+    cand = in_z["cand"].astype(np.int64)
+    ks = in_z["ks"].astype(np.int64)
+    assert cand.shape == (len(texts), 6) and ks.shape == (len(texts),), (cand.shape, ks.shape)
+    probe_texts = in_z["probe_texts"].astype(str).tolist() if "probe_texts" in in_z else []
+
+    if args.gpu >= 0 and torch.cuda.is_available():
+        torch.cuda.set_device(args.gpu)
+        dev = torch.device(f"cuda:{args.gpu}")
+        amp = (
+            torch.bfloat16
+            if torch.cuda.get_device_capability(args.gpu)[0] >= 8
+            else torch.float16
+        )
+    else:
+        dev = torch.device("cpu")
+        amp = torch.float32
+
+    tok = atlas.load_atlas_tokenizer(args.base)
+    lm = atlas.load_causal_lm(args.base, dtype=amp, device=dev, ckpt=False)
+    core = atlas.AtlasLikelihoodModel(
+        lm,
+        n_classes=len(in_labels),
+        n_prefix=int(cfg["n_prefix"]),
+        r=int(cfg["r"]),
+        alpha=float(cfg["alpha"]),
+        dropout=0.0,
+        chunk_size=int(cfg["chunk_size"]),
+        clip_tok_nll=float(cfg["clip_tok_nll"]),
+    )
+
+    out_dict = {}
+    folds = [int(x) for x in args.folds.split(",") if x.strip()]
+    n_cls = len(in_labels)
+    for k in folds:
+        ckpt_path = os.path.join(args.ckpt_dir, f"fold{k}")
+        atlas.load_atlas_checkpoint(core, ckpt_path)
+        arr = np.full((len(texts), 6), np.nan, dtype=np.float32)
+        bucket_counts = {}
+        for k_val in (2, 3, 4, 6):
+            b_idx = np.flatnonzero(ks == k_val)
+            if len(b_idx) == 0:
+                continue
+            b_texts = [texts[int(i)] for i in b_idx]
+            b_cand = cand[b_idx, :k_val]
+            assert (b_cand >= 0).all() and (b_cand < n_cls).all(), f"invalid cand k={k_val}"
+            scores = atlas.score_candidate_classes(
+                core, tok, b_texts, b_cand, bs=args.bs, max_len=args.max_len, amp_dtype=amp
+            )
+            b_arr = scores[args.variant].astype(np.float32)
+            assert np.isfinite(b_arr).all(), f"ATLAS fold {k} k={k_val} non-finite scores"
+            arr[b_idx, :k_val] = b_arr
+            bucket_counts[k_val] = int(len(b_idx))
+        out_dict[f"fold{k}"] = arr
+        if k == 0 and probe_texts:
+            cand_all = np.broadcast_to(np.arange(n_cls, dtype=np.int64), (len(probe_texts), n_cls))
+            pscores = atlas.score_candidate_classes(
+                core, tok, probe_texts, cand_all, bs=args.bs, max_len=args.max_len, amp_dtype=amp
+            )
+            parr = pscores[args.variant].astype(np.float32)
+            assert np.isfinite(parr).all(), "ATLAS fold 0 non-finite probe scores"
+            out_dict["probe_fold0"] = parr
+        tmp_p = f"{args.out_npz}.tmp.npz"
+        np.savez(tmp_p, **out_dict)
+        os.replace(tmp_p, args.out_npz)
+        print(
+            f"[atlas gpu={args.gpu}] fold {k} done: {arr.shape} buckets={bucket_counts}",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+ATLAS_ADAPTIVE_SETUP_CODE = """
+ATLAS_W, ATLAS_ALPHA, ATLAS_COVER, ATLAS_TOPK, ATLAS_VARIANT = {weight}, {alpha}, {cover}, {topk}, {variant!r}
+ATLAS_ADAPTIVE_BUDGET, ATLAS_THR_EASY, ATLAS_Q_APS, ATLAS_MAX_MEAN_PASSES = {adaptive_budget}, {thr_easy}, {q_aps}, {max_mean_passes}
+ATLAS_WORK = Path('/kaggle/temp/atlas')
+ATLAS_WORK.mkdir(parents=True, exist_ok=True)
+"""
+
+ATLAS_ADAPTIVE_STAGE_CODE = """
+import signal
+import subprocess
+import sys
+
+
+def _adaptive_ks_np(base_lp, thr_easy, q_aps):
+    if len(base_lp) == 0:
+        return np.zeros(0, dtype=np.int64)
+    probs = np.exp(base_lp)
+    top1_p = probs.max(axis=1)
+    sorted_p = -np.sort(-probs, axis=1)
+    cum_p = np.cumsum(sorted_p, axis=1)
+    k_raw = np.argmax(cum_p >= q_aps, axis=1) + 1
+    ks = np.where(
+        top1_p > thr_easy,
+        0,
+        np.where(k_raw <= 2, 2, np.where(k_raw <= 3, 3, np.where(k_raw <= 4, 4, 6))),
+    )
+    return ks.astype(np.int64)
+
+
+def _cap_q_aps(base_lp, thr_easy, q_aps, max_mean_passes):
+    ks = _adaptive_ks_np(base_lp, thr_easy, q_aps)
+    mean_p = float(ks.mean()) if len(ks) else 0.0
+    if mean_p <= max_mean_passes:
+        return float(q_aps), ks, False
+    lo_q, hi_q = 0.0, float(q_aps)
+    for _ in range(24):
+        mid = 0.5 * (lo_q + hi_q)
+        if float(_adaptive_ks_np(base_lp, thr_easy, mid).mean()) > max_mean_passes:
+            hi_q = mid
+        else:
+            lo_q = mid
+    ks_cap = _adaptive_ks_np(base_lp, thr_easy, lo_q)
+    # If >max_mean_passes/2 of rows have top1_p <= thr_easy, q_aps=0 hits the k>=2 floor;
+    # keep only the max_active hardest rows at k=2 so mean passes/row <= max_mean_passes always.
+    if len(ks_cap) and float(ks_cap.mean()) > max_mean_passes:
+        top1_p = np.exp(base_lp).max(axis=1)
+        max_active = int(np.floor(max_mean_passes * len(base_lp) / 2.0))
+        ks_cap = np.zeros(len(base_lp), dtype=np.int64)
+        if max_active > 0:
+            keep = np.argsort(top1_p, kind='stable')[:max_active]
+            ks_cap[keep] = 2
+    return float(lo_q), ks_cap, True
+
+
+def atlas_stage(logp):
+    t0 = time.time()
+    meta_hits = sorted(glob.glob('/kaggle/input/**/atlas_4b_5fold/meta.json', recursive=True))
+    assert meta_hits, f'Attach {ATLAS_KERNEL}; found {sorted(glob.glob("/kaggle/input/*/*", recursive=False))}'
+    ckpt_dir = os.path.dirname(meta_hits[0])
+    meta = json.loads(open(meta_hits[0]).read())
+    assert meta['labels'] == list(CLASSES), 'ATLAS label order differs from CLASSES'
+
+    bases = []
+    for cp in sorted(glob.glob('/kaggle/input/**/config.json', recursive=True)):
+        if 'embedding' in cp.lower():
+            continue
+        try:
+            c = json.load(open(cp))
+        except Exception:
+            continue
+        if (
+            c.get('model_type') == 'qwen3'
+            and c.get('hidden_size') == 2560
+            and c.get('num_hidden_layers') == 36
+        ):
+            bases.append(os.path.dirname(cp))
+    assert bases, 'Attach qwen-lm/qwen-3/Transformers/4b-base/1 for ATLAS-4B'
+    base_dir = bases[0]
+
+    reserve = GLM_SAFETY * (GLM_FIXED_S + GLM_PER_PASSAGE_S * max(1, round(GLM_COVER * len(test))))
+    deadline = T_START + DEADLINE_S - reserve
+    left = deadline - t0
+    if left < 180.0:
+        print(f'ATLAS stage skipped: only {left:.0f}s before GLM reserve', flush=True)
+        return None
+
+    q_used, ks, was_capped = _cap_q_aps(
+        logp, ATLAS_THR_EASY, ATLAS_Q_APS, ATLAS_MAX_MEAN_PASSES
+    )
+    mean_p = float(ks.mean()) if len(ks) else 0.0
+    hist = {int(k): int((ks == k).sum()) for k in (0, 2, 3, 4, 6)}
+    print(
+        f'ATLAS A3b gating: thr_easy={ATLAS_THR_EASY:.4f}, q_aps={ATLAS_Q_APS:.4f}->'
+        f'{q_used:.4f} (capped={was_capped}, max_mean={ATLAS_MAX_MEAN_PASSES:.2f}), '
+        f'mean_passes={mean_p:.4f}, hist={hist}',
+        flush=True,
+    )
+    if was_capped and mean_p > ATLAS_MAX_MEAN_PASSES:
+        print(
+            f'ATLAS A3b warning: even q_aps={q_used:.4f} gives mean_passes={mean_p:.4f} > '
+            f'{ATLAS_MAX_MEAN_PASSES:.2f} (uncertain rows require k>=2); deadline reserve guards runtime',
+            flush=True,
+        )
+
+    sel = np.flatnonzero(ks > 0)
+    ks_sel = ks[sel]
+    n_sel = len(sel)
+    if n_sel > 0:
+        cand_full = np.argsort(-logp[sel], axis=1, kind='stable')[:, :6].astype(np.int64)
+        for _kv in (2, 3, 4):
+            cand_full[ks_sel == _kv, _kv:] = -1
+        sel_texts = test.text.fillna('').astype(str).to_numpy()[sel].tolist()
+    else:
+        cand_full = np.zeros((0, 6), dtype=np.int64)
+        sel_texts = []
+
+    if n_sel == 0 and RERUN:
+        print('ATLAS stage: all rows gated to k=0; returning base logp unchanged', flush=True)
+        return logp.copy()
+
+    probe_texts = []
+    probe_want = None
+    if not RERUN:
+        oof_p = os.path.join(ckpt_dir, 'oof_atlas_scores.parquet')
+        assert os.path.exists(oof_p), f'Missing {oof_p} for commit replay check'
+        oof_df = pd.read_parquet(oof_p)
+        oof_df['id'] = oof_df['id'].astype(str)
+        f0 = oof_df[oof_df['fold'] == 0].copy()
+        tr_map = dict(zip(train.id.astype(str), train.text.fillna('').astype(str)))
+        f0 = f0[f0['id'].isin(tr_map)].iloc[:24]
+        assert len(f0) >= 8, f'Too few Fold-0 probe rows: {len(f0)}'
+        probe_texts = [tr_map[i] for i in f0['id']]
+        probe_want = f0[[f'{ATLAS_VARIANT}__{c}' for c in CLASSES]].to_numpy(dtype=np.float64)
+
+    if 'torch' in globals() and torch.cuda.is_available():
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    in_npz = ATLAS_WORK / 'atlas_in.npz'
+    np.savez(
+        in_npz,
+        texts=np.asarray(sel_texts, dtype=np.str_),
+        cand=cand_full.astype(np.int64),
+        ks=ks_sel.astype(np.int64),
+        labels=np.asarray(list(CLASSES), dtype=np.str_),
+        probe_texts=np.asarray(probe_texts, dtype=np.str_),
+    )
+
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if n_gpus >= 2:
+        specs = [(0, '0,1,2'), (1, '3,4')]
+    else:
+        specs = [(0 if n_gpus == 1 else -1, '0,1,2,3,4')]
+
+    env = dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', TOKENIZERS_PARALLELISM='false')
+    procs = []
+    out_files = []
+    for gpu, flist in specs:
+        out_p = ATLAS_WORK / f'atlas_out_g{gpu}.npz'
+        if out_p.exists():
+            out_p.unlink()
+        cmd = [
+            sys.executable, '-u', str(ATLAS_WORK / 'atlas_worker.py'),
+            '--base', base_dir,
+            '--ckpt-dir', ckpt_dir,
+            '--in-npz', str(in_npz),
+            '--out-npz', str(out_p),
+            '--folds', flist,
+            '--gpu', str(gpu),
+            '--bs', str(int(meta['cfg'].get('eval_bs', 16))),
+            '--max-len', str(int(meta['cfg'].get('max_len', 384))),
+            '--variant', ATLAS_VARIANT,
+        ]
+        p = subprocess.Popen(cmd, env=env, start_new_session=True)
+        procs.append((gpu, flist, p, out_p))
+        out_files.append(out_p)
+
+    def _stop_all():
+        for _, _, p, _ in procs:
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except Exception:
+                    pass
+        for _, _, p, _ in procs:
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=15)
+                except Exception:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except Exception:
+                        pass
+                    p.wait()
+
+    codes = {}
+    try:
+        for gpu, flist, p, _ in procs:
+            rem = max(30.0, deadline - time.time())
+            codes[gpu] = p.wait(timeout=rem)
+    except subprocess.TimeoutExpired:
+        _stop_all()
+        print('ATLAS stage hit deadline reserve; merging completed folds', flush=True)
+    except BaseException:
+        _stop_all()
+        raise
+
+    fold_arrs = []
+    completed_folds = []
+    probe_got = None
+    for out_p in out_files:
+        if not out_p.exists():
+            continue
+        with np.load(out_p, allow_pickle=False) as z:
+            for k in range(5):
+                key = f'fold{k}'
+                if key in z:
+                    arr = z[key].astype(np.float64)
+                    if arr.shape == (n_sel, 6):
+                        _ok = True
+                        for _kv in (2, 3, 4, 6):
+                            _br = np.flatnonzero(ks_sel == _kv)
+                            if len(_br) and not np.isfinite(arr[_br, :_kv]).all():
+                                _ok = False
+                                break
+                        if _ok:
+                            fold_arrs.append(arr)
+                            completed_folds.append(k)
+            if 'probe_fold0' in z:
+                probe_got = z['probe_fold0'].astype(np.float64)
+
+    assert fold_arrs, f'ATLAS stage finished no valid folds (codes={codes})'
+    if not RERUN:
+        assert sorted(completed_folds) == [0, 1, 2, 3, 4], f'Incomplete commit ATLAS folds: {completed_folds}'
+        if probe_want is not None:
+            assert probe_got is not None and probe_got.shape == probe_want.shape
+            g_c = probe_got - probe_got.mean(axis=1, keepdims=True)
+            w_c = probe_want - probe_want.mean(axis=1, keepdims=True)
+            gap = np.abs(g_c - w_c)
+            same_top = float((g_c.argmax(1) == w_c.argmax(1)).mean())
+            mean_gap, max_gap = float(gap.mean()), float(gap.max())
+            ok = max_gap < 0.05 and same_top >= 0.90
+            info = {
+                'status': 'OK' if ok else 'MISMATCH',
+                'rows': int(len(probe_want)),
+                'same_top': round(same_top, 4),
+                'mean_gap': round(mean_gap, 4),
+                'max_gap': round(max_gap, 4),
+                'variant': ATLAS_VARIANT,
+            }
+            if 'replay_save' in globals():
+                replay_save('atlas_4b_fold0', info)
+            print(f'REPLAY {info["status"]} atlas_4b_fold0: {info}', flush=True)
+            assert ok, f'ATLAS Fold-0 probe check failed: {info}'
+
+    out = logp.copy()
+    if n_sel > 0:
+        ll_mean = np.mean(fold_arrs, axis=0)
+        for _kv in (2, 3, 4, 6):
+            _br = np.flatnonzero(ks_sel == _kv)
+            if not len(_br):
+                continue
+            _cols = cand_full[_br, :_kv]
+            _sub = ATLAS_ALPHA * (
+                ll_mean[_br, :_kv] - ll_mean[_br, :_kv].mean(axis=1, keepdims=True)
+            )
+            out[sel[_br][:, None], _cols] += ATLAS_W * _sub
+    print(
+        f'ATLAS stage (A3b): {len(completed_folds)}/5 folds ({ATLAS_VARIANT}) scored {n_sel} rows '
+        f'(mean_passes={mean_p:.4f}) in {time.time() - t0:.0f}s (codes={codes})',
+        flush=True,
+    )
+    return log_softmax(out)
+
+
+try:
+    logp_atlas = atlas_stage(logp)
+except Exception as e:
+    if not RERUN:
+        raise
+    logp_atlas = None
+    print(f'ATLAS stage failed; blend continues without it: {e!r}', flush=True)
+gc.collect()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
+if logp_atlas is not None:
+    before = submission.model.to_numpy()
+    logp = logp_atlas
+    submission = write_submission(logp)
+    print(
+        f'the ATLAS-4B reranker changed {(submission.model.to_numpy() != before).sum()} predictions',
+        flush=True,
+    )
+"""
+
+
+# Verified 5-fold nested mean parameters for A3a (Shrinkage-Anchored Bayesian Hierarchical Stacker)
+# Exact match to reports/tier_a_combined_eval.json (0.7602 TF-IDF / 0.6951 NLL / 0.7424 plain / 0.7462 drifted).
+_STACKER_NAMES = ["svm", "mbert", "q14", "gemma4", "q8", "wemm4"]
+_STACKER_W_PRIOR = [0.1176, 0.14, 0.16375, 0.16375, 0.4203, 0.2254]
+_STACKER_MS_TF = {
+    "b": [
+        [-0.006639, -0.003568, 0.007429, -0.012136],
+        [-0.007008, 0.016065, -0.010179, 0.013158],
+        [-0.017712, -0.006009, -0.00245, 0.004895],
+        [-0.001175, -0.013835, 0.000197, 0.002004],
+        [0.029092, 0.070661, 0.004827, -0.012706],
+        [0.00843, -0.006124, 0.005446, -0.000815],
+        [-0.011009, 0.011713, -0.005903, 0.009641],
+        [-0.093142, 0.104707, -0.08242, 0.041314],
+    ],
+    "lo": [3.688879, 0.003401, 0.008812],
+    "hi": [5.514102, 2.066509, 0.999552],
+    "mu": [4.609102, 0.801547, 0.541011],
+    "sd": [0.52174, 0.554519, 0.349632],
+}
+_STACKER_MS_P = {
+    "b": [
+        [-0.002259, -0.00474, 0.013345, -0.015416],
+        [0.006411, 0.014512, -0.003673, 0.003615],
+        [-0.004102, -0.007086, 0.009129, -0.005909],
+        [0.013759, -0.016984, 0.012438, -0.005532],
+        [-0.04288, 0.077899, -0.013421, 0.007214],
+        [-0.030122, 0.007169, -0.009475, 0.008763],
+        [-0.00941, 0.015611, -0.00389, 0.002459],
+        [-0.088484, 0.101194, -0.084962, 0.041534],
+    ],
+    "lo": [3.688879, 0.00385, 0.006951],
+    "hi": [5.514102, 2.036981, 0.999489],
+    "mu": [4.609102, 0.81428, 0.531221],
+    "sd": [0.52174, 0.55051, 0.349251],
+}
+STACKER_PARAMS: dict[tuple[float, str], dict] = {
+    (0.05, "tfidf"): {
+        "sigma": 0.05,
+        "mode": "tfidf",
+        "names": _STACKER_NAMES,
+        "w_prior": _STACKER_W_PRIOR,
+        "params": {"tfidf": _STACKER_MS_TF},
+    },
+    (0.05, "plain"): {
+        "sigma": 0.05,
+        "mode": "plain",
+        "names": _STACKER_NAMES,
+        "w_prior": _STACKER_W_PRIOR,
+        "params": {"plain": _STACKER_MS_P},
+    },
+    (0.05, "routed"): {
+        "sigma": 0.05,
+        "mode": "routed",
+        "names": _STACKER_NAMES,
+        "w_prior": _STACKER_W_PRIOR,
+        "params": {"tfidf": _STACKER_MS_TF, "plain": _STACKER_MS_P},
+    },
+}
+
+STACKER_CAPTURE_INIT_CODE = """
+STAGE_CAPTURES = {
+    'members': {
+        'svm': log_softmax(svm_scores * T_SVM),
+        **({'q14': log_softmax(lora_logits['lora_out_14b_full'])} if 'lora_logits' in globals() and 'lora_out_14b_full' in lora_logits else {}),
+        **({'mbert': log_softmax(mbert_logp)} if MBERT_WEIGHT > 0 and 'mbert_logp' in globals() else {}),
+    },
+    'base_lp': None,
+    'at_delta': None,
+    'glm_eff': None,
+    'atlas_ok': False,
+    'glm_ok': False,
+}
+"""
+
+STACKER_STAGE_CODE = """
+def apply_stacker(base_lp, members, at_delta, glm_eff, words, groups, cfg):
+    p_b = np.exp(base_lp)
+    ent = -(p_b * base_lp).sum(axis=1)
+    top2 = -np.partition(-p_b, 1, axis=1)[:, :2]
+    w_safe = np.clip(np.asarray(words, dtype=np.float64), 1.0, None)
+    feats = np.column_stack([np.log(w_safe), ent, top2[:, 0] - top2[:, 1]])
+    names = cfg['names']
+    w_prior = np.asarray(cfg['w_prior'], dtype=np.float64)
+    lp_stack = np.stack([members[m] for m in names], axis=0)
+    n_base = len(names)
+
+    def _eval_subset(mask, sp):
+        lo = np.asarray(sp['lo'], dtype=np.float64)
+        hi = np.asarray(sp['hi'], dtype=np.float64)
+        mu = np.asarray(sp['mu'], dtype=np.float64)
+        sd = np.asarray(sp['sd'], dtype=np.float64)
+        b = np.asarray(sp['b'], dtype=np.float64)
+        z = (np.clip(feats[mask], lo, hi) - mu) / sd
+        x4 = np.column_stack([np.ones(int(mask.sum())), z])
+        sc = np.exp(np.clip(x4 @ b.T, -2.0, 2.0))
+        sb = sc[:, :n_base] * w_prior[None, :]
+        o = (sb.T[:, :, None] * lp_stack[:, mask, :]).sum(axis=0)
+        o = o + sc[:, n_base:n_base + 1] * at_delta[mask]
+        o = o + sc[:, n_base + 1:n_base + 2] * glm_eff[mask]
+        return o, sc
+
+    mode = cfg['mode']
+    sc_all = np.empty((len(words), n_base + 2), dtype=np.float64)
+    if mode == 'routed':
+        cnt = np.bincount(groups)
+        # Match native_q8.py's centered-head eligibility gate (group size in 2..18).
+        in_grp = (cnt[groups] >= 2) & (cnt[groups] <= 18)
+        out = np.empty_like(base_lp)
+        for mask, pk in ((in_grp, 'tfidf'), (~in_grp, 'plain')):
+            if mask.any():
+                out[mask], sc_all[mask] = _eval_subset(mask, cfg['params'][pk])
+    else:
+        mask_all = np.ones(len(words), dtype=bool)
+        out, sc_all = _eval_subset(mask_all, cfg['params'][mode])
+    return log_softmax(out), sc_all
+
+
+def stacker_stage():
+    if len(test) == 0:
+        print('A3a stacker skipped: empty test set', flush=True)
+        return None
+    missing = [m for m in STACKER_CFG['names'] if m not in STAGE_CAPTURES['members']]
+    if missing:
+        msg = f'A3a stacker skipped: missing base member capture(s) {missing}'
+        if not RERUN:
+            raise RuntimeError(msg)
+        print(msg, flush=True)
+        return None
+    if not STAGE_CAPTURES['atlas_ok'] or STAGE_CAPTURES['base_lp'] is None or STAGE_CAPTURES['at_delta'] is None:
+        msg = 'A3a stacker skipped: ATLAS stage failed or was skipped'
+        if not RERUN:
+            raise RuntimeError(msg)
+        print(msg, flush=True)
+        return None
+    if not STAGE_CAPTURES['glm_ok'] or STAGE_CAPTURES['glm_eff'] is None:
+        msg = 'A3a stacker skipped: GLM stage failed or was skipped'
+        if not RERUN:
+            raise RuntimeError(msg)
+        print(msg, flush=True)
+        return None
+    want_shape = (len(test), len(CLASSES))
+    for k, arr in (
+        ('base_lp', STAGE_CAPTURES['base_lp']),
+        ('at_delta', STAGE_CAPTURES['at_delta']),
+        ('glm_eff', STAGE_CAPTURES['glm_eff']),
+        *[(m, STAGE_CAPTURES['members'][m]) for m in STACKER_CFG['names']],
+    ):
+        if arr.shape != want_shape or not np.isfinite(arr).all():
+            msg = f'A3a stacker skipped: invalid/non-finite capture {k} shape={arr.shape}'
+            if not RERUN:
+                raise RuntimeError(msg)
+            print(msg, flush=True)
+            return None
+    words_te = np.array(
+        [len(t.split()) for t in test.text.fillna('').astype(str)], dtype=np.float64
+    )
+    out, scales = apply_stacker(
+        STAGE_CAPTURES['base_lp'],
+        STAGE_CAPTURES['members'],
+        STAGE_CAPTURES['at_delta'],
+        STAGE_CAPTURES['glm_eff'],
+        words_te,
+        GROUPS,
+        STACKER_CFG,
+    )
+    if not np.isfinite(out).all():
+        msg = 'A3a stacker produced non-finite log-probabilities'
+        if not RERUN:
+            raise RuntimeError(msg)
+        print(msg, flush=True)
+        return None
+    term_names = [*STACKER_CFG['names'], 'atlas', 'glm']
+    stats = {
+        nm: [round(float(scales[:, j].min()), 3), round(float(scales[:, j].mean()), 3), round(float(scales[:, j].max()), 3)]
+        for j, nm in enumerate(term_names)
+    }
+    print(f"A3a stacker (mode={STACKER_CFG['mode']}, sigma={STACKER_CFG['sigma']}): scales [min,mean,max]={stats}", flush=True)
+    return out
+
+
+logp_stack = None
+try:
+    logp_stack = stacker_stage()
+except Exception as e:
+    if not RERUN:
+        raise
+    print(f'A3a stacker failed; submission stays at previous checkpoint: {e!r}', flush=True)
+if logp_stack is not None:
+    before = submission.model.to_numpy()
+    submission = write_submission(logp_stack)
+    print(f'A3a stacker changed {(submission.model.to_numpy() != before).sum()} predictions', flush=True)
+    print(submission.model.value_counts().to_string())
+"""
+
+
+def stacker_cells(stacker_cfg: dict) -> list:
+    """Shrinkage-anchored Bayesian hierarchical stacker (A3a), after glm_stage."""
+    md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
+    return [
+        md(
+            "## A3a Shrinkage-Anchored Bayesian Hierarchical Stacker\n\n"
+            f"Scales each calibrated base member (`{', '.join(stacker_cfg['names'])}`), "
+            f"`at_delta`, and `glm_eff` as a regularized log-linear function of clamped "
+            f"`[log_words, entropy, margin]` (`sigma={stacker_cfg['sigma']}`, "
+            f"`mode={stacker_cfg['mode']}`). Skips cleanly if any required stage failed or was skipped."
+        ),
+        code(f"STACKER_CFG = {stacker_cfg!r}\n"),
+        code(STACKER_STAGE_CODE.strip() + "\n"),
+    ]
+
+
+def _inject_capture_hooks(cells: list, stage_kind: str) -> list:
+    """Add STAGE_CAPTURES hooks inside generated stage cells ONLY when A3a stacker is enabled."""
+    out = []
+    for c in cells:
+        if c["cell_type"] != "code":
+            out.append(c)
+            continue
+        src = c["source"]
+        if stage_kind == "native" and "return log_softmax(logp + spec['weight']" in src:
+            old_ret = (
+                "    lp_mean = log_softmax(lp.mean(0) / spec.get('temp', 1.0))\n"
+                "    return log_softmax(logp + spec['weight'] * np.where(z['finite'][:nt, None], lp_mean, 0.0))"
+            )
+            new_ret = (
+                "    lp_mean = log_softmax(lp.mean(0) / spec.get('temp', 1.0))\n"
+                "    _m_lp = np.where(z['finite'][:nt, None], lp_mean, 0.0)\n"
+                "    STAGE_CAPTURES['members'][name] = _m_lp\n"
+                "    return log_softmax(logp + spec['weight'] * _m_lp)"
+            )
+            assert old_ret in src, "native capture hook anchor not found"
+            src = src.replace(old_ret, new_ret, 1)
+            old_skip = "    if logp_native is None:\n        print(f'{name} stage skipped or failed: not run', flush=True)"
+            new_skip = (
+                "    if logp_native is None:\n"
+                "        STAGE_CAPTURES['members'].pop(name, None)\n"
+                "        print(f'{name} stage skipped or failed: not run', flush=True)"
+            )
+            assert old_skip in src, "native skip hook anchor not found"
+            src = src.replace(old_skip, new_skip, 1)
+        elif stage_kind == "late_lora" and "member = log_softmax(np.mean(logps, axis=0))" in src:
+            old_ret = (
+                "    member = log_softmax(np.mean(logps, axis=0))\n"
+                "    return log_softmax(logp + spec['share'] * (member - log_softmax(lora_logits[spec['source']])))"
+            )
+            new_ret = (
+                "    member = log_softmax(np.mean(logps, axis=0))\n"
+                "    _cap_k = 'gemma4' if name == 'lora_out_gemma4_12b_step4' else name\n"
+                "    STAGE_CAPTURES['members'][_cap_k] = member\n"
+                "    return log_softmax(logp + spec['share'] * (member - log_softmax(lora_logits[spec['source']])))"
+            )
+            assert old_ret in src, "late_lora capture hook anchor not found"
+            src = src.replace(old_ret, new_ret, 1)
+            old_skip = "    if logp_late is None:\n        print(f\"{name} stage skipped or failed: {spec['source']} keeps its whole weight\", flush=True)"
+            new_skip = (
+                "    if logp_late is None:\n"
+                "        STAGE_CAPTURES['members'].pop('gemma4' if name == 'lora_out_gemma4_12b_step4' else name, None)\n"
+                "        print(f\"{name} stage skipped or failed: {spec['source']} keeps its whole weight\", flush=True)"
+            )
+            assert old_skip in src, "late_lora skip hook anchor not found"
+            src = src.replace(old_skip, new_skip, 1)
+        elif stage_kind == "atlas" and "if logp_atlas is not None:" in src:
+            old_ok = (
+                "if logp_atlas is not None:\n"
+                "    before = submission.model.to_numpy()\n"
+                "    logp = logp_atlas"
+            )
+            new_ok = (
+                "if logp_atlas is not None:\n"
+                "    STAGE_CAPTURES['base_lp'] = logp.copy()\n"
+                "    STAGE_CAPTURES['at_delta'] = logp_atlas - logp\n"
+                "    STAGE_CAPTURES['atlas_ok'] = True\n"
+                "    before = submission.model.to_numpy()\n"
+                "    logp = logp_atlas"
+            )
+            assert old_ok in src, "atlas capture hook anchor not found"
+            src = src.replace(old_ok, new_ok, 1)
+        elif stage_kind == "glm" and "out[sel[ok]] = log_softmax(" in src:
+            old_d = (
+                "    out[sel[ok]] = log_softmax(\n"
+                "        out[sel[ok]] + glm_log_delta(member, x[ok], GLM_WEIGHT, GLM_W18, llr_cap=GLM_LLR_CAP)\n"
+                "    )"
+            )
+            new_d = (
+                "    _d_glm_ok = glm_log_delta(member, x[ok], GLM_WEIGHT, GLM_W18, llr_cap=GLM_LLR_CAP)\n"
+                "    _g_eff = np.zeros_like(logp)\n"
+                "    _g_eff[sel[ok]] = _d_glm_ok\n"
+                "    STAGE_CAPTURES['glm_eff'] = _g_eff\n"
+                "    out[sel[ok]] = log_softmax(out[sel[ok]] + _d_glm_ok)"
+            )
+            assert old_d in src, "glm capture hook anchor not found"
+            src = src.replace(old_d, new_d, 1)
+            old_ok = "if logp_glm is not None:\n    before = submission.model.to_numpy()"
+            new_ok = (
+                "if logp_glm is not None:\n"
+                "    STAGE_CAPTURES['glm_ok'] = True\n"
+                "    before = submission.model.to_numpy()"
+            )
+            assert old_ok in src, "glm ok hook anchor not found"
+            src = src.replace(old_ok, new_ok, 1)
+        out.append(nbf.v4.new_code_cell(src))
+    return out
+
+
+# ------------------------------------------------- V27: extra ATLAS rerankers (ws12, 2026-12-19)
+
+# Static facts of each extra reranker; the CLI (--atlas8b-*, --llama3b-*) adds weight, alpha,
+# mode, cover, top-k, variant, folds and the stage budget. Each one's inputs are found by a
+# specific glob: the training output folder name (out_leaf, with every fold it scores) and a base
+# model matched on shape AND path tokens, never shape alone (Qwen3-Embedding-8B has
+# Qwen3-8B-Base's shape: AGENTS.md, find_base). sec_per_pass is the time-guard estimate of one
+# passage x candidate x fold on one worker: measured for Qwen-4B (0.1291) and Llama-3B (0.0949,
+# reports/tier_b1_llama3b_eval.json); for the 8B split over both T4s, from ws01's measured
+# ~103 min (replace) / ~144 min (average, with ATLAS-4B) at top4_budget40 on 4,000 rows.
+RERANKERS = {
+    "atlas8b": {
+        "title": "ATLAS-8B (Qwen3-8B-Base, GenCE)",
+        "kernel": "muhammadkemalhanan/ntl-atlas-qwen8b-gence-5fold",
+        "model": "qwen-lm/qwen-3/Transformers/8b-base/1",
+        "out_leaf": "atlas_qwen8b_gence_5fold",
+        "base_spec": {"model_type": "qwen3", "hidden_size": 4096, "num_hidden_layers": 36},
+        "base_path_has": ["8b-base"],
+        "split": True,  # 16.4 GB in fp16: one worker over both T4s, folds in turn
+        "sec_per_pass": 0.18,
+        "load_s": 300.0,
+    },
+    "llama3b": {
+        "title": "ATLAS Llama-3.2-3B SimPO",
+        "kernel": "muhammadkemalhanan/ntl-atlas-llama3b-simpo-5fold",
+        "model": "hark99/unsloth-llama-3-2-3b/Transformers/default/1",
+        "out_leaf": "atlas_llama3b_simpo_5fold",
+        "base_spec": {"model_type": "llama", "hidden_size": 3072, "num_hidden_layers": 28},
+        "base_path_has": ["llama-3-2-3b"],
+        "split": False,  # one worker per T4, folds shared out like ATLAS-4B's
+        "sec_per_pass": 0.0949,
+        "load_s": 120.0,
+    },
+}
+RERANK_MODES = ("replace", "average", "second")
+
+RERANK_WORKER_SOURCE = '''
+"""Standalone worker scoring candidate classes with one V27 ATLAS reranker's folds.
+
+``--split`` puts a model too large for one T4 (Qwen3-8B-Base, 16.4 GB in fp16) over both GPUs."""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import atlas
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--name", default="rerank")
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--ckpt-dir", required=True)
+    ap.add_argument("--in-npz", required=True)
+    ap.add_argument("--out-npz", required=True)
+    ap.add_argument("--folds", required=True)
+    ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--bs", type=int, default=16)
+    ap.add_argument("--max-len", type=int, default=384)
+    ap.add_argument("--variant", default="clipped_ll")
+    ap.add_argument("--split", action="store_true")
+    args = ap.parse_args()
+
+    meta = json.loads(open(os.path.join(args.ckpt_dir, "meta.json")).read())
+    cfg = meta["cfg"]
+    in_z = np.load(args.in_npz, allow_pickle=False)
+    in_labels = in_z["labels"].astype(str).tolist()
+    assert meta["labels"] == in_labels, "reranker label order differs from blend CLASSES"
+    texts = in_z["texts"].astype(str).tolist()
+    cand = in_z["cand"].astype(np.int64)
+    probe_texts = in_z["probe_texts"].astype(str).tolist() if "probe_texts" in in_z else []
+
+    if args.gpu >= 0 and torch.cuda.is_available():
+        torch.cuda.set_device(args.gpu)
+        dev = torch.device(f"cuda:{args.gpu}")
+        amp = (
+            torch.bfloat16
+            if torch.cuda.get_device_capability(args.gpu)[0] >= 8
+            else torch.float16
+        )
+    else:
+        dev = torch.device("cpu")
+        amp = torch.float32
+    dev2 = None
+    if args.split and dev.type == "cuda" and torch.cuda.device_count() >= 2:
+        dev2 = torch.device("cuda:1")
+
+    t_load = time.time()
+    tok = atlas.load_atlas_tokenizer(args.base)
+    lm = atlas.load_causal_lm(args.base, dtype=amp, device=dev, ckpt=False, device2=dev2)
+    core = atlas.AtlasLikelihoodModel(
+        lm,
+        n_classes=len(in_labels),
+        n_prefix=int(cfg["n_prefix"]),
+        r=int(cfg["r"]),
+        alpha=float(cfg["alpha"]),
+        dropout=0.0,
+        chunk_size=int(cfg["chunk_size"]),
+        clip_tok_nll=float(cfg["clip_tok_nll"]),
+    )
+    print(f"[{args.name} gpu={args.gpu}] loaded in {time.time() - t_load:.0f} s", flush=True)
+
+    out_dict = {}
+    folds = [int(x) for x in args.folds.split(",") if x.strip()]
+    n_cls = len(in_labels)
+    for k in folds:
+        t_fold = time.time()
+        atlas.load_atlas_checkpoint(core, os.path.join(args.ckpt_dir, f"fold{k}"))
+        scores = atlas.score_candidate_classes(
+            core, tok, texts, cand, bs=args.bs, max_len=args.max_len, amp_dtype=amp
+        )
+        arr = scores[args.variant].astype(np.float32)
+        assert np.isfinite(arr).all(), f"{args.name} fold {k} non-finite candidate scores"
+        out_dict[f"fold{k}"] = arr
+        if k == 0 and probe_texts:
+            cand_all = np.broadcast_to(np.arange(n_cls, dtype=np.int64), (len(probe_texts), n_cls))
+            pscores = atlas.score_candidate_classes(
+                core, tok, probe_texts, cand_all, bs=args.bs, max_len=args.max_len, amp_dtype=amp
+            )
+            parr = pscores[args.variant].astype(np.float32)
+            assert np.isfinite(parr).all(), f"{args.name} fold 0 non-finite probe scores"
+            out_dict["probe_fold0"] = parr
+        tmp_p = f"{args.out_npz}.tmp.npz"
+        np.savez(tmp_p, **out_dict)
+        os.replace(tmp_p, args.out_npz)
+        took = time.time() - t_fold
+        print(
+            f"[{args.name} gpu={args.gpu}] fold {k} done: {arr.shape} in {took:.0f} s "
+            f"({took / max(1, arr.size):.4f} s a passage x candidate)",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+RERANK_SETUP_CODE = """
+# V27 extra ATLAS rerankers, in order; each is a no-op when its inputs are missing in the rerun
+RR_STAGES = {stages}
+RR_WORK = Path('/kaggle/temp/rerank')
+RR_WORK.mkdir(parents=True, exist_ok=True)
+RR_INPUT_ROOT = '/kaggle/input'
+"""
+
+# the blend before any ATLAS reranker: the extra rerankers pick their rows and candidates from it,
+# as ATLAS-4B does, and 'average' mode rescales what the rerankers before them added to it
+RERANK_PRE_CODE = """
+LOGP_PRE_ATLAS = logp.copy()  # V27: the blend before the ATLAS rerankers
+"""
+
+RERANK_STAGE_CODE = """
+import signal
+import subprocess
+import sys
+
+
+def rr_find_ckpt(cfg):
+    # the training output: <out_leaf>/meta.json next to a folder for every fold it scores
+    pat = f"{RR_INPUT_ROOT}/**/{cfg['out_leaf']}/meta.json"
+    hits = [h for h in sorted(glob.glob(pat, recursive=True))
+            if all(os.path.isdir(os.path.join(os.path.dirname(h), f'fold{k}')) for k in cfg['folds'])]
+    if not hits:
+        return None
+    pref = [h for h in hits if cfg['kernel'].split('/')[-1] in h] or hits
+    if len(hits) > 1:
+        print(f"{cfg['name']}: {len(hits)} checkpoint folders match, using {pref[0]}: {hits}", flush=True)
+    return os.path.dirname(pref[0])
+
+
+def rr_base_ok(cfg, d):
+    # shape AND path tokens: Qwen3-Embedding-8B has Qwen3-8B-Base's shape (see find_base)
+    low = str(d).lower()
+    if 'embedding' in low or any(t not in low for t in cfg['base_path_has']):
+        return False
+    try:
+        c = json.load(open(os.path.join(d, 'config.json')))
+    except Exception:
+        return False
+    return all(c.get(k) == v for k, v in cfg['base_spec'].items())
+
+
+def rr_find_base(cfg, meta):
+    # the folder the reranker was trained on, if mounted at the same place; else a search
+    trained = meta.get('cfg', {}).get('base_dir')
+    if trained and rr_base_ok(cfg, trained):
+        return trained
+    hits = [os.path.dirname(p) for p in sorted(glob.glob(f'{RR_INPUT_ROOT}/**/config.json', recursive=True))]
+    hits = [d for d in hits if rr_base_ok(cfg, d)]
+    if len(hits) > 1:
+        print(f"{cfg['name']}: {len(hits)} base models match, using {hits[0]}: {hits}", flush=True)
+    return hits[0] if hits else None
+
+
+def rr_stage(logp, cfg):
+    # logp with this reranker's delta (None: skipped, no inputs in the rerun, or no time)
+    name, t0 = cfg['name'], time.time()
+    if len(test) == 0:
+        print(f'{name}: empty test set; stage skipped', flush=True)
+        return None
+
+    def _missing(msg):
+        if not RERUN:
+            raise FileNotFoundError(msg)
+        print(f'{msg}; {name} stage skipped', flush=True)
+        return None
+
+    ckpt_dir = rr_find_ckpt(cfg)
+    if ckpt_dir is None:
+        return _missing(f"{name}: attach {cfg['kernel']} ({cfg['out_leaf']}/meta.json, folds {cfg['folds']})")
+    meta = json.load(open(os.path.join(ckpt_dir, 'meta.json')))
+    assert meta['labels'] == list(CLASSES), f'{name}: label order differs from CLASSES'
+    base_dir = rr_find_base(cfg, meta)
+    if base_dir is None:
+        return _missing(f"{name}: attach the base model {cfg['model']} "
+                        f"({cfg['base_spec']}, path with {cfg['base_path_has']})")
+
+    # time guard: stop before the GLM reserve and within this stage's own budget
+    reserve = GLM_SAFETY * (GLM_FIXED_S + GLM_PER_PASSAGE_S * max(1, round(GLM_COVER * len(test))))
+    deadline = min(T_START + DEADLINE_S - reserve, t0 + 60.0 * cfg['max_min'])
+
+    base_lp = globals().get('LOGP_PRE_ATLAS', logp)
+    n_sel = min(len(test), max(1, round(cfg['cover'] * len(test))))
+    topk = min(int(cfg['topk']), len(CLASSES))
+    sel = np.argsort(np.exp(base_lp).max(axis=1), kind='stable')[:n_sel]
+    cand = np.argsort(-base_lp[sel], axis=1, kind='stable')[:, :topk].astype(np.int64)
+    sel_texts = test.text.fillna('').astype(str).to_numpy()[sel].tolist()
+
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    folds = [int(k) for k in cfg['folds']]
+    if n_gpus >= 2 and not cfg['split']:
+        half = (len(folds) + 1) // 2
+        specs = [s for s in ((0, folds[:half]), (1, folds[half:])) if s[1]]
+    else:
+        specs = [(0 if n_gpus >= 1 else -1, folds)]
+    per_fold = cfg['sec_per_pass'] * n_sel * topk
+    left = deadline - time.time() - cfg['load_s']
+    most = max(len(f) for _, f in specs)
+    fit = most if per_fold <= 0 else int(left // per_fold)
+    if fit < 1:
+        print(f'{name} stage skipped: {left:.0f} s left in its budget, a fold takes about '
+              f'{per_fold:.0f} s', flush=True)
+        return None
+    if fit < most:
+        specs = [(g, f[:fit]) for g, f in specs]
+        print(f'{name}: time for {fit} of {most} folds a worker', flush=True)
+    want = sorted(k for _, f in specs for k in f)
+
+    probe_texts, probe_want = [], None
+    if not RERUN and 0 in want:
+        oof_p = os.path.join(ckpt_dir, 'oof_atlas_scores.parquet')
+        assert os.path.exists(oof_p), f'Missing {oof_p} for the commit replay check'
+        oof_df = pd.read_parquet(oof_p)
+        oof_df['id'] = oof_df['id'].astype(str)
+        tr_map = dict(zip(train.id.astype(str), train.text.fillna('').astype(str)))
+        f0 = oof_df[(oof_df['fold'] == 0) & oof_df['id'].isin(tr_map)].iloc[:24]
+        assert len(f0) >= 8, f'{name}: too few fold-0 probe rows: {len(f0)}'
+        probe_texts = [tr_map[i] for i in f0['id']]
+        probe_want = f0[[f"{cfg['variant']}__{c}" for c in CLASSES]].to_numpy(dtype=np.float64)
+
+    if torch.cuda.is_available():
+        gc.collect()
+        torch.cuda.empty_cache()
+    in_npz = RR_WORK / f'{name}_in.npz'
+    np.savez(
+        in_npz,
+        texts=np.asarray(sel_texts, dtype=np.str_),
+        cand=cand,
+        labels=np.asarray(list(CLASSES), dtype=np.str_),
+        probe_texts=np.asarray(probe_texts, dtype=np.str_),
+    )
+    env = dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', TOKENIZERS_PARALLELISM='false')
+    procs = []
+    for gpu, flist in specs:
+        out_p = RR_WORK / f'{name}_out_g{gpu}.npz'
+        if out_p.exists():
+            out_p.unlink()
+        cmd = [
+            sys.executable, '-u', str(RR_WORK / 'rerank_worker.py'),
+            '--name', name,
+            '--base', str(base_dir),
+            '--ckpt-dir', str(ckpt_dir),
+            '--in-npz', str(in_npz),
+            '--out-npz', str(out_p),
+            '--folds', ','.join(str(k) for k in flist),
+            '--gpu', str(gpu),
+            '--bs', str(int(meta['cfg'].get('eval_bs', 16))),
+            '--max-len', str(int(meta['cfg'].get('max_len', 384))),
+            '--variant', cfg['variant'],
+        ] + (['--split'] if cfg['split'] else [])
+        procs.append((gpu, subprocess.Popen(cmd, env=env, start_new_session=True), out_p))
+
+    def _stop_all():
+        for _, p, _ in procs:
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except Exception:
+                    p.terminate()
+        for _, p, _ in procs:
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=15)
+                except Exception:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except Exception:
+                        p.kill()
+                    p.wait()
+
+    codes = {}
+    try:
+        for gpu, p, _ in procs:
+            codes[gpu] = p.wait(timeout=max(1.0, deadline - time.time()))
+    except subprocess.TimeoutExpired:
+        _stop_all()
+        print(f'{name} stage reached its deadline; merging the folds done', flush=True)
+    except BaseException:
+        _stop_all()
+        raise
+
+    fold_arrs, done, probe_got = [], [], None
+    for _, _, out_p in procs:
+        if not out_p.exists():
+            continue
+        with np.load(out_p, allow_pickle=False) as z:
+            for k in want:
+                if f'fold{k}' in z:
+                    arr = z[f'fold{k}'].astype(np.float64)
+                    if arr.shape == (n_sel, topk) and np.isfinite(arr).all():
+                        fold_arrs.append(arr)
+                        done.append(k)
+            if 'probe_fold0' in z:
+                probe_got = z['probe_fold0'].astype(np.float64)
+    if not fold_arrs:
+        msg = f'{name} stage finished no valid folds (codes={codes})'
+        if not RERUN:
+            raise RuntimeError(msg)
+        print(msg, flush=True)
+        return None
+    if not RERUN:
+        assert sorted(done) == want, f'{name}: incomplete commit folds {sorted(done)} of {want}'
+        if probe_want is not None:
+            assert probe_got is not None and probe_got.shape == probe_want.shape
+            g_c = probe_got - probe_got.mean(axis=1, keepdims=True)
+            w_c = probe_want - probe_want.mean(axis=1, keepdims=True)
+            gap = np.abs(g_c - w_c)
+            same_top = float((g_c.argmax(1) == w_c.argmax(1)).mean())
+            ok = float(gap.max()) < cfg['probe_max_gap'] and same_top >= cfg['probe_min_top']
+            info = {'status': 'OK' if ok else 'MISMATCH', 'rows': int(len(probe_want)),
+                    'same_top': round(same_top, 4), 'mean_gap': round(float(gap.mean()), 4),
+                    'max_gap': round(float(gap.max()), 4), 'variant': cfg['variant']}
+            if 'replay_save' in globals():
+                replay_save(f'{name}_fold0', info)
+            print(f"REPLAY {info['status']} {name}_fold0: {info}", flush=True)
+            assert ok, f'{name}: fold-0 probe check failed: {info}'
+
+    ll = np.mean(fold_arrs, axis=0)
+    delta = np.zeros_like(logp)
+    delta[sel[:, None], cand] = cfg['alpha'] * (ll - ll.mean(axis=1, keepdims=True))
+    prev_ok = globals().get('logp_atlas') is not None
+    if cfg['mode'] == 'average' and prev_ok:
+        keep, w = 1.0 - cfg['mix'], cfg['mix'] * cfg['weight']
+    else:  # 'second', 'replace', or 'average' with no ATLAS-4B result: this reranker alone
+        keep, w = 1.0, cfg['weight']
+    out = base_lp + keep * (logp - base_lp) + w * delta
+    print(f"{name} stage ({cfg['mode']}, keep={keep:.4f}, w={w:.4f}): {len(done)} folds "
+          f"{sorted(done)} ({cfg['variant']}) scored {n_sel}x{topk} in {time.time() - t0:.0f} s "
+          f'(codes={codes})', flush=True)
+    return log_softmax(out)
+
+
+for _rr in RR_STAGES:
+    try:
+        logp_rr = rr_stage(logp, _rr)
+    except Exception as e:
+        if not RERUN:
+            raise
+        logp_rr = None
+        print(f"{_rr['name']} stage failed; the blend continues without it: {e!r}", flush=True)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if logp_rr is not None:
+        before = submission.model.to_numpy()
+        logp = logp_rr
+        submission = write_submission(logp)
+        print(f"the {_rr['name']} reranker changed {(submission.model.to_numpy() != before).sum()} "
+              'predictions', flush=True)
+"""
+
+
+def rerank_cells(stages: list[dict]) -> list:
+    """V27 extra ATLAS rerankers (``stages``, in order), after ATLAS-4B and before glm_stage."""
+    md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
+    parts = [
+        f"`{s['name']}` ({RERANKERS[s['name']]['title']}, mode `{s['mode']}`, "
+        f"`w={s['weight']}`, `alpha={s['alpha']}`"
+        + (f", `mix={s['mix']}`" if s["mode"] == "average" else "")
+        + f", bottom {s['cover']:.0%} by max(p), top-{s['topk']}, folds {s['folds']}, "
+        f"budget {s['max_min']} min)"
+        for s in stages
+    ]
+    return [
+        md(
+            "## V27 extra ATLAS rerankers (copied from `name_that_llm/atlas.py`)\n\n"
+            + "; ".join(parts)
+            + ". Each picks its rows and candidates from the blend before the ATLAS rerankers, "
+            "stops at the GLM reserve or its own budget (merging the folds done), and is skipped "
+            "in the rerun when its inputs are missing or it fails. `replace` runs instead of "
+            "ATLAS-4B; `average` gives ATLAS-4B `1 - mix` of its delta and this reranker "
+            "`mix * w`; `second` adds `w` on top."
+        ),
+        code(RERANK_SETUP_CODE.format(stages=repr(stages)).strip() + "\n"),
+        code("%%writefile /kaggle/temp/rerank/atlas.py\n" + module_body(atlas)),
+        code(
+            "%%writefile /kaggle/temp/rerank/rerank_worker.py\n"
+            + RERANK_WORKER_SOURCE.strip()
+            + "\n"
+        ),
+        code(RERANK_STAGE_CODE.strip() + "\n"),
+    ]
+
+
+def rerank_cfg(
+    name: str,
+    weight: float,
+    mode: str,
+    alpha: float,
+    mix: float,
+    cover: float,
+    topk: int,
+    variant: str,
+    folds: str,
+    max_min: float,
+    sec_per_pass: float,
+    probe_max_gap: float = 0.05,
+) -> dict:
+    """One extra reranker's stage settings from its CLI flags (validated)."""
+    reg = RERANKERS[name]
+    assert mode in RERANK_MODES, f"--{name}-mode must be one of {RERANK_MODES}, not {mode!r}"
+    assert alpha > 0, f"give --{name}-alpha (the score temperature fitted out-of-fold)"
+    assert variant in ("clipped_ll", "mean_ll", "sum_ll"), variant
+    assert 0 < cover <= 1 and topk >= 2, (cover, topk)
+    assert mode != "average" or 0 < mix <= 1, f"--{name}-mix must be in (0, 1]"
+    fold_list = [int(k) for k in folds.split(",") if k.strip()]
+    assert fold_list and set(fold_list) <= set(range(5)), folds
+    assert len(set(fold_list)) == len(fold_list), folds
+    assert max_min > 0, max_min
+    return {
+        "name": name,
+        "mode": mode,
+        "weight": float(weight),
+        "alpha": float(alpha),
+        "mix": float(mix),
+        "cover": float(cover),
+        "topk": int(topk),
+        "variant": variant,
+        "folds": fold_list,
+        "max_min": float(max_min),
+        "sec_per_pass": float(sec_per_pass if sec_per_pass > 0 else reg["sec_per_pass"]),
+        "load_s": float(reg["load_s"]),
+        "split": bool(reg["split"]),
+        "kernel": reg["kernel"],
+        "model": reg["model"],
+        "out_leaf": reg["out_leaf"],
+        "base_spec": dict(reg["base_spec"]),
+        "base_path_has": list(reg["base_path_has"]),
+        "probe_max_gap": float(probe_max_gap),
+        "probe_min_top": 0.90,
+    }
+
+
+# ------------------------------------------------- V27: exact 6-adapter ensembles (no soup)
+
+# --lora-ens6 NAME scores that member's full fit and five folds one by one and averages their
+# log-probabilities (the exact ensemble the blend weights were fitted on) instead of the souped
+# single pass. Soup and ensemble give the same top label on the speed bench, but differ in
+# calibration; the exact ensemble costs about 6 passes (14B pipelined: about 0.089 s a passage an
+# adapter, about 36 min for 4,000 passages; reports/lora_t4_speed_bench.json).
+ENS6_MAIN_SOUP_OLD = "    use_soup = LORA_SOUP and not use_cent and len(LORA_ADAPTERS[name]) > 1\n"
+ENS6_MAIN_SOUP_NEW = (
+    "    use_soup = (LORA_SOUP and not use_cent and len(LORA_ADAPTERS[name]) > 1\n"
+    "                and name not in LORA_ENS6)\n"
+)
+ENS6_MAIN_LOOP_OLD = (
+    "        for adapter in LORA_ADAPTERS[name]:\n"
+    "            assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)\n"
+    "            load_checkpoint(lora_model, adapter)\n"
+)
+ENS6_MAIN_GUARD = (
+    "        for adapter in LORA_ADAPTERS[name]:\n"
+    "            if name in LORA_ENS6 and logps and time.time() - T_START > LORA_ENS6_MAX_S:\n"
+    "                print(f'{name}: exact-ensemble budget spent after {len(logps)} of '\n"
+    "                      f'{len(LORA_ADAPTERS[name])} adapters', flush=True)\n"
+    "__REPLAY_TRIM__"
+    "                break\n"
+    "            assert json.load(open(f'{adapter}/meta.json'))['labels'] == list(CLASSES)\n"
+    "            load_checkpoint(lora_model, adapter)\n"
+)
+ENS6_REPLAY_TRIM = (
+    "                probes = {k: v for k, v in probes.items() if k in {p[0] for p in pairs}}\n"
+)
+ENS6_LATE_SOUP_OLD = "    use_soup = globals().get('LORA_SOUP', False) and len(adapters) > 1\n"
+ENS6_LATE_SOUP_NEW = (
+    "    use_soup = (globals().get('LORA_SOUP', False) and len(adapters) > 1\n"
+    "                and name not in globals().get('LORA_ENS6', ()))\n"
+)
+
+
+def _ens6_patch(src: str, old: str, new: str) -> str:
+    assert src.count(old) == 1, f"ens6 anchor not found exactly once: {old!r}"
+    return src.replace(old, new, 1)
+
+
+# ------------------------------------------------- V27: presets and the blend-parameter JSON
+
+# V25 (0.712 public), exactly as built (modeling/v26_verify.py V25_CLI_ARGS). V27 branches from it,
+# not from V26 (0.704): A3b (--atlas-adaptive-budget) and A3a (--stacker-sigma) stay off.
+V25_PARAMS = {
+    "lora": ["lora_out_14b_full=0.3275"],
+    "lora_temp": ["lora_out_14b_full=1.6615", "lora_out_gemma4_12b_step4=1.7678"],
+    "late_lora": ["lora_out_gemma4_12b_step4=0.16375:lora_out_14b_full"],
+    "pool_clean": True,
+    "lora_soup": True,
+    "lora_pipeline": True,
+    "t_svm": 3.5298,
+    "w_svm": 0.1176,
+    "modernbert_w": 0.14,
+    "modernbert_temp": 1.0797,
+    "modernbert_dir": "modernbert_out",
+    "groups": True,
+    "group_embed": False,
+    "centre_f": 0.0,
+    "assign": False,
+    "native_w": 0.4203,
+    "native_temp": 1.0259,
+    "wemm_w": 0.2254,
+    "wemm_temp": 1.0411,
+    "atlas_w": 0.25,
+    "atlas_alpha": 41.96,
+    "atlas_cover": 0.4,
+    "atlas_topk": 4,
+    "atlas_variant": "clipped_ll",
+    "glm_cover": 0.3,
+    "glm_weight": 1.25,
+    "glm_c": 1.0,
+    "glm_c18": 0.02,
+    "glm_mode": "hybrid_rbf_svc",
+    "glm_w18": 0.35,
+    "glm_llr_cap": 2.0,
+    "glm_prefix": "user-turn",
+    "glm_features": "pb115",
+    "balance": 0.0,
+    "replay_rows": 24,
+    "svm_check": True,
+}
+PRESETS = {
+    "v25": V25_PARAMS,
+    "v27": {**V25_PARAMS, "atlas_adaptive_budget": 0.0, "stacker_sigma": 0.0},
+}
+
+# --blend-params FILE (ws06 writes reports/v27_ws06_params.json):
+#   {"schema": "ntl-v27-blend-params/1",       required, exact
+#    "params": {"<main() parameter>": value},  required: the snake_case name of any CLI option
+#    ...}                                      anything else (source, tag, gate, notes) is ignored
+# Scalars take the option's type (float, int, bool, str, path). The repeatable options take a
+# mapping: lora / lora_temp / lora_cent / lora_cent_temp {member: number}, late_lora {member:
+# {"share": x, "source": member}} or {member: "x:source"}, lora_ens6 [member, ...].
+# Precedence: built-in defaults < --preset < --blend-params < options given on the command line.
+BLEND_PARAMS_SCHEMA = "ntl-v27-blend-params/1"
+NOT_PARAMS = ("ctx", "path", "push_dir", "preset", "blend_params")
+MAP_PARAMS = ("lora", "lora_temp", "lora_cent", "lora_cent_temp")
+
+
+def load_blend_params(path: Path, signature: inspect.Signature) -> dict:
+    """The ``params`` of a blend-parameter JSON as main() keyword values (validated)."""
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert isinstance(doc, dict) and doc.get("schema") == BLEND_PARAMS_SCHEMA, (
+        f"{path}: 'schema' must be {BLEND_PARAMS_SCHEMA!r}"
+    )
+    params = doc.get("params")
+    assert isinstance(params, dict) and params, f"{path}: 'params' must be a non-empty object"
+    out = {}
+    for key, val in params.items():
+        assert key in signature.parameters and key not in NOT_PARAMS, (
+            f"{path}: unknown or forbidden parameter {key!r}"
+        )
+        if key in MAP_PARAMS:
+            assert isinstance(val, dict), f"{path}: {key} must map member -> number"
+            out[key] = [f"{k}={float(v)!r}" for k, v in val.items()]
+        elif key == "late_lora":
+            assert isinstance(val, dict), f"{path}: late_lora must map member -> share:source"
+            out[key] = [
+                f"{k}={float(v['share'])!r}:{v['source']}" if isinstance(v, dict) else f"{k}={v}"
+                for k, v in val.items()
+            ]
+        elif key == "lora_ens6":
+            assert isinstance(val, list) and all(isinstance(v, str) for v in val), key
+            out[key] = list(val)
+        else:
+            want = signature.parameters[key].annotation
+            if isinstance(val, bool) or want is bool:
+                assert isinstance(val, bool) and want is bool, f"{path}: {key} type {val!r}"
+                out[key] = val
+            elif want is float:
+                assert isinstance(val, (int, float)), f"{path}: {key} must be a number"
+                out[key] = float(val)
+            elif want is int:
+                assert isinstance(val, int), f"{path}: {key} must be an integer"
+                out[key] = val
+            elif want is str:
+                assert isinstance(val, str), f"{path}: {key} must be a string"
+                out[key] = val
+            else:  # paths: Path | None
+                assert val is None or isinstance(val, str), f"{path}: {key} must be a path"
+                out[key] = None if val is None else Path(val)
+    return out
+
+
+def resolve_params(ctx, preset: str, blend_params: Path | None) -> dict:
+    """main()'s keyword values with ``preset`` and ``blend_params`` applied to every option not
+    given on the command line."""
+    sig = inspect.signature(main)
+    params = {k: v for k, v in ctx.params.items() if k != "ctx"}
+    for key, val in params.items():  # ctx.params holds paths as str and lists as tuples
+        ann = sig.parameters[key].annotation
+        if isinstance(val, str) and (ann is Path or ann == Path | None):
+            params[key] = Path(val)
+        elif isinstance(val, tuple):
+            params[key] = list(val)
+    over = {}
+    if preset:
+        assert preset in PRESETS, f"--preset must be one of {sorted(PRESETS)}"
+        over.update(PRESETS[preset])
+    if blend_params is not None:
+        over.update(load_blend_params(blend_params, sig))
+    for key, val in over.items():
+        assert key in params, key
+        src = ctx.get_parameter_source(key)
+        if src is None or src.name != "COMMANDLINE":
+            params[key] = val
+    if preset == "v27":
+        assert params["atlas_adaptive_budget"] == 0.0 and params["stacker_sigma"] == 0.0, (
+            "V27 branches from V25 (0.712), not V26 (0.704): A3b and A3a stay off"
+        )
+    params["preset"], params["blend_params"] = "", None
+    return params
+
+
+# ------------------------------------------------- V27: alternative GLM GGUF segments
+
+
+def load_glm_segments(path: Path) -> dict:
+    """An alternative to kaggle_glm_features.SEGMENTS: {dataset ref: [[file name, bytes], ...]}.
+    The names must start with flash_ or glm53_ (glm_inputs sorts them by that) and end in .gguf."""
+    seg = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert isinstance(seg, dict) and seg, f"{path}: not a {{dataset: [[name, bytes], ...]}} map"
+    names = []
+    for ref, files in seg.items():
+        assert isinstance(ref, str) and ref.count("/") == 1, f"{path}: bad dataset ref {ref!r}"
+        for name, size in files:
+            assert isinstance(name, str) and name.endswith(".gguf"), f"{path}: {name!r}"
+            assert name.startswith(("flash_", "glm53_")), f"{path}: {name!r}"
+            assert isinstance(size, int) and size > 0, f"{path}: {name} size {size!r}"
+            names.append(name)
+    assert len(set(names)) == len(names), f"{path}: duplicate segment names"
+    assert any(n.startswith("flash_") for n in names), f"{path}: no flash_ segments"
+    assert any(n.startswith("glm53_") for n in names), f"{path}: no glm53_ segments"
+    return seg
 
 
 def build(
@@ -1654,6 +3101,10 @@ def build(
     lora_soup: bool = False,
     lora_pipeline: bool = False,
     atlas_cfg: dict | None = None,
+    stacker_cfg: dict | None = None,
+    rerank_stages: list[dict] | None = None,
+    lora_ens6: list[str] | None = None,
+    lora_ens6_max_s: float = 7200.0,
 ) -> nbf.NotebookNode:
     """The submission notebook; ``lora_weights`` ({checkpoint folder: weight}) adds LoRA members,
     ``lora_temps`` ({checkpoint folder: T}) divides each LoRA member's logits by T before
@@ -1667,7 +3118,27 @@ def build(
     ``svm_check`` refits the SVM without fold 0 there. ``late_lora`` ({checkpoint folder: {share,
     source, temp}}) scores LoRA members after the experts, each taking ``share`` of the weight of
     ``source``, a member of ``lora_weights``. ``drop_after_ruling`` keeps every Open Pool text made
-    through Kaggle's Benchmarks proxy after staff's ruling out of the SVM's sample."""
+    through Kaggle's Benchmarks proxy after staff's ruling out of the SVM's sample.
+    V27: ``rerank_stages`` (rerank_cfg dicts) adds extra ATLAS rerankers after ATLAS-4B (a
+    ``replace`` stage drops ATLAS-4B's cells); ``lora_ens6`` (member names) scores those members
+    as the exact mean of their 6 adapters instead of the soup, the main-loop ones within
+    ``lora_ens6_max_s`` seconds of T_START. With all three unset the notebook is unchanged."""
+    rerank_stages = list(rerank_stages or [])
+    lora_ens6 = list(lora_ens6 or [])
+    if rerank_stages:
+        assert glm and stacker_cfg is None, "extra rerankers need the GLM notebook, without A3a"
+        assert not (atlas_cfg and atlas_cfg.get("adaptive_budget", 0.0) > 0), (
+            "extra rerankers are built on the fixed top-k ATLAS-4B (A3b off)"
+        )
+        assert sum(s["mode"] == "replace" for s in rerank_stages) <= 1, "one replace stage at most"
+        assert all(s["mode"] != "average" or atlas_cfg for s in rerank_stages), (
+            "'average' needs ATLAS-4B (--atlas-w > 0)"
+        )
+    if lora_ens6:
+        assert glm and lora_soup, "--lora-ens6 changes the souped GLM notebook (T_START, soup)"
+        unknown = set(lora_ens6) - set(lora_weights or {}) - set(late_lora or {})
+        assert not unknown, f"--lora-ens6 names no LoRA member: {sorted(unknown)}"
+        assert not set(lora_ens6) & set(lora_cent_weights or {}), "centred members are not souped"
     lora_cent_weights = {k: float(w) for k, w in (lora_cent_weights or {}).items() if w > 0}
     lora_weights = {
         k: float(w) for k, w in (lora_weights or {}).items() if w > 0 or k in lora_cent_weights
@@ -1791,6 +3262,13 @@ def build(
             "print('competition data:', COMP)\nprint('open pool:', POOL)"
             + (LORA_SETUP_CODE if use_lora else "")
             + (LATE_LORA_SETUP_CODE.replace("__LATE__", repr(late_lora)) if late_lora else "")
+            + (
+                "\n# V27: members scored as the exact mean of their adapters, not the soup; the\n"
+                "# main loop stops adding adapters LORA_ENS6_MAX_S after T_START\n"
+                f"LORA_ENS6, LORA_ENS6_MAX_S = {lora_ens6!r}, {float(lora_ens6_max_s)!r}\n"
+                if lora_ens6
+                else ""
+            )
         ),
         md("## Features (copied from `name_that_llm/features.py`)"),
         code(module_body(features)),
@@ -1990,6 +3468,17 @@ def build(
             ),
             *([code(LATE_LORA_FN_CODE.strip() + "\n")] if late_lora else []),
         ]
+        if lora_ens6:  # V27: no soup for these members, within a time budget
+            i = next(
+                j
+                for j, c in enumerate(cells)
+                if c.cell_type == "code" and ENS6_MAIN_SOUP_OLD in c.source
+            )
+            src = _ens6_patch(cells[i].source, ENS6_MAIN_SOUP_OLD, ENS6_MAIN_SOUP_NEW)
+            guard = ENS6_MAIN_GUARD.replace(
+                "__REPLAY_TRIM__", ENS6_REPLAY_TRIM if use_replay else ""
+            )
+            cells[i] = code(_ens6_patch(src, ENS6_MAIN_LOOP_OLD, guard))
     if modernbert_cfg and float(modernbert_cfg.get("weight", 0.0)) > 0:
         cells += [
             md(
@@ -2034,14 +3523,44 @@ def build(
                     code(GROUP_EMBED_CODE.strip() + "\n"),
                 ]
         glm_part = glm_cells(glm)
+        native_c = native_cells(groups) if groups and experts(groups) else []
+        late_c = late_lora_cells(late_lora) if late_lora else []
+        atlas_c = atlas_cells(atlas_cfg) if atlas_cfg else []
+        glm_last = [glm_part[-1]]
+        stacker_c = []
+        if stacker_cfg is not None:
+            native_c = _inject_capture_hooks(native_c, "native")
+            late_c = _inject_capture_hooks(late_c, "late_lora")
+            atlas_c = _inject_capture_hooks(atlas_c, "atlas")
+            glm_last = _inject_capture_hooks(glm_last, "glm")
+            stacker_c = stacker_cells(stacker_cfg)
+        if lora_ens6 and late_c:
+            late_c = [
+                code(_ens6_patch(c.source, ENS6_LATE_SOUP_OLD, ENS6_LATE_SOUP_NEW))
+                if c.cell_type == "code" and ENS6_LATE_SOUP_OLD in c.source
+                else c
+                for c in late_c
+            ]
+        rerank_c = []
+        if rerank_stages:  # V27: the pre-ATLAS blend, ATLAS-4B (unless replaced), the extras
+            if any(s["mode"] == "replace" for s in rerank_stages):
+                atlas_c = []
+            atlas_c = [code(RERANK_PRE_CODE.strip() + "\n"), *atlas_c]
+            rerank_c = rerank_cells(rerank_stages)
         cells += [
             md("## Blend, balance, write `submission.parquet`"),
-            code(blend_code(groups).strip() + "\n"),
+            code(
+                blend_code(groups).strip()
+                + ("\n" + STACKER_CAPTURE_INIT_CODE.strip() if stacker_cfg is not None else "")
+                + "\n"
+            ),
             *glm_part[:-1],
-            *(native_cells(groups) if groups and experts(groups) else []),
-            *(late_lora_cells(late_lora) if late_lora else []),
-            *(atlas_cells(atlas_cfg) if atlas_cfg else []),
-            glm_part[-1],
+            *native_c,
+            *late_c,
+            *atlas_c,
+            *rerank_c,
+            *glm_last,
+            *stacker_c,
         ]
         return nbf.v4.new_notebook(
             cells=cells,
@@ -2115,13 +3634,36 @@ PUSH_DIR_OPT = typer.Option(
     help="A pulled copy of the Kaggle notebook (kaggle kernels pull <id> -p <dir> -m): its "
     "notebook is replaced and the GLM inputs are added to its kernel-metadata.json.",
 )
+BLEND_PARAMS_OPT = typer.Option(
+    None,
+    help=f"V27: a JSON of option values ({BLEND_PARAMS_SCHEMA!r}, e.g. "
+    "reports/v27_ws06_params.json): {'schema': ..., 'params': {'<option_name>': value}}. "
+    "Overrides --preset; options given on the command line override it.",
+)
+LORA_ENS6_OPT = typer.Option(
+    [],
+    help="V27: score this LoRA member (e.g. lora_out_14b_full, lora_out_gemma4_12b_step4) as "
+    "the exact mean of its 6 adapters instead of the soup. Repeatable.",
+)
+GLM_SEGMENTS_OPT = typer.Option(
+    None,
+    help="V27: JSON {dataset: [[file, bytes], ...]} of alternative GLM GGUF segments "
+    "(flash_* and glm53_*), replacing the IQ3_XXS ones in the notebook and push dir.",
+)
 
 
 def add_glm_sources(meta: dict, glm: dict) -> dict:
     """The GLM stage's inputs added to a notebook's kernel-metadata.json (each once)."""
     user = meta["id"].split("/")[0]
     _, kind, slug = GLM_FEATURE_SETS[glm["prefix"]]
-    extra = {"dataset_sources": [*SEGMENT_DATASETS], "kernel_sources": [BINARY_NOTEBOOK]}
+    seg_refs = list(glm.get("segments", SEGMENTS))
+    if "segments" in glm:  # V27: an alternative quantization replaces the IQ3_XXS segments
+        meta["dataset_sources"] = [
+            s
+            for s in meta.get("dataset_sources", [])
+            if s not in SEGMENT_DATASETS or s in seg_refs
+        ]
+    extra = {"dataset_sources": seg_refs, "kernel_sources": [BINARY_NOTEBOOK]}
     extra[kind].append(f"{user}/{slug}")
     if glm.get("features") == "pb115":
         extra["dataset_sources"].append(PB115_DATASET)
@@ -2142,6 +3684,7 @@ def add_native_sources(meta: dict, groups: dict) -> dict:
 
 @app.command()
 def main(
+    ctx: typer.Context,
     path: Path = NOTEBOOK_PATH,
     lora: list[str] = LORA_OPTION,
     lora_temp: list[str] = LORA_TEMP_OPTION,
@@ -2261,8 +3804,107 @@ def main(
     atlas_variant: str = typer.Option(
         "clipped_ll", help="ATLAS-4B score variant: clipped_ll, mean_ll, or sum_ll."
     ),
+    atlas_adaptive_budget: float = typer.Option(
+        0.0,
+        help="A3b selection-safe conformal adaptive top-k mean passes/row budget "
+        "(0: disabled, fixed top-k mode).",
+    ),
+    atlas_thr_easy: float = typer.Option(
+        0.0, help="A3b nested-fit easy-row top1 probability threshold (k=0 above this)."
+    ),
+    atlas_q_aps: float = typer.Option(
+        0.0, help="A3b nested-fit APS cumulative probability threshold."
+    ),
+    atlas_max_mean_passes: float = typer.Option(
+        1.35,
+        help="A3b hard runtime safety cap: binary-search q_aps downward ONLY if test mean passes/row exceeds this.",
+    ),
+    stacker_sigma: float = typer.Option(
+        0.0,
+        help="A3a shrinkage-anchored Bayesian hierarchical stacker prior sigma (0: disabled).",
+    ),
+    stacker_mode: str = typer.Option(
+        "tfidf",
+        help="A3a stacker parameter mode: 'tfidf', 'plain', or 'routed' (group_size>=2 uses ms_tf, singleton uses ms_p).",
+    ),
+    preset: str = typer.Option(
+        "",
+        help="V27: start from a known build's options: 'v27' (V25's exact configuration, A3b and "
+        "A3a off) or 'v25'. Options given on the command line and --blend-params override it.",
+    ),
+    blend_params: Path | None = BLEND_PARAMS_OPT,
+    atlas8b_w: float = typer.Option(
+        0.0, help="V27: weight of the 5-fold ATLAS-8B (Qwen3-8B-Base GenCE) reranker (0: off)."
+    ),
+    atlas8b_mode: str = typer.Option(
+        "second",
+        help="V27: ATLAS-8B's role: 'replace' (instead of ATLAS-4B), 'average' (ATLAS-4B gets "
+        "1 - mix of its delta, ATLAS-8B mix * w) or 'second' (added after ATLAS-4B).",
+    ),
+    atlas8b_alpha: float = typer.Option(0.0, help="V27: temperature multiplier on ATLAS-8B LL."),
+    atlas8b_mix: float = typer.Option(0.5, help="V27: ATLAS-8B's share in 'average' mode."),
+    atlas8b_cover: float = typer.Option(
+        0.0, help="V27: bottom share of passages by max(p) ATLAS-8B scores (0: --atlas-cover)."
+    ),
+    atlas8b_topk: int = typer.Option(
+        0, help="V27: candidate classes a passage for ATLAS-8B (0: --atlas-topk)."
+    ),
+    atlas8b_variant: str = typer.Option("clipped_ll", help="V27: ATLAS-8B score variant."),
+    atlas8b_folds: str = typer.Option("0,1,2,3,4", help="V27: ATLAS-8B folds to average."),
+    atlas8b_max_min: float = typer.Option(
+        120.0, help="V27: ATLAS-8B stage budget in minutes (it also stops at the GLM reserve)."
+    ),
+    atlas8b_sec_per_pass: float = typer.Option(
+        0.0, help="V27: ATLAS-8B time-guard estimate, s a passage x candidate x fold (0: 0.18)."
+    ),
+    llama3b_w: float = typer.Option(
+        0.0, help="V27: weight of the 5-fold Llama-3.2-3B SimPO ATLAS reranker (0: off)."
+    ),
+    llama3b_mode: str = typer.Option(
+        "second", help="V27: Llama-3B ATLAS's role: 'second', 'average' or 'replace'."
+    ),
+    llama3b_alpha: float = typer.Option(
+        24.4592,
+        help="V27: temperature multiplier on Llama-3B ATLAS LL (clipped_ll fit, "
+        "reports/tier_b1_llama3b_eval.json).",
+    ),
+    llama3b_mix: float = typer.Option(0.5, help="V27: Llama-3B's share in 'average' mode."),
+    llama3b_cover: float = typer.Option(
+        0.0, help="V27: bottom share of passages Llama-3B scores (0: --atlas-cover)."
+    ),
+    llama3b_topk: int = typer.Option(
+        0, help="V27: Llama-3B candidates a passage (0: --atlas-topk)."
+    ),
+    llama3b_variant: str = typer.Option("clipped_ll", help="V27: Llama-3B score variant."),
+    llama3b_folds: str = typer.Option("0,1,2,3,4", help="V27: Llama-3B folds to average."),
+    llama3b_max_min: float = typer.Option(
+        60.0, help="V27: Llama-3B stage budget in minutes (it also stops at the GLM reserve)."
+    ),
+    llama3b_sec_per_pass: float = typer.Option(
+        0.0, help="V27: Llama-3B time-guard estimate, s a passage x candidate x fold (0: 0.0949)."
+    ),
+    lora_ens6: list[str] = LORA_ENS6_OPT,
+    lora_ens6_max_h: float = typer.Option(
+        2.0,
+        help="V27: the main LoRA loop stops adding --lora-ens6 adapters this many hours after "
+        "T_START (late members stop at the GLM reserve as before).",
+    ),
+    glm_segments: Path | None = GLM_SEGMENTS_OPT,
+    glm_fixed_s: float = typer.Option(
+        0.0, help=f"V27: GLM fixed cost for the time guards, s (0: {GLM_FIXED_S})."
+    ),
+    glm_per_passage_s: float = typer.Option(
+        0.0, help=f"V27: GLM cost a passage for the time guards, s (0: {GLM_PER_PASSAGE_S})."
+    ),
+    glm_check_tol: float = typer.Option(
+        0.0,
+        help="V27: largest Flash lp_mean gap the commit's GLM check passages may show "
+        "(0: 0.05 as in V25); for an alternative quantization.",
+    ),
     push_dir: Path = PUSH_DIR_OPT,
 ):
+    if preset or blend_params is not None:  # V27: fill the options not given, then build
+        return main(None, **resolve_params(ctx, preset, blend_params))
     weights = {k: float(w) for k, w in (s.split("=", 1) for s in lora)}
     temps = {k: float(t) for k, t in (s.split("=", 1) for s in lora_temp)}
     late = {}
@@ -2294,6 +3936,19 @@ def main(
         if glm_cover > 0
         else None
     )
+    if glm:  # V27: each key only when set, so that a build without them is unchanged
+        if glm_segments is not None:
+            glm["segments"] = load_glm_segments(glm_segments)
+        if glm_fixed_s > 0:
+            glm["fixed_s"] = float(glm_fixed_s)
+        if glm_per_passage_s > 0:
+            glm["per_passage_s"] = float(glm_per_passage_s)
+        if glm_check_tol > 0:
+            glm["check_tol"] = float(glm_check_tol)
+    else:
+        assert glm_segments is None and glm_fixed_s == glm_per_passage_s == glm_check_tol == 0, (
+            "the GLM options need --glm-cover > 0"
+        )
     group_steps = (
         {
             "centre": centre_f,
@@ -2321,6 +3976,10 @@ def main(
             "cover": atlas_cover,
             "topk": atlas_topk,
             "variant": atlas_variant,
+            "adaptive_budget": atlas_adaptive_budget,
+            "thr_easy": atlas_thr_easy,
+            "q_aps": atlas_q_aps,
+            "max_mean_passes": atlas_max_mean_passes,
         }
         if atlas_w > 0
         else None
@@ -2328,6 +3987,66 @@ def main(
     if atlas_cfg:
         assert glm, "ATLAS-4B stage is wired onto the GLM notebook"
         assert atlas_variant in ("clipped_ll", "mean_ll", "sum_ll"), atlas_variant
+        if atlas_adaptive_budget > 0.0:
+            assert 0.0 < atlas_thr_easy < 1.0, atlas_thr_easy
+            assert 0.0 < atlas_q_aps <= 1.0, atlas_q_aps
+            assert atlas_max_mean_passes > 0.0, atlas_max_mean_passes
+    stacker_cfg = None
+    if stacker_sigma > 0.0:
+        assert glm and atlas_cfg and late_lora and group_steps, (
+            "A3a stacker requires GLM, ATLAS-4B, late Gemma-4, and native expert stages"
+        )
+        assert stacker_mode in ("tfidf", "plain", "routed"), stacker_mode
+        _skey = (round(stacker_sigma, 4), stacker_mode)
+        assert _skey in STACKER_PARAMS, (
+            f"No verified embedded stacker params for {_skey}; available: {sorted(STACKER_PARAMS)}"
+        )
+        stacker_cfg = STACKER_PARAMS[_skey]
+    rerank_stages = []  # V27: ATLAS-8B first (it may replace or average ATLAS-4B), then Llama-3B
+    for name, w, mode, alpha, mix, cover, topk, variant, folds, max_min, spp in (
+        (
+            "atlas8b",
+            atlas8b_w,
+            atlas8b_mode,
+            atlas8b_alpha,
+            atlas8b_mix,
+            atlas8b_cover,
+            atlas8b_topk,
+            atlas8b_variant,
+            atlas8b_folds,
+            atlas8b_max_min,
+            atlas8b_sec_per_pass,
+        ),
+        (
+            "llama3b",
+            llama3b_w,
+            llama3b_mode,
+            llama3b_alpha,
+            llama3b_mix,
+            llama3b_cover,
+            llama3b_topk,
+            llama3b_variant,
+            llama3b_folds,
+            llama3b_max_min,
+            llama3b_sec_per_pass,
+        ),
+    ):
+        if w > 0:
+            rerank_stages.append(
+                rerank_cfg(
+                    name,
+                    w,
+                    mode,
+                    alpha,
+                    mix,
+                    cover if cover > 0 else atlas_cover,
+                    topk if topk > 0 else atlas_topk,
+                    variant,
+                    folds,
+                    max_min,
+                    spp,
+                )
+            )
     nb = build(
         weights,
         t_svm,
@@ -2348,14 +4067,27 @@ def main(
         lora_soup=lora_soup,
         lora_pipeline=lora_pipeline,
         atlas_cfg=atlas_cfg,
+        stacker_cfg=stacker_cfg,
+        rerank_stages=rerank_stages,
+        lora_ens6=lora_ens6,
+        lora_ens6_max_s=3600.0 * lora_ens6_max_h,
     )
     nbf.write(nb, path)
+    glm_print = (
+        {k: v for k, v in glm.items() if k != "segments"} | {"segments": list(glm["segments"])}
+        if glm and "segments" in glm
+        else glm
+    )
     print(
         f"wrote {path} (lora={weights}, lora_temps={temps}, lora_cent={cent_weights}, "
         f"lora_cent_temps={cent_temps}, t_svm={t_svm}, w_svm={w_svm}, "
-        f"modernbert={mbert_cfg}, docsvc={docsvc_cfg}, atlas={atlas_cfg}, glm={glm}, groups={group_steps}, balance={balance}, "
+        f"modernbert={mbert_cfg}, docsvc={docsvc_cfg}, atlas={atlas_cfg}, "
+        f"stacker={'enabled:' + stacker_mode if stacker_cfg else None}, "
+        f"glm={glm_print}, groups={group_steps}, balance={balance}, "
         f"late_lora={late}, drop_after_ruling={drop_after_ruling}, pool_clean={pool_clean}, "
-        f"lora_soup={lora_soup}, lora_pipeline={lora_pipeline})"
+        f"lora_soup={lora_soup}, lora_pipeline={lora_pipeline}, "
+        f"rerank={[(s['name'], s['mode'], s['weight']) for s in rerank_stages]}, "
+        f"lora_ens6={lora_ens6})"
     )
     if push_dir is not None:
         meta_path = push_dir / "kernel-metadata.json"
@@ -2372,12 +4104,19 @@ def main(
             meta["model_sources"] = list(
                 dict.fromkeys([*meta.get("model_sources", []), MODERNBERT_MODEL])
             )
-        if atlas_cfg:
+        if atlas_cfg and not any(s["mode"] == "replace" for s in rerank_stages):
             meta["kernel_sources"] = list(
                 dict.fromkeys([*meta.get("kernel_sources", []), ATLAS_KERNEL])
             )
             meta["model_sources"] = list(
                 dict.fromkeys([*meta.get("model_sources", []), ATLAS_MODEL])
+            )
+        for s in rerank_stages:  # V27: each extra reranker's training output and base model
+            meta["kernel_sources"] = list(
+                dict.fromkeys([*meta.get("kernel_sources", []), s["kernel"]])
+            )
+            meta["model_sources"] = list(
+                dict.fromkeys([*meta.get("model_sources", []), s["model"]])
             )
         if "lora_out_llama8b_full32" in weights or "lora_out_llama8b_full32" in cent_weights:
             meta["kernel_sources"] = list(

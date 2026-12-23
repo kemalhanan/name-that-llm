@@ -62,7 +62,68 @@ def load_atlas_tokenizer(base_dir: str):
     return tok
 
 
-def load_causal_lm(base_dir: str, dtype, device, ckpt: bool = False):
+def _to_device(x, device):
+    if torch.is_tensor(x):
+        return x.to(device)
+    if isinstance(x, (tuple, list)):
+        return type(x)(_to_device(v, device) for v in x)
+    if isinstance(x, dict):
+        return {k: _to_device(v, device) for k, v in x.items()}
+    return x
+
+
+def split_causal_lm(lm: nn.Module, device, device2) -> int:
+    """Split a causal LM across ``device`` and ``device2`` preserving grad-ckpt RNG state."""
+    size = lambda m: sum(q.numel() * q.element_size() for q in m.parameters())
+    if (
+        hasattr(lm, "lm_head")
+        and hasattr(lm.model, "embed_tokens")
+        and lm.lm_head.weight.data_ptr() == lm.model.embed_tokens.weight.data_ptr()
+    ):
+        # Untie before cross-device split so moving lm_head doesn't drag embed_tokens.
+        lm.lm_head.weight = nn.Parameter(
+            lm.lm_head.weight.detach().clone().to(device2), requires_grad=False
+        )
+    half = size(lm) / 2.0
+    used = size(lm.model.embed_tokens)
+    first = 0
+    for layer in lm.model.layers:
+        if used + size(layer) > half and first > 0:
+            break
+        used += size(layer)
+        first += 1
+    first = max(1, min(first, len(lm.model.layers) - 1))
+    lm.model.embed_tokens.to(device)
+    if hasattr(lm.model, "rotary_emb"):
+        lm.model.rotary_emb.to(device)
+    for i, layer in enumerate(lm.model.layers):
+        layer.to(device if i < first else device2)
+        if i >= first:
+            layer.register_forward_pre_hook(
+                lambda mod, args, kwargs: (_to_device(args, device2), _to_device(kwargs, device2)),
+                with_kwargs=True,
+            )
+    lm.model.layers[first - 1].register_forward_hook(
+        lambda mod, args, output: _to_device(output, device2)
+    )
+    lm.model.norm.to(device2)
+    lm.model.norm.register_forward_pre_hook(
+        lambda mod, args, kwargs: (_to_device(args, device2), _to_device(kwargs, device2)),
+        with_kwargs=True,
+    )
+    lm.lm_head.to(device2)
+    lm._split_info = (first, torch.device(device), torch.device(device2))
+    print(
+        f"[atlas] split LM: embed+layers[0..{first - 1}] on {device}, "
+        f"layers[{first}..{len(lm.model.layers) - 1}]+norm+lm_head on {device2}",
+        flush=True,
+    )
+    return first
+
+
+def load_causal_lm(
+    base_dir: str, dtype, device, ckpt: bool = False, device2=None, force_split: bool = False
+):
     cfg = AutoConfig.from_pretrained(base_dir)
     cfg.use_cache = False
     lm = AutoModelForCausalLM.from_pretrained(base_dir, config=cfg, dtype=dtype)
@@ -71,6 +132,16 @@ def load_causal_lm(base_dir: str, dtype, device, ckpt: bool = False):
     if ckpt:
         lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         lm.enable_input_require_grads()
+    if device2 is not None:
+        nbytes = sum(q.numel() * q.element_size() for q in lm.parameters())
+        room = (
+            torch.cuda.get_device_properties(device).total_memory
+            if torch.device(device).type == "cuda"
+            else None
+        )
+        if force_split or room is None or nbytes > 0.8 * room:
+            split_causal_lm(lm, device, device2)
+            return lm
     return lm.to(device)
 
 
@@ -127,14 +198,16 @@ class AtlasLikelihoodModel(nn.Module):
         # Position P-1 + t predicts token input_ids[:, t]
         hidden = out.last_hidden_state[:, P - 1 : P + T - 1, :]
         V = self.lm.lm_head.out_features
+        out_dev = self.lm.lm_head.weight.device
+        ret_dev = input_ids.device
 
-        sum_nll = torch.zeros(B, dtype=torch.float32, device=input_ids.device)
-        clip_sum = torch.zeros(B, dtype=torch.float32, device=input_ids.device)
+        sum_nll = torch.zeros(B, dtype=torch.float32, device=out_dev)
+        clip_sum = torch.zeros(B, dtype=torch.float32, device=out_dev)
         for s in range(0, T, self.chunk_size):
             e = min(s + self.chunk_size, T)
-            hc = hidden[:, s:e, :]
-            tc = input_ids[:, s:e]
-            mc = attention_mask[:, s:e].float()
+            hc = hidden[:, s:e, :].to(out_dev)
+            tc = input_ids[:, s:e].to(out_dev)
+            mc = attention_mask[:, s:e].to(out_dev).float()
             logits_c = self.lm.lm_head(hc).float()
             nll_c = nn.functional.cross_entropy(
                 logits_c.reshape(-1, V), tc.reshape(-1), reduction="none"
@@ -142,8 +215,12 @@ class AtlasLikelihoodModel(nn.Module):
             sum_nll = sum_nll + (nll_c * mc).sum(dim=1)
             clip_sum = clip_sum + (torch.clamp(nll_c, max=self.clip_tok_nll) * mc).sum(dim=1)
 
-        tok_cnt = attention_mask.float().sum(dim=1).clamp(min=1.0)
-        return sum_nll / tok_cnt, clip_sum / tok_cnt, sum_nll
+        tok_cnt = attention_mask.to(out_dev).float().sum(dim=1).clamp(min=1.0)
+        return (
+            (sum_nll / tok_cnt).to(ret_dev),
+            (clip_sum / tok_cnt).to(ret_dev),
+            sum_nll.to(ret_dev),
+        )
 
     def forward(
         self,
@@ -156,6 +233,7 @@ class AtlasLikelihoodModel(nn.Module):
         loss_mode="ce",
         simpo_beta=8.0,
         simpo_gamma=0.4,
+        bank_ema=None,
     ):
         mean_pos, clip_pos, sum_pos = self.score_batch_ll(input_ids, attention_mask, class_ids)
         if neg_ids is None:
@@ -172,6 +250,34 @@ class AtlasLikelihoodModel(nn.Module):
             pair_logits = torch.stack([-mean_pos, -mean_neg], dim=1) / float(tau)
             targets = torch.zeros(len(class_ids), dtype=torch.long, device=input_ids.device)
             loss_con = nn.functional.cross_entropy(pair_logits, targets)
+        elif loss_mode == "gence":
+            # Multi-negative (K+1)-way CE + non-local GenCE ratio (arXiv:2604.06689)
+            neg_2d = neg_ids.unsqueeze(1) if neg_ids.ndim == 1 else neg_ids
+            k_neg = neg_2d.shape[1]
+            clip_negs = [
+                self.score_batch_ll(input_ids, attention_mask, neg_2d[:, j])[1]
+                for j in range(k_neg)
+            ]
+            logits_k = torch.stack([-clip_pos, *(-c for c in clip_negs)], dim=1) / float(tau)
+            targets = torch.zeros(len(class_ids), dtype=torch.long, device=input_ids.device)
+            loss_ce_k = nn.functional.cross_entropy(logits_k, targets)
+            probs_k = torch.softmax(logits_k, dim=1)
+            p_pos = probs_k[:, 0]
+            if bank_ema is not None:
+                bank_y = bank_ema[class_ids.detach().cpu()].to(p_pos.device).detach()
+                loss_gence = -torch.log(
+                    (p_pos + 1e-7) / (p_pos + float(k_neg) * bank_y + 1e-7)
+                ).mean()
+                # Detached EMA update info stored for trainer outside forward
+                self._last_gence_obs = (
+                    torch.cat(
+                        [class_ids.detach().cpu(), neg_2d.detach().cpu().reshape(-1)], dim=0
+                    ),
+                    probs_k.detach().cpu().reshape(-1),
+                )
+            else:
+                loss_gence = loss_ce_k
+            loss_con = 0.5 * loss_ce_k + 0.5 * loss_gence
         else:
             raise ValueError(f"unknown loss_mode: {loss_mode}")
         loss = (1.0 - contrastive_w) * mean_pos.mean() + contrastive_w * loss_con
@@ -258,6 +364,28 @@ def sample_negatives(
     return neg
 
 
+def sample_multi_negatives(
+    y_arr: np.ndarray, pools: list[np.ndarray], n_classes: int, k_neg: int, rng
+) -> np.ndarray:
+    """Sample ``k_neg`` distinct negatives per row (preferring hard-negative pools)."""
+    out = np.empty((len(y_arr), k_neg), dtype=np.int64)
+    all_cls = np.arange(n_classes, dtype=np.int64)
+    for i, yi in enumerate(y_arr):
+        yi_i = int(yi)
+        chosen: list[int] = []
+        pool = [int(x) for x in pools[yi_i] if int(x) != yi_i]
+        rng.shuffle(pool)
+        n_hard = min(len(pool), k_neg)
+        for c in pool[:n_hard]:
+            if rng.random() < 0.85 or len(chosen) < max(1, k_neg - 1):
+                chosen.append(c)
+        rem = [int(x) for x in all_cls if int(x) != yi_i and int(x) not in chosen]
+        rng.shuffle(rem)
+        chosen.extend(rem[: max(0, k_neg - len(chosen))])
+        out[i] = np.asarray(chosen[:k_neg], dtype=np.int64)
+    return out
+
+
 def save_atlas_checkpoint(model: AtlasLikelihoodModel, out_dir: str, meta: dict):
     import json
 
@@ -301,6 +429,7 @@ def train_atlas_stage(
     loss_mode: str = "ce",
     simpo_beta: float = 8.0,
     simpo_gamma: float = 0.4,
+    k_neg: int = 1,
     max_steps: int | None = None,
     log_every: int = 40,
     stop_after_min: float | None = None,
@@ -338,6 +467,11 @@ def train_atlas_stage(
     )
 
     y_np = np.asarray(y, dtype=np.int64)
+    bank_ema = (
+        torch.full((raw.n_classes,), 1.0 / float(max(1, k_neg) + 1), dtype=torch.float32)
+        if loss_mode == "gence"
+        else None
+    )
     model.train()
     step, skipped, run_loss, run_n = 0, 0, 0.0, 0
     t_stage = time.time()
@@ -375,7 +509,12 @@ def train_atlas_stage(
                 yb = torch.tensor(y_np[sb], dtype=torch.long, device=dev)
                 neg_b = None
                 if hard_neg_pools is not None and contrastive_w > 0:
-                    neg_np = sample_negatives(y_np[sb], hard_neg_pools, raw.n_classes, rng)
+                    if loss_mode == "gence" and k_neg > 1:
+                        neg_np = sample_multi_negatives(
+                            y_np[sb], hard_neg_pools, raw.n_classes, int(k_neg), rng
+                        )
+                    else:
+                        neg_np = sample_negatives(y_np[sb], hard_neg_pools, raw.n_classes, rng)
                     neg_b = torch.tensor(neg_np, dtype=torch.long, device=dev)
                 with sync_ctx:
                     with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
@@ -389,6 +528,7 @@ def train_atlas_stage(
                             loss_mode=loss_mode,
                             simpo_beta=simpo_beta,
                             simpo_gamma=simpo_gamma,
+                            bank_ema=bank_ema,
                         )
                     loss_scaled = loss * (len(sb) / max(1, len(local_idx)))
                     if not torch.isfinite(loss_scaled):
@@ -396,6 +536,11 @@ def train_atlas_stage(
                     else:
                         scaler.scale(loss_scaled).backward()
                         step_loss += float(loss_scaled.detach().item())
+                        if bank_ema is not None and hasattr(raw, "_last_gence_obs"):
+                            obs_cls, obs_p = raw._last_gence_obs
+                            for c_i, p_i in zip(obs_cls.tolist(), obs_p.tolist()):
+                                bank_ema[c_i] = 0.95 * bank_ema[c_i] + 0.05 * float(p_i)
+                            del raw._last_gence_obs
 
             if world_size > 1 and torch.distributed.is_initialized():
                 ok_t = torch.tensor(1 if finite else 0, device=dev)

@@ -1,0 +1,18 @@
+{
+  "workstream": "ws08",
+  "kernel": "muhammadkemalhanan/ntl-v27-regmean-bench",
+  "kernel_state": "COMPLETE (already run; not re-pushed)",
+  "outputs": "data/interim/v27_ws08_regmean_out/v27_regmean_bench.json",
+  "smoke": "PASS (core_diff=8.38e-09, dual_mse 0.0266->0, primal_mse 0.0234->0)",
+  "n_unseen": 512, "n_cal": 256,
+  "vs_ens6": {
+    "qwen3_14b": {"soup": {"same_top": 0.9766, "mean_prob_diff": 0.00127, "kl": 0.000803, "ba": 0.5959, "nll": 1.0348}, "ens6": {"ba": 0.5939, "nll": 1.0321}, "best_other": {"core_space_energy_6__regmean_lam100": {"same_top": 0.9746, "mean_prob_diff": 0.00124, "kl": 0.000774}, "core_space_energy_6": {"same_top": 0.9766, "mean_prob_diff": 0.00127, "kl": 0.000788, "ba": 0.5978}}, "regmean_head_range_same_top": [0.9707, 0.9746]},
+    "gemma4_12b": {"soup": {"same_top": 0.9785, "mean_prob_diff": 0.00111, "kl": 0.000569, "ba": 0.6485, "nll": 0.9157}, "ens6": {"ba": 0.6406, "nll": 0.9147}, "best_other": {"core_space_energy_6__regmean_lam100": {"same_top": 0.9844, "mean_prob_diff": 0.00103, "kl": 0.0005, "ba": 0.6465}, "merged_soup_6__regmean_lam100": {"same_top": 0.9824, "mean_prob_diff": 0.00101, "kl": 0.00049}}}
+  },
+  "cost_s_per_512": {"qwen14b": {"ens6": 497.6, "soup": 169.6, "core_space": 133.7}, "gemma4": {"ens6": 575.4, "soup": 156.2, "core_space": 142.4}},
+  "conclusion": "No merge closes a meaningful gap: soup already agrees with ens6 on 97.7-97.9% of top-1 with mean abs prob diff ~0.0012 (matches rank1a_soup_perturbation_bound q14 0.00207). Regmean/core-space variants change prob diff by <0.0003 and same_top by <0.01 (noise at n=512, ~11 passages); RegMean head alignment with small lambda is slightly WORSE than plain soup. Unseen BA differences (soup +0.002/+0.008 over ens6) are within noise; ens6 NLL is 0.0003-0.0027 better than soup, i.e. negligible.",
+  "blend_value_of_exact_ens6": {"source": "reports/v27_rank1_rank5_eval.json rank1a_soup_perturbation_bound", "logit_sigma": 0.08, "tfidf_ba_delta_mean": -0.0004, "tfidf_ba_delta_std": 0.0008, "tfidf_ba_delta_p05_p95": [-0.0015, 0.0011], "plain_ba_delta_mean": 0.0002, "plain_ba_delta_std": 0.001, "w_g4_share": 0.16375, "note": "perturbation of sigma 0.08 (larger than measured soup diff) moves blend BA by <=0.001 either sign; no paired OOF logits with both ens6 and soup exist"},
+  "time_cost_min_4k_gemma4": {"soup_pipe": 2.29, "ens6_pipe": 11.04, "extra_for_ens6": 8.75},
+  "verdict": "not promotable (null, |dBA| <= 0.0004 expected); keep soup, no merge worth integrating",
+  "estimated_public_effect": 0.0
+}

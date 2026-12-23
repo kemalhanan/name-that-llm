@@ -5,6 +5,19 @@ Supports ``--variant qwen4b`` (default, V25 ``Qwen3-4B-Base``) and ``--variant l
 
     uv run python -m name_that_llm.kaggle_atlas_train --variant qwen4b
     uv run python -m name_that_llm.kaggle_atlas_train --variant llama3b-simpo
+
+``--variant qwen8b-gence`` (Qwen3-8B split over both T4s, GenCE stage 2) attaches the saved
+Stage 1 dataset, so its sessions only run Stage 2 folds (about 4.7 h each). Sessions resume
+from every attached earlier output: ``--folds`` sets the fold order (run disjoint orders on two
+kernels at once) and ``--resume-kernel`` attaches finished sessions so the last one merges all
+five folds into ``oof_atlas_scores.parquet``:
+
+    uv run python -m name_that_llm.kaggle_atlas_train --variant qwen8b-gence --folds 4,3,2
+    uv run python -m name_that_llm.kaggle_atlas_train --variant qwen8b-gence \\
+        --slug ntl-atlas-qwen8b-gence-5fold-s3 \\
+        --push-dir data/interim/kaggle_push_atlas_qwen8b_gence_5fold_s3 \\
+        --resume-kernel muhammadkemalhanan/ntl-atlas-qwen8b-gence-5fold-s2 \\
+        --resume-kernel muhammadkemalhanan/ntl-atlas-qwen8b-gence-5fold
 """
 
 import inspect
@@ -63,6 +76,35 @@ ATLAS_VARIANTS = {
         "s2_contrastive_w": 0.35,
         "bridge_kimi": True,
         "title": "Name That LLM: ATLAS Llama-3.2-3B 5-Fold SimPO Generative Likelihood Training",
+    },
+    "qwen8b-gence": {
+        "notebook": PROJ_ROOT / "notebooks" / "kaggle_atlas_qwen8b_gence_5fold.ipynb",
+        "slug": "ntl-atlas-qwen8b-gence-5fold",
+        "push_dir": INTERIM_DATA_DIR / "kaggle_push_atlas_qwen8b_gence_5fold",
+        "model_source": "qwen-lm/qwen-3/Transformers/8b-base/1",
+        "out_dir": "/kaggle/working/atlas_qwen8b_gence_5fold",
+        "local_base_dir": "../data/interim/tiny_qwen3",
+        "local_out_dir": "../data/interim/tiny_atlas_qwen8b_gence_out",
+        "model_type": "qwen3",
+        "hidden_size": 4096,
+        "num_hidden_layers": 36,
+        "seed": 23,
+        "split": True,
+        "s1_n_per_label": 1200,
+        "s1_micro_bs": 1,
+        "s2_micro_bs": 1,
+        "eval_bs": 8,
+        "s2_loss_mode": "gence",
+        "s2_k_neg": 2,
+        "s2_tau": 0.05,
+        "s2_simpo_beta": 8.0,
+        "s2_simpo_gamma": 0.4,
+        "s2_contrastive_w": 0.35,
+        "bridge_kimi": True,
+        "stop_after_min": 640.0,
+        # Stage 1 (1,350 steps, 4.4 h) from the failed first version, so no session retrains it.
+        "extra_datasets": ["muhammadkemalhanan/ntl-atlas-qwen8b-gence-stage1"],
+        "title": "Name That LLM: ATLAS Qwen3-8B-Base 5-Fold GenCE Generative Likelihood Training",
     },
 }
 
@@ -199,7 +241,20 @@ def main():
         dist.barrier()
 
     tok = atlas.load_atlas_tokenizer(cfg["base_dir"])
-    lm = atlas.load_causal_lm(cfg["base_dir"], dtype=amp, device=dev, ckpt=cfg.get("ckpt", True))
+    dev2 = None
+    if cfg.get("split", False):
+        if use_cuda and torch.cuda.device_count() >= 2:
+            dev2 = torch.device("cuda:1")
+        elif cfg.get("force_split", False):
+            dev2 = dev
+    lm = atlas.load_causal_lm(
+        cfg["base_dir"],
+        dtype=amp,
+        device=dev,
+        ckpt=cfg.get("ckpt", True),
+        device2=dev2,
+        force_split=bool(cfg.get("force_split", False)),
+    )
     core = atlas.AtlasLikelihoodModel(
         lm,
         n_classes=n_cls,
@@ -291,17 +346,22 @@ def main():
     pools = atlas.build_hard_neg_pools(labels, bridge_kimi=bool(cfg.get("bridge_kimi", False)))
     target_folds = [int(f) for f in cfg.get("folds", [0, 1, 2, 3, 4])]
     fold_summaries = {}
+    fold_mins = []
 
+    # Completed folds may come from several earlier sessions (parallel kernels each running a
+    # different fold subset), so look for each fold in every attached resume directory.
+    resume_roots = [d for d in [resume_dir, *cfg.get("extra_resume_dirs", [])] if d]
     for fold in target_folds:
-        resume_f_dir = os.path.join(resume_dir, f"fold{fold}") if resume_dir else ""
-        resume_f_scores = (
-            os.path.join(resume_dir, f"fold{fold}_atlas_scores.parquet") if resume_dir else ""
-        )
-        if (
-            resume_dir
-            and os.path.exists(os.path.join(resume_f_dir, "atlas_classifier.safetensors"))
-            and os.path.exists(resume_f_scores)
-        ):
+        resume_f_dir, resume_f_scores = "", ""
+        for root in resume_roots:
+            cand_dir = os.path.join(root, f"fold{fold}")
+            cand_scores = os.path.join(root, f"fold{fold}_atlas_scores.parquet")
+            if os.path.exists(
+                os.path.join(cand_dir, "atlas_classifier.safetensors")
+            ) and os.path.exists(cand_scores):
+                resume_f_dir, resume_f_scores = cand_dir, cand_scores
+                break
+        if resume_f_dir:
             if rank == 0:
                 dst_f_dir = os.path.join(out_dir, f"fold{fold}")
                 if os.path.abspath(resume_f_dir) != os.path.abspath(dst_f_dir):
@@ -315,7 +375,7 @@ def main():
                 rebuild_oof_and_meta(
                     out_dir, train_df, labels, cfg, s1_info, fold_summaries, t0_wall
                 )
-                print(f"[atlas] Copied completed Fold {fold} from {resume_dir}", flush=True)
+                print(f"[atlas] Copied completed Fold {fold} from {resume_f_dir}", flush=True)
             if world > 1 and dist.is_initialized():
                 dist.barrier()
             continue
@@ -323,6 +383,19 @@ def main():
         if sync_stop_reached(cfg.get("stop_after_min"), t0_wall, world, dev):
             if rank == 0:
                 print(f"[atlas] stop_after_min reached before Fold {fold}; stopping.", flush=True)
+            break
+
+        est_next = max(fold_mins) * 1.05 if fold_mins else 0.0
+        if (
+            est_next > 0.0
+            and cfg.get("stop_after_min") is not None
+            and (time.time() - t0_wall) / 60.0 + est_next >= float(cfg["stop_after_min"])
+        ):
+            if rank == 0:
+                print(
+                    f"[atlas] skipping Fold {fold}: est {est_next:.1f}m exceeds remaining budget",
+                    flush=True,
+                )
             break
 
         with torch.no_grad():
@@ -369,6 +442,7 @@ def main():
             loss_mode=cfg.get("s2_loss_mode", "ce"),
             simpo_beta=float(cfg.get("s2_simpo_beta", 8.0)),
             simpo_gamma=float(cfg.get("s2_simpo_gamma", 0.4)),
+            k_neg=int(cfg.get("s2_k_neg", 1)),
             max_steps=cfg.get("s2_max_steps"),
             log_every=25,
             stop_after_min=cfg.get("stop_after_min"),
@@ -438,6 +512,7 @@ def main():
                 flush=True,
             )
 
+        fold_mins.append((time.time() - t_fold) / 60.0)
         if use_cuda:
             torch.cuda.empty_cache()
         if world > 1 and dist.is_initialized():
@@ -461,7 +536,8 @@ def _module_body(mod) -> str:
     return src.strip() + "\n"
 
 
-def build(variant: str = "qwen4b") -> nbf.NotebookNode:
+def build(variant: str = "qwen4b", folds: list[int] | None = None) -> nbf.NotebookNode:
+    """Build the notebook; ``folds`` sets the Kaggle fold order (default 0..4)."""
     v = ATLAS_VARIANTS[variant]
     md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
     m_type = v["model_type"]
@@ -496,46 +572,66 @@ def build(variant: str = "qwen4b") -> nbf.NotebookNode:
             f"        if c.get('model_type') == {m_type!r} and c.get('hidden_size') == {h_size} "
             f"and c.get('num_hidden_layers') == {n_layers}:\n"
             "            cfgs.append(d)\n"
-            "    resume_hits = sorted(\n"
-            f"        glob.glob('/kaggle/input/**/{out_leaf}/stage1/atlas_classifier.safetensors', "
-            "recursive=True)\n"
-            "    )\n"
-            "    resume_dir = os.path.dirname(os.path.dirname(resume_hits[0])) if resume_hits else None\n"
-            f"    assert tr_hits and pool_hits and cfgs, 'Missing Kaggle inputs for ATLAS {variant}'\n"
+            "    # Every attached earlier output of this variant: a kernel output holding\n"
+            f"    # {out_leaf}/stage1, or a dataset whose stage1/meta.json names this out_dir.\n"
+            "    resume_roots = []\n"
+            "    for _p in sorted(glob.glob('/kaggle/input/**/stage1/atlas_classifier.safetensors', recursive=True)):\n"
+            "        _d = os.path.dirname(os.path.dirname(_p))\n"
+            "        _mp = os.path.join(os.path.dirname(_p), 'meta.json')\n"
+            f"        _ok = os.path.basename(_d) == {out_leaf!r}\n"
+            "        if not _ok and os.path.exists(_mp):\n"
+            f"            _ok = json.load(open(_mp)).get('cfg', {{}}).get('out_dir') == {v['out_dir']!r}\n"
+            "        if _ok and _d not in resume_roots:\n"
+            "            resume_roots.append(_d)\n"
+            "    _n_done = lambda d: len(glob.glob(os.path.join(d, 'fold*_atlas_scores.parquet')))\n"
+            "    resume_roots.sort(key=lambda d: (-_n_done(d), d))\n"
+            "    resume_dir = resume_roots[0] if resume_roots else None\n"
+            "    for _d in resume_roots:\n"
+            "        print(f'[atlas] resume root {_d}: {_n_done(_d)} completed folds', flush=True)\n"
+            "    print(f'[atlas] resume_dir={resume_dir}', flush=True)\n"
+            + (
+                "    assert resume_dir, 'Stage 1 checkpoint not attached; refusing to retrain it'\n"
+                if v.get("extra_datasets")
+                else ""
+            )
+            + f"    assert tr_hits and pool_hits and cfgs, 'Missing Kaggle inputs for ATLAS {variant}'\n"
             "    cfg = {\n"
             "        'base_dir': cfgs[0],\n"
             "        'train_csv': tr_hits[0],\n"
             "        'pool_path': pool_hits[0],\n"
             "        'resume_dir': resume_dir,\n"
+            "        'extra_resume_dirs': resume_roots[1:],\n"
             f"        'out_dir': {v['out_dir']!r},\n"
-            "        'folds': [0, 1, 2, 3, 4],\n"
+            f"        'folds': {list(folds) if folds else [0, 1, 2, 3, 4]!r},\n"
             "        'n_prefix': 4,\n"
             "        'r': 16,\n"
             "        'alpha': 32.0,\n"
             "        'dropout': 0.05,\n"
             "        'chunk_size': 64,\n"
             "        'clip_tok_nll': 10.0,\n"
-            "        's1_n_per_label': 2000,\n"
+            f"        's1_n_per_label': {v.get('s1_n_per_label', 2000)},\n"
             "        's1_epochs': 1.0,\n"
             "        's1_lr_lora': 1e-4,\n"
             "        's1_lr_prompt': 5e-4,\n"
-            "        's1_micro_bs': 2,\n"
+            f"        's1_micro_bs': {v.get('s1_micro_bs', 2)},\n"
             "        's2_epochs': 2.0,\n"
             "        's2_lr_lora': 5e-5,\n"
             "        's2_lr_prompt': 2e-4,\n"
-            "        's2_micro_bs': 1,\n"
+            f"        's2_micro_bs': {v.get('s2_micro_bs', 1)},\n"
             f"        's2_contrastive_w': {v['s2_contrastive_w']},\n"
-            "        's2_tau': 1.0,\n"
+            f"        's2_tau': {v.get('s2_tau', 1.0)},\n"
             f"        's2_loss_mode': {v['s2_loss_mode']!r},\n"
+            f"        's2_k_neg': {v.get('s2_k_neg', 1)},\n"
             f"        's2_simpo_beta': {v['s2_simpo_beta']},\n"
             f"        's2_simpo_gamma': {v['s2_simpo_gamma']},\n"
             f"        'bridge_kimi': {v['bridge_kimi']!r},\n"
+            f"        'split': {bool(v.get('split', False))!r},\n"
             "        'global_bs': 16,\n"
-            "        'eval_bs': 16,\n"
+            f"        'eval_bs': {v.get('eval_bs', 16)},\n"
             "        'max_len': 384,\n"
             f"        'seed': {v['seed']},\n"
             "        'ckpt': True,\n"
-            "        'stop_after_min': 660.0,\n"
+            f"        'stop_after_min': {v.get('stop_after_min', 660.0)},\n"
             "    }\n"
             "else:\n"
             "    cfg = {\n"
@@ -563,11 +659,16 @@ def build(variant: str = "qwen4b") -> nbf.NotebookNode:
             "        's2_micro_bs': 2,\n"
             "        's2_max_steps': 2,\n"
             f"        's2_contrastive_w': {v['s2_contrastive_w']},\n"
-            "        's2_tau': 1.0,\n"
+            f"        's2_tau': {v.get('s2_tau', 1.0)},\n"
             f"        's2_loss_mode': {v['s2_loss_mode']!r},\n"
+            f"        's2_k_neg': {v.get('s2_k_neg', 1)},\n"
             f"        's2_simpo_beta': {v['s2_simpo_beta']},\n"
             f"        's2_simpo_gamma': {v['s2_simpo_gamma']},\n"
             f"        'bridge_kimi': {v['bridge_kimi']!r},\n"
+            f"        'split': {bool(v.get('split', False))!r},\n"
+            # On CPU, split the tiny model onto the same device so the smoke test still runs
+            # the layer-split hooks that the 2-GPU 8B run depends on.
+            f"        'force_split': {bool(v.get('split', False))!r},\n"
             "        'global_bs': 4,\n"
             "        'eval_bs': 4,\n"
             "        'eval_max_rows': 12,\n"
@@ -576,7 +677,7 @@ def build(variant: str = "qwen4b") -> nbf.NotebookNode:
             "        'ckpt': False,\n"
             "    }\n"
             "open('cfg.json', 'w').write(json.dumps(cfg, indent=1))\n"
-            "n_proc = torch.cuda.device_count() if ON_KAGGLE else 1\n"
+            f"n_proc = 1 if ({bool(v.get('split', False))!r} or not ON_KAGGLE) else torch.cuda.device_count()\n"
             "env = dict(os.environ, MASTER_ADDR='127.0.0.1', MASTER_PORT='29521', WORLD_SIZE=str(n_proc),\n"
             "           USE_LIBUV='0', PYTHONUNBUFFERED='1', TOKENIZERS_PARALLELISM='false',\n"
             "           PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True')\n"
@@ -624,6 +725,9 @@ PUSH_DIR_OPT = typer.Option(
     help="Stage notebook and kernel-metadata.json here (pass empty string to skip).",
 )
 VARIANT_OPT = typer.Option("qwen4b", help="ATLAS variant: qwen4b or llama3b-simpo.")
+RESUME_KERNEL_OPT = typer.Option(
+    [], help="Earlier session kernel(s) whose output to resume from (repeatable)."
+)
 
 
 @app.command()
@@ -633,6 +737,8 @@ def main(
     push_dir: Path | None = PUSH_DIR_OPT,
     user: str = typer.Option("muhammadkemalhanan", help="Kaggle username."),
     slug: str | None = typer.Option(None, help="Kaggle kernel slug."),
+    folds: str = typer.Option("", help="Kaggle fold order, e.g. '4,3,2' (default 0,1,2,3,4)."),
+    resume_kernel: list[str] = RESUME_KERNEL_OPT,
 ):
     if variant not in ATLAS_VARIANTS:
         raise typer.BadParameter(
@@ -642,11 +748,12 @@ def main(
     path = v["notebook"] if path is None else path
     push_dir = v["push_dir"] if push_dir is None else push_dir
     slug = v["slug"] if slug is None else slug
-    nb = build(variant)
+    fold_list = [int(x) for x in folds.split(",") if x.strip()] or None
+    nb = build(variant, folds=fold_list)
     path.parent.mkdir(parents=True, exist_ok=True)
     nbf.write(nb, path)
     typer.echo(f"wrote {path}")
-    if push_dir is not None and str(push_dir):
+    if push_dir is not None and str(push_dir) not in ("", "."):
         push_dir.mkdir(parents=True, exist_ok=True)
         nbf.write(nb, push_dir / path.name)
         meta = {
@@ -660,8 +767,8 @@ def main(
             "enable_tpu": False,
             "enable_internet": False,
             "keywords": ["gpu"],
-            "dataset_sources": [STEP4_DATASET],
-            "kernel_sources": [],
+            "dataset_sources": [STEP4_DATASET, *v.get("extra_datasets", [])],
+            "kernel_sources": list(resume_kernel),
             "competition_sources": ["name-that-llm"],
             "model_sources": [v["model_source"]],
             "docker_image": "gcr.io/kaggle-private-byod/python@sha256:de153e6d303881930c51286216393d56f56b26458d0661350305a1e8144eea01",

@@ -1,0 +1,191 @@
+{
+  "flags_off": {
+    "status": "OK",
+    "cells": 49,
+    "v27_vs_v25_diff_cells": [
+      45
+    ],
+    "cell45_note": "%%writefile atlas.py copy: atlas.py gained training-only code after V25; inference code identical: ['AtlasLikelihoodModel.__init__', 'AtlasLikelihoodModel.score_batch_ll#single_device', 'AtlasLikelihoodModel.trainable_state', 'LoRALinear', 'add_lora', 'collate_ids', 'load_atlas_checkpoint', 'load_atlas_tokenizer', 'score_candidate_classes', 'tokenize_texts']; AtlasLikelihoodModel.forward (training loss modes) and score_batch_ll's split-device moves (no-ops on one GPU) are the only class changes",
+    "atlas_py_defs_changed_since_v25": [
+      "AtlasLikelihoodModel",
+      "AtlasLikelihoodModel.forward",
+      "AtlasLikelihoodModel.score_batch_ll",
+      "_to_device",
+      "build_hard_neg_pools",
+      "load_causal_lm",
+      "sample_multi_negatives",
+      "split_causal_lm",
+      "train_atlas_stage"
+    ],
+    "legacy_v25_cli_equals_v27_base": true,
+    "example_json_equals_v27_base": true,
+    "cli_override_glm_cover_diff_cells": [
+      0,
+      30
+    ],
+    "precedence_preset_json_cli": "OK",
+    "refused": {
+      "v27_with_a3a": "AssertionError('V27 branches from V25 (0.712), not V26 (0.704): A3b and A3a stay off')",
+      "bad_schema": "AssertionError(\"C:\\\\Users\\\\Work\\\\AppData\\\\Local\\\\Temp\\\\v27_ws12_88481sbc\\\\bad_schema.json: 'schema' must be 'ntl-v27-blend-params/1'\")",
+      "unknown_key": "AssertionError(\"C:\\\\Users\\\\Work\\\\AppData\\\\Local\\\\Temp\\\\v27_ws12_88481sbc\\\\unknown_key.json: unknown or forbidden parameter 't_svn'\")",
+      "forbidden_key": "AssertionError(\"C:\\\\Users\\\\Work\\\\AppData\\\\Local\\\\Temp\\\\v27_ws12_88481sbc\\\\forbidden_key.json: unknown or forbidden parameter 'push_dir'\")",
+      "wrong_type": "AssertionError('C:\\\\Users\\\\Work\\\\AppData\\\\Local\\\\Temp\\\\v27_ws12_88481sbc\\\\wrong_type.json: atlas_topk must be an integer')",
+      "average_without_atlas4b": "AssertionError(\"'average' needs ATLAS-4B (--atlas-w > 0)\")",
+      "atlas8b_without_alpha": "AssertionError('give --atlas8b-alpha (the score temperature fitted out-of-fold)')",
+      "ens6_unknown_member": "AssertionError(\"--lora-ens6 names no LoRA member: ['lora_out_nope']\")"
+    }
+  },
+  "flags_on": {
+    "status": "OK",
+    "builds": {
+      "atlas8b_second": {
+        "code_cells_parsed": 37,
+        "cells": 55
+      },
+      "atlas8b_average": {
+        "code_cells_parsed": 37,
+        "cells": 55
+      },
+      "atlas8b_replace": {
+        "code_cells_parsed": 33,
+        "cells": 50
+      },
+      "llama3b_second": {
+        "code_cells_parsed": 37,
+        "cells": 55
+      },
+      "glm_cover_quant": {
+        "code_cells_parsed": 32,
+        "cells": 49,
+        "changed_cells": [
+          0,
+          29,
+          30,
+          48
+        ]
+      },
+      "ens6_14b_gemma4": {
+        "code_cells_parsed": 32,
+        "cells": 49,
+        "changed_cells": [
+          1,
+          19,
+          42
+        ]
+      },
+      "blend_params_json": {
+        "code_cells_parsed": 32,
+        "cells": 49,
+        "changed_cells": [
+          0,
+          30,
+          36,
+          37,
+          43,
+          44
+        ]
+      },
+      "atlas4b_top3_glm025": {
+        "code_cells_parsed": 32,
+        "cells": 49,
+        "changed_cells": [
+          0,
+          30,
+          43,
+          44
+        ]
+      },
+      "json_atlas8b_average_top3_glm025": {
+        "code_cells_parsed": 37,
+        "cells": 55,
+        "rr_stage": {
+          "name": "atlas8b",
+          "mode": "average",
+          "weight": 0.3,
+          "alpha": 38.5,
+          "mix": 0.5,
+          "cover": 0.4,
+          "topk": 3,
+          "folds": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "max_min": 120.0,
+          "sec_per_pass": 0.18,
+          "split": true
+        }
+      }
+    }
+  },
+  "rerank_mocks": {
+    "status": "OK",
+    "llama3b_second_2workers": {
+      "max_abs_err": 5.777524769712272e-08,
+      "workers": 2,
+      "base_chosen": "2-3b\\transformers\\default\\1\\llama-3.2-3b"
+    },
+    "atlas8b_average_commit_probe": {
+      "max_abs_err": 2.263807132862894e-07,
+      "probe": {
+        "status": "OK",
+        "rows": 12,
+        "same_top": 1.0,
+        "mean_gap": 0.0,
+        "max_gap": 0.0,
+        "variant": "clipped_ll"
+      },
+      "base_chosen_is_8b_base": true
+    },
+    "atlas8b_average_4b_failed_full_weight": true,
+    "atlas8b_replace_folds012": true,
+    "missing_ckpt_skip_rerun_raise_commit": true,
+    "embedding_and_non_base_decoys_rejected": true,
+    "no_time_skip": true,
+    "deadline_kill_merges_done_folds": {
+      "folds_kept": [
+        0
+      ],
+      "stage_s": 90.4
+    }
+  },
+  "ens6_mocks": {
+    "status": "OK",
+    "main_full_ens6": {
+      "predict_calls": 11,
+      "soup_calls": 0
+    },
+    "main_budget_spent_keeps_full_fit": true,
+    "main_not_listed_still_souped": true,
+    "late_gemma4_ens6": {
+      "predict_calls": 11,
+      "soup_calls": 0
+    }
+  },
+  "glm_mocks": {
+    "status": "OK",
+    "segments_found": [
+      1,
+      2
+    ],
+    "wrong_size_and_missing_segment_fail": true
+  },
+  "push_dir": {
+    "status": "OK",
+    "v25_push_dir_untouched": true,
+    "flags_off_metadata_equal": true,
+    "kernel_sources_added": [
+      "muhammadkemalhanan/ntl-atlas-qwen8b-gence-5fold",
+      "muhammadkemalhanan/ntl-atlas-llama3b-simpo-5fold"
+    ],
+    "segment_datasets_replaced": true
+  },
+  "ruff": {
+    "status": "OK",
+    "ruff_check": "All checks passed!",
+    "ruff_format": "2 files already formatted"
+  },
+  "elapsed_s": 142.5
+}

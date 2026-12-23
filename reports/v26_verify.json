@@ -1,0 +1,610 @@
+{
+  "parity_4_v25_a3b_a3a": {
+    "tfidf_ba": 0.7602,
+    "tfidf_ba_ref": 0.7602,
+    "tfidf_ba_ci": {
+      "delta": 0.003,
+      "lo": -0.0015,
+      "hi": 0.0074,
+      "win_rate": 0.907
+    },
+    "tfidf_nll": 0.6951,
+    "tfidf_nll_ref": 0.6951,
+    "tfidf_nll_ci": {
+      "delta": -0.0111,
+      "ci95_lo": -0.0176,
+      "ci95_hi": -0.005,
+      "win": 1.0
+    },
+    "plain_ba": 0.7424,
+    "plain_ba_ref": 0.7424,
+    "plain_nll": 0.7346,
+    "plain_nll_ref": 0.7346,
+    "stress": {
+      "sparse-unequal-nogroup": {
+        "mean_ba": 0.7404,
+        "mean_nll": 0.7378
+      },
+      "testlike-bestfit": {
+        "mean_ba": 0.7503,
+        "mean_nll": 0.7329
+      },
+      "testlike-flat": {
+        "mean_ba": 0.7478,
+        "mean_nll": 0.7189
+      },
+      "mean_drifted_ba": 0.7462
+    },
+    "stress_ref": {
+      "sparse-unequal-nogroup": {
+        "mean_ba": 0.7404,
+        "se_ba": 0.0044,
+        "mean_nll": 0.7378
+      },
+      "testlike-bestfit": {
+        "mean_ba": 0.7503,
+        "se_ba": 0.0029,
+        "mean_nll": 0.7329
+      },
+      "testlike-flat": {
+        "mean_ba": 0.7478,
+        "se_ba": 0.0015,
+        "mean_nll": 0.7189
+      },
+      "mean_drifted_ba": 0.7462
+    }
+  },
+  "mode_comparison": {
+    "ap_tf": {
+      "atlas_params": {
+        "alpha": 41.963673,
+        "w": 0.310127,
+        "thr_easy": 0.690319,
+        "q_aps": 0.727721
+      },
+      "oof_mean_passes_tfidf": 1.1823,
+      "oof_mean_passes_plain": 1.226,
+      "modes": {
+        "tfidf": {
+          "tfidf_ba": 0.7591,
+          "tfidf_nll": 0.6905,
+          "plain_ba": 0.742,
+          "plain_nll": 0.7324,
+          "ood_short10_tfidf_ba": 0.7587,
+          "ood_short10_plain_ba": 0.7409,
+          "stress": {
+            "sparse-unequal-nogroup": {
+              "mean_ba": 0.7395,
+              "mean_nll": 0.7396,
+              "mean_passes": 1.2257
+            },
+            "testlike-bestfit": {
+              "mean_ba": 0.7503,
+              "mean_nll": 0.7329,
+              "mean_passes": 1.2581
+            },
+            "testlike-flat": {
+              "mean_ba": 0.7478,
+              "mean_nll": 0.7189,
+              "mean_passes": 1.2574
+            },
+            "mean_drifted_ba": 0.7459,
+            "mean_drifted_nll": 0.7305
+          },
+          "prior_shift": {
+            "uniform": {
+              "ba": 0.7579,
+              "min_rec": 0.4849
+            },
+            "conc_10": {
+              "ba": 0.7614,
+              "min_rec": 0.4948
+            },
+            "conc_5": {
+              "ba": 0.7595,
+              "min_rec": 0.4762
+            },
+            "conc_3": {
+              "ba": 0.7594,
+              "min_rec": 0.4848
+            },
+            "conc_1": {
+              "ba": 0.7563,
+              "min_rec": 0.4248
+            }
+          }
+        },
+        "plain": {
+          "tfidf_ba": 0.7598,
+          "tfidf_nll": 0.6917,
+          "plain_ba": 0.7424,
+          "plain_nll": 0.7308,
+          "ood_short10_tfidf_ba": 0.7584,
+          "ood_short10_plain_ba": 0.7409,
+          "stress": {
+            "sparse-unequal-nogroup": {
+              "mean_ba": 0.7399,
+              "mean_nll": 0.7379,
+              "mean_passes": 1.2257
+            },
+            "testlike-bestfit": {
+              "mean_ba": 0.7495,
+              "mean_nll": 0.7316,
+              "mean_passes": 1.2581
+            },
+            "testlike-flat": {
+              "mean_ba": 0.7472,
+              "mean_nll": 0.7187,
+              "mean_passes": 1.2574
+            },
+            "mean_drifted_ba": 0.7455,
+            "mean_drifted_nll": 0.7294
+          },
+          "prior_shift": {
+            "uniform": {
+              "ba": 0.7585,
+              "min_rec": 0.4982
+            },
+            "conc_10": {
+              "ba": 0.7622,
+              "min_rec": 0.501
+            },
+            "conc_5": {
+              "ba": 0.7603,
+              "min_rec": 0.4879
+            },
+            "conc_3": {
+              "ba": 0.7597,
+              "min_rec": 0.4931
+            },
+            "conc_1": {
+              "ba": 0.7568,
+              "min_rec": 0.4337
+            }
+          }
+        },
+        "routed": {
+          "tfidf_ba": 0.7591,
+          "tfidf_nll": 0.6903,
+          "plain_ba": 0.7424,
+          "plain_nll": 0.7308,
+          "ood_short10_tfidf_ba": 0.7591,
+          "ood_short10_plain_ba": 0.7409,
+          "stress": {
+            "sparse-unequal-nogroup": {
+              "mean_ba": 0.7399,
+              "mean_nll": 0.7379,
+              "mean_passes": 1.2257
+            },
+            "testlike-bestfit": {
+              "mean_ba": 0.7503,
+              "mean_nll": 0.7329,
+              "mean_passes": 1.2581
+            },
+            "testlike-flat": {
+              "mean_ba": 0.7478,
+              "mean_nll": 0.7189,
+              "mean_passes": 1.2574
+            },
+            "mean_drifted_ba": 0.746,
+            "mean_drifted_nll": 0.7299
+          },
+          "prior_shift": {
+            "uniform": {
+              "ba": 0.7579,
+              "min_rec": 0.4857
+            },
+            "conc_10": {
+              "ba": 0.7613,
+              "min_rec": 0.4936
+            },
+            "conc_5": {
+              "ba": 0.7596,
+              "min_rec": 0.4767
+            },
+            "conc_3": {
+              "ba": 0.7593,
+              "min_rec": 0.4849
+            },
+            "conc_1": {
+              "ba": 0.7563,
+              "min_rec": 0.4237
+            }
+          }
+        }
+      }
+    },
+    "ap_p": {
+      "atlas_params": {
+        "alpha": 41.963673,
+        "w": 0.356964,
+        "thr_easy": 0.679839,
+        "q_aps": 0.723833
+      },
+      "oof_mean_passes_tfidf": 1.1552,
+      "oof_mean_passes_plain": 1.1938,
+      "modes": {
+        "tfidf": {
+          "tfidf_ba": 0.7602,
+          "tfidf_nll": 0.6905,
+          "plain_ba": 0.7439,
+          "plain_nll": 0.7325,
+          "ood_short10_tfidf_ba": 0.7591,
+          "ood_short10_plain_ba": 0.7432,
+          "stress": {
+            "sparse-unequal-nogroup": {
+              "mean_ba": 0.742,
+              "mean_nll": 0.7394,
+              "mean_passes": 1.1938
+            },
+            "testlike-bestfit": {
+              "mean_ba": 0.7507,
+              "mean_nll": 0.733,
+              "mean_passes": 1.229
+            },
+            "testlike-flat": {
+              "mean_ba": 0.7477,
+              "mean_nll": 0.7191,
+              "mean_passes": 1.2274
+            },
+            "mean_drifted_ba": 0.7468,
+            "mean_drifted_nll": 0.7305
+          },
+          "prior_shift": {
+            "uniform": {
+              "ba": 0.759,
+              "min_rec": 0.4975
+            },
+            "conc_10": {
+              "ba": 0.7627,
+              "min_rec": 0.5002
+            },
+            "conc_5": {
+              "ba": 0.7606,
+              "min_rec": 0.4887
+            },
+            "conc_3": {
+              "ba": 0.7601,
+              "min_rec": 0.4936
+            },
+            "conc_1": {
+              "ba": 0.7572,
+              "min_rec": 0.4318
+            }
+          }
+        },
+        "plain": {
+          "tfidf_ba": 0.7613,
+          "tfidf_nll": 0.6917,
+          "plain_ba": 0.7431,
+          "plain_nll": 0.7309,
+          "ood_short10_tfidf_ba": 0.7602,
+          "ood_short10_plain_ba": 0.7424,
+          "stress": {
+            "sparse-unequal-nogroup": {
+              "mean_ba": 0.7404,
+              "mean_nll": 0.7378,
+              "mean_passes": 1.1938
+            },
+            "testlike-bestfit": {
+              "mean_ba": 0.7496,
+              "mean_nll": 0.7317,
+              "mean_passes": 1.229
+            },
+            "testlike-flat": {
+              "mean_ba": 0.7469,
+              "mean_nll": 0.7189,
+              "mean_passes": 1.2274
+            },
+            "mean_drifted_ba": 0.7456,
+            "mean_drifted_nll": 0.7295
+          },
+          "prior_shift": {
+            "uniform": {
+              "ba": 0.7602,
+              "min_rec": 0.5014
+            },
+            "conc_10": {
+              "ba": 0.7637,
+              "min_rec": 0.5034
+            },
+            "conc_5": {
+              "ba": 0.7617,
+              "min_rec": 0.4914
+            },
+            "conc_3": {
+              "ba": 0.7612,
+              "min_rec": 0.4972
+            },
+            "conc_1": {
+              "ba": 0.7582,
+              "min_rec": 0.438
+            }
+          }
+        },
+        "routed": {
+          "tfidf_ba": 0.7602,
+          "tfidf_nll": 0.6903,
+          "plain_ba": 0.7431,
+          "plain_nll": 0.7309,
+          "ood_short10_tfidf_ba": 0.7591,
+          "ood_short10_plain_ba": 0.7424,
+          "stress": {
+            "sparse-unequal-nogroup": {
+              "mean_ba": 0.7404,
+              "mean_nll": 0.7378,
+              "mean_passes": 1.1938
+            },
+            "testlike-bestfit": {
+              "mean_ba": 0.7507,
+              "mean_nll": 0.7329,
+              "mean_passes": 1.229
+            },
+            "testlike-flat": {
+              "mean_ba": 0.7477,
+              "mean_nll": 0.7191,
+              "mean_passes": 1.2274
+            },
+            "mean_drifted_ba": 0.7463,
+            "mean_drifted_nll": 0.7299
+          },
+          "prior_shift": {
+            "uniform": {
+              "ba": 0.759,
+              "min_rec": 0.4975
+            },
+            "conc_10": {
+              "ba": 0.7627,
+              "min_rec": 0.5002
+            },
+            "conc_5": {
+              "ba": 0.7606,
+              "min_rec": 0.4887
+            },
+            "conc_3": {
+              "ba": 0.7601,
+              "min_rec": 0.4936
+            },
+            "conc_1": {
+              "ba": 0.7572,
+              "min_rec": 0.4318
+            }
+          }
+        }
+      }
+    }
+  },
+  "fitted_params": {
+    "atlas_tf": {
+      "alpha": 41.963673,
+      "w": 0.310127,
+      "thr_easy": 0.690319,
+      "q_aps": 0.727721
+    },
+    "atlas_p": {
+      "alpha": 41.963673,
+      "w": 0.356964,
+      "thr_easy": 0.679839,
+      "q_aps": 0.723833
+    },
+    "names": [
+      "svm",
+      "mbert",
+      "q14",
+      "gemma4",
+      "q8",
+      "wemm4"
+    ],
+    "w_prior": [
+      0.1176,
+      0.14,
+      0.16375,
+      0.16375,
+      0.4203,
+      0.2254
+    ],
+    "stacker_tfidf": {
+      "b": [
+        [
+          -0.006639,
+          -0.003568,
+          0.007429,
+          -0.012136
+        ],
+        [
+          -0.007008,
+          0.016065,
+          -0.010179,
+          0.013158
+        ],
+        [
+          -0.017712,
+          -0.006009,
+          -0.00245,
+          0.004895
+        ],
+        [
+          -0.001175,
+          -0.013835,
+          0.000197,
+          0.002004
+        ],
+        [
+          0.029092,
+          0.070661,
+          0.004827,
+          -0.012706
+        ],
+        [
+          0.00843,
+          -0.006124,
+          0.005446,
+          -0.000815
+        ],
+        [
+          -0.011009,
+          0.011713,
+          -0.005903,
+          0.009641
+        ],
+        [
+          -0.093142,
+          0.104707,
+          -0.08242,
+          0.041314
+        ]
+      ],
+      "lo": [
+        3.688879,
+        0.003401,
+        0.008812
+      ],
+      "hi": [
+        5.514102,
+        2.066509,
+        0.999552
+      ],
+      "mu": [
+        4.609102,
+        0.801547,
+        0.541011
+      ],
+      "sd": [
+        0.52174,
+        0.554519,
+        0.349632
+      ]
+    },
+    "stacker_plain": {
+      "b": [
+        [
+          -0.002259,
+          -0.00474,
+          0.013345,
+          -0.015416
+        ],
+        [
+          0.006411,
+          0.014512,
+          -0.003673,
+          0.003615
+        ],
+        [
+          -0.004102,
+          -0.007086,
+          0.009129,
+          -0.005909
+        ],
+        [
+          0.013759,
+          -0.016984,
+          0.012438,
+          -0.005532
+        ],
+        [
+          -0.04288,
+          0.077899,
+          -0.013421,
+          0.007214
+        ],
+        [
+          -0.030122,
+          0.007169,
+          -0.009475,
+          0.008763
+        ],
+        [
+          -0.00941,
+          0.015611,
+          -0.00389,
+          0.002459
+        ],
+        [
+          -0.088484,
+          0.101194,
+          -0.084962,
+          0.041534
+        ]
+      ],
+      "lo": [
+        3.688879,
+        0.00385,
+        0.006951
+      ],
+      "hi": [
+        5.514102,
+        2.036981,
+        0.999489
+      ],
+      "mu": [
+        4.609102,
+        0.81428,
+        0.531221
+      ],
+      "sd": [
+        0.52174,
+        0.55051,
+        0.349251
+      ]
+    }
+  },
+  "notebook_ast_and_metadata": {
+    "status": "OK",
+    "code_cells_parsed": 34,
+    "metadata_dry_run": {
+      "v25_push_dir_present": true,
+      "status": "OK",
+      "dataset_sources_count": 7,
+      "kernel_sources_count": 6,
+      "model_sources_count": 6
+    }
+  },
+  "v25_backward_compat": {
+    "status": "OK",
+    "cells_checked": 49,
+    "identical_cells": 48,
+    "diff_cells": [
+      45
+    ],
+    "note": "Cell 45 (%%writefile atlas.py) reflects upstream Tier B1 training-only loss_mode/bridge_kimi additions to atlas.py; all other cells are byte-identical."
+  },
+  "edge_cases_and_fallbacks": {
+    "status": "OK",
+    "all_k0_len3": true,
+    "mixed_empty_buckets_len3": true,
+    "safety_cap_135_triggers": true,
+    "extreme_shift_cap_strict_135": true,
+    "len3_all_hard_cap_strict_135": true,
+    "oversized_group19_routes_to_plain": true,
+    "worker_bucket_calls_empty": [
+      [
+        2,
+        18
+      ]
+    ],
+    "worker_bucket_calls_mixed": [
+      [
+        2,
+        2
+      ],
+      [
+        1,
+        6
+      ]
+    ],
+    "stacker_happy_empty_text": true,
+    "stacker_skip_missing_gemma4": true,
+    "stacker_skip_failed_atlas": true,
+    "stacker_skip_failed_glm": true,
+    "stacker_skip_missing_q8": true,
+    "write_submission_checkpoints": 6
+  },
+  "ruff": {
+    "status": "OK",
+    "ruff_check_rc": 0,
+    "ruff_format_rc": 0,
+    "ruff_check_out": "All checks passed!",
+    "ruff_format_out": "2 files already formatted"
+  },
+  "elapsed_s": 192.8
+}

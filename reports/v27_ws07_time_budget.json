@@ -1,0 +1,288 @@
+{
+  "n_test": 4000,
+  "deadline_min": 510.0,
+  "stages_min_low_mid_high": {
+    "setup_and_data": [
+      0.6,
+      0.6,
+      1.0
+    ],
+    "svm_tfidf_fit_and_score": [
+      13.0,
+      14.0,
+      15.0
+    ],
+    "q14_lora_soup_pipe": [
+      7.0,
+      8.0,
+      10.0
+    ],
+    "modernbert_5fold": [
+      17.0,
+      20.0,
+      22.0
+    ],
+    "q8_embedding_expert": [
+      69.0,
+      85.0,
+      95.0
+    ],
+    "wemm4_expert_2gpu": [
+      39.0,
+      50.0,
+      53.0
+    ],
+    "gemma4_12b_late_soup_pipe": [
+      6.5,
+      7.5,
+      9.0
+    ],
+    "atlas_4b_top4_budget40_V25": [
+      37.5,
+      44.5,
+      53.4
+    ]
+  },
+  "stage_sources": {
+    "setup_and_data": "V25 log: 35 s to the SVM",
+    "svm_tfidf_fit_and_score": "V25/V26 logs: fit 760/768 s; +1 min to score 4k",
+    "q14_lora_soup_pipe": "bench: load 74 s + soup merge ~1 min + 4000 x 0.0859 s (pipelined soup) = 5.7 min",
+    "modernbert_5fold": "README ~17 min; SPECS 4.4 ~22 min",
+    "q8_embedding_expert": "V25 log 17.0 / V26 19.0 min a fold x 5 (linear, load included); fold rate 0.2 s/row gives 69",
+    "wemm4_expert_2gpu": "V25 10.0 / V26 10.6 min a fold x 5 (linear); 3 folds on cuda:0 at 0.19 s/row gives 39",
+    "gemma4_12b_late_soup_pipe": "bench: load 124 s (33 s in V22) + 4000 x 0.0836 s = 5.6 min; proj 6.47 min at cov 1.0",
+    "atlas_4b_top4_budget40_V25": "0.131 s/row-forward x 6,400 forwards x 3 folds on the slowest T4 + 2.5 min start-up; low = perfectly balanced 2.5 folds; high = +20% for test length drift"
+  },
+  "pre_glm_total_min": {
+    "low": 189.6,
+    "mid": 229.6,
+    "high": 258.4
+  },
+  "glm_stage": {
+    "formula": "1,330 s + 5.94 s x n (PB-115, 512 tokens); reserve = 1.25 x that",
+    "cover_30pct": {
+      "n": 1200,
+      "raw_min": 141.0,
+      "reserve_min": 176.2
+    },
+    "measured_fixed_excess_min_V26_interactive": 6.1,
+    "expected_raw_min_with_excess": 147.1,
+    "by_cover": {
+      "30%": {
+        "n": 1200,
+        "raw_min": 141.0,
+        "reserve_min": 176.2
+      },
+      "35%": {
+        "n": 1400,
+        "raw_min": 160.8,
+        "reserve_min": 201.0
+      },
+      "40%": {
+        "n": 1600,
+        "raw_min": 180.6,
+        "reserve_min": 225.7
+      },
+      "50%": {
+        "n": 2000,
+        "raw_min": 220.2,
+        "reserve_min": 275.2
+      }
+    }
+  },
+  "latest_start_of_glm_min": 333.8,
+  "free_headroom_planned_min": {
+    "low": 144.2,
+    "mid": 104.2,
+    "high": 75.4
+  },
+  "slack_to_9h_with_expected_glm_min": {
+    "low": 203.3,
+    "mid": 163.3,
+    "high": 134.5
+  },
+  "rows_added_per_1000_test_rows_min": 90.2,
+  "break_even_test_rows_mid": 5200.0,
+  "options": [
+    {
+      "option": "ATLAS-8B replaces ATLAS-4B, naive 2-GPU split, folds in series",
+      "extra_pre_glm_min": 100.6,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 3.6,
+      "slack_to_9h_hard_min": 62.8,
+      "basis": "projected",
+      "note": "weights need both T4s; no fold parallelism"
+    },
+    {
+      "option": "ATLAS-8B replaces ATLAS-4B, ping-pong pipelined (1.6x as measured for the 14B)",
+      "extra_pre_glm_min": 47.3,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 56.9,
+      "slack_to_9h_hard_min": 116.0,
+      "basis": "projected",
+      "note": "needs a pipelined atlas worker; none exists yet"
+    },
+    {
+      "option": "ATLAS-8B replaces ATLAS-4B, ideal pipelined",
+      "extra_pre_glm_min": 29.5,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 74.7,
+      "slack_to_9h_hard_min": 133.8,
+      "basis": "projected",
+      "note": "lower bound"
+    },
+    {
+      "option": "ATLAS-8B in addition to ATLAS-4B (ping-pong 1.6x)",
+      "extra_pre_glm_min": 91.8,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 12.4,
+      "slack_to_9h_hard_min": 71.5,
+      "basis": "projected",
+      "note": "both rerankers"
+    },
+    {
+      "option": "A3b adaptive top-k saving on ATLAS-4B (V26)",
+      "extra_pre_glm_min": -6.6,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 110.8,
+      "slack_to_9h_hard_min": 169.9,
+      "basis": "projected",
+      "note": "V26 cap 1.35 mean passes a row; saves ~16% of the scoring minutes"
+    },
+    {
+      "option": "Llama-3B ATLAS second reranker (Llama-3.2-3B, 0.75x of Qwen3-4B)",
+      "extra_pre_glm_min": 34.0,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 70.2,
+      "slack_to_9h_hard_min": 129.3,
+      "basis": "projected",
+      "note": "5-fold training fold 2,390 s vs 3,305 s for the 4B (0.72x); fits one T4, fold-parallel"
+    },
+    {
+      "option": "Llama-3B ATLAS second reranker, A3b budget on both",
+      "extra_pre_glm_min": 29.1,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 75.1,
+      "slack_to_9h_hard_min": 134.2,
+      "basis": "projected",
+      "note": "if both rerankers use the 1.35 passes/row budget"
+    },
+    {
+      "option": "Qwen3-14B unsouped ens6 (pipelined) instead of soup",
+      "extra_pre_glm_min": 29.4,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 74.8,
+      "slack_to_9h_hard_min": 133.9,
+      "basis": "projected",
+      "note": "bench: 6 x 0.0892 s a passage; SPECS un-pipelined 0.167 s would be 67 min"
+    },
+    {
+      "option": "Gemma-4 12B unsouped ens6 (pipelined) instead of soup",
+      "extra_pre_glm_min": 33.7,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 70.5,
+      "slack_to_9h_hard_min": 129.7,
+      "basis": "projected",
+      "note": "bench: 6 x 0.1014 s a passage; v27_rank1_rank5_eval proj 41.5 min at coverage 1.0"
+    },
+    {
+      "option": "Both LoRA members unsouped ens6",
+      "extra_pre_glm_min": 63.1,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 41.1,
+      "slack_to_9h_hard_min": 100.2,
+      "basis": "projected",
+      "note": ""
+    },
+    {
+      "option": "Gemma-4 ens6 only on the least-confident 40% (cascade)",
+      "extra_pre_glm_min": 9.6,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 94.6,
+      "slack_to_9h_hard_min": 153.7,
+      "basis": "projected",
+      "note": "v27_rank1_rank5_eval proj_*_ens6 at cov 0.40 = 17.1 min"
+    },
+    {
+      "option": "GLM cover 30% -> 35%",
+      "extra_pre_glm_min": 0,
+      "extra_glm_reserve_min": 24.8,
+      "headroom_left_planned_min": 79.5,
+      "slack_to_9h_hard_min": 143.5,
+      "basis": "projected",
+      "note": "stage 161 min raw vs 141; 5.94 s a passage x 1.25 reserve; the stage shrinks to what fits, so a late overrun costs cover, not the stage"
+    },
+    {
+      "option": "GLM cover 30% -> 40%",
+      "extra_pre_glm_min": 0,
+      "extra_glm_reserve_min": 49.5,
+      "headroom_left_planned_min": 54.7,
+      "slack_to_9h_hard_min": 123.7,
+      "basis": "projected",
+      "note": "stage 181 min raw vs 141; 5.94 s a passage x 1.25 reserve; the stage shrinks to what fits, so a late overrun costs cover, not the stage"
+    },
+    {
+      "option": "GLM cover 30% -> 50%",
+      "extra_pre_glm_min": 0,
+      "extra_glm_reserve_min": 99.0,
+      "headroom_left_planned_min": 5.2,
+      "slack_to_9h_hard_min": 84.1,
+      "basis": "projected",
+      "note": "stage 220 min raw vs 141; 5.94 s a passage x 1.25 reserve; the stage shrinks to what fits, so a late overrun costs cover, not the stage"
+    },
+    {
+      "option": "GLM higher-precision quant, IQ4_XS-class (x1.39 bytes)",
+      "extra_pre_glm_min": 0,
+      "extra_glm_reserve_min": 68.7,
+      "headroom_left_planned_min": 35.5,
+      "slack_to_9h_hard_min": 108.3,
+      "basis": "projected",
+      "note": "not available as Kaggle segments (only jinghengwu's IQ3_XXS exist) and the 2,699 stored train features (3.9 h of GPU) would have to be recomputed; byte-proportional cost guess"
+    },
+    {
+      "option": "GLM higher-precision quant, Q5_K-class (x1.80 bytes)",
+      "extra_pre_glm_min": 0,
+      "extra_glm_reserve_min": 141.0,
+      "headroom_left_planned_min": -36.8,
+      "slack_to_9h_hard_min": 50.5,
+      "basis": "projected",
+      "note": "not available as Kaggle segments (only jinghengwu's IQ3_XXS exist) and the 2,699 stored train features (3.9 h of GPU) would have to be recomputed; byte-proportional cost guess"
+    },
+    {
+      "option": "Drop ModernBERT",
+      "extra_pre_glm_min": -20.0,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 124.2,
+      "slack_to_9h_hard_min": 183.3,
+      "basis": "projected",
+      "note": "17-22 min; OOF BA 0.6157; weight loss not evaluated here"
+    },
+    {
+      "option": "Drop Qwen3-14B soup",
+      "extra_pre_glm_min": -8.0,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 112.2,
+      "slack_to_9h_hard_min": 171.3,
+      "basis": "projected",
+      "note": "7-10 min; the strongest single member, not a candidate"
+    },
+    {
+      "option": "Drop WeMM4",
+      "extra_pre_glm_min": -50.0,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 154.2,
+      "slack_to_9h_hard_min": 213.3,
+      "basis": "projected",
+      "note": "39-53 min; CHEN Han's expert"
+    },
+    {
+      "option": "Drop Q8",
+      "extra_pre_glm_min": -85.0,
+      "extra_glm_reserve_min": 0,
+      "headroom_left_planned_min": 189.2,
+      "slack_to_9h_hard_min": 248.3,
+      "basis": "projected",
+      "note": "69-95 min; CHEN Han's expert"
+    }
+  ]
+}
