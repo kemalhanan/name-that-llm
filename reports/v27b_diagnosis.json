@@ -1,0 +1,508 @@
+{
+ "findings": [
+  {
+   "id": "base-code-1",
+   "title": "The practice run understates hidden-rerun time, so the late-stage deadline is probably much tighter than the 1.02 h of slack it suggests (8.5 h minus 7.48 h).",
+   "category": "timeout-risk",
+   "severity": "high",
+   "location": "kaggle_fork_public.py practice builder (cell 06:24-52); cell 35 kimi_plan.py candidates() and KIMI_POSITIONS; practice_log.txt 6.246h",
+   "evidence": "OBSERVED: (a) Practice Kimi read only 252 rows / 27,440 positions; the cap is KIMI_POSITIONS=104,000. Its queue takes only rows with a Kimi margin <2 or a top-2 gap <1, and the practice readers were trained on these rows, so few are uncertain. (b) 1,301 practice rows have one sentence removed. With the Qwen3 tokenizer, practice averages 137.7 tokens a row against 146.8 for train.csv (ratio 1.066; work/base/len.py). (c) V27 has the same scoring code and exceeded 9 h, while practice took 7.48 h. INFERRED: real test rows are less confident, so the Kimi queue should fill towards its cap. A Kimi layer took about 38 s, of which about 33 s was dequantisation, leaving about 5 s that scales with positions. At 3.8x positions that adds roughly 1,300 s over 93 layers. This is an estimate, not a timing.",
+   "hidden_run": "Likely in every hidden rerun if test passages are train-like in length and the readers are less certain than on their own training rows. V27's timeout is consistent with it but does not prove the cause: slower disks or GPUs would also explain it.",
+   "effect": "Kimi reaches the 8.5 h deadline at a uniform slowdown of about 1.17x with the practice queue, or about 1.11x with the estimated full Kimi queue. Arithmetic from the ledger, with r27 held at its cap. Score effect not measured.",
+   "fix": "Rebuild the practice set without shortened copies and force the Kimi, class-tagged GPT and ATLAS queues to their caps (for example, temper FINAL_LOGITS in practice only). Give Kimi its own end time (left() minus about 900 s) so the class-tagged GPT and ATLAS stages always get their roughly 520 s.",
+   "how_to_validate": "Offline: run kimi_plan.candidates() on an honest OOF matrix with V27b-like confidence and count positions. Timing needs one GPU run of the Kimi stage at 104,000 positions.",
+   "confidence": "medium"
+  },
+  {
+   "id": "base-code-2",
+   "title": "The r27 cap has about 5-6% real margin; past it, the shortest passages silently get uniform logits.",
+   "category": "timeout-risk",
+   "severity": "high",
+   "location": "cell 25 r27_stage.py:184-191, 218-225, 246-251; cell 26:73-75",
+   "evidence": "OBSERVED: T0 is reset by the execve, so the 4,140 s cap excludes the wheel install but includes pre-read and model load. Practice used 3,767 s: about 735 s before scoring and 3,032 s scoring. Load included a stall of about 540 s at tensor 7 of 851. Order is longest first (line 218), so unscored rows are the shortest. They get zero logits (line 249) and only a log line says so. COMPUTED (work/base/r27sim2.py): a per-batch cost model fits every practice log point within 12 s. 4,000 rows with train.csv lengths need 3,191 s [3,154, 3,230], so the margin is about 214 s, not 373 s. Uniform rows by slowdown of load and scoring: 1.05x 0; 1.10x 332; 1.15x 688 (up to about 73 tokens); 1.25x 1,240 (up to about 94); 1.40x 1,812 (up to about 118). If load does not slow: 172 / 484 / 972 / 1,484 at 1.10 / 1.15 / 1.25 / 1.40x. BLEND: a uniform row adds a constant, so it does not move the argmax directly. The global divisor still counts r27 as active (cell 23:550; I count 17 terms), so the row is about 6% flatter than if r27 were dropped, and the native Q8 share counts for slightly more.",
+   "hidden_run": "Occurs if the hidden machine is roughly 6% or more slower than practice, or if the load stall is longer. Whether it happened is unknown, because no hidden log exists.",
+   "effect": "0 to about 1,800 rows lose the 2.2-weight reader. BA loss not measured: r27 has no OOF. If its public gain (+0.008, itself under 1 SE) were spread evenly, losing 17-31% of rows would cost about 0.001-0.0025. The shortest rows are also the hardest: a proxy OOF blend scores 0.54 accuracy on the shortest fifth against 0.78 on the longest.",
+   "fix": "Score rows in order of need, using the top-2 gap of the blend of the members already finished, so the most confident rows are the ones dropped. Within a priority block, sort by length for batching. Start the cap after the model is loaded and tie it to the global clock. Save partial logits periodically, because an exception now loses the whole member.",
+   "how_to_validate": "Offline proxy already run (work/base/drop.py): with our Gemma-4 12B and Qwen3-14B OOF as stand-in readers at weight 2.2, leaving out the most confident 45% of rows changed BA by -0.0004 [-0.0019, 0.0007] and 0.0000 [-0.0011, 0.0011]. Neither stand-in improved that blend significantly, so this is weak evidence about r27 itself. Checking the order needs no GPU; checking r27's own value needs one.",
+   "confidence": "high"
+  },
+  {
+   "id": "base-code-3",
+   "title": "The 14B readers are split across both T4s but run with one worker, so the two GPUs take turns; the pipelining code exists and is switched off.",
+   "category": "bottleneck",
+   "severity": "high",
+   "location": "cell 26:121 (NTL_PIPE_WORKERS=\"1\"); cell 15 pipe.py:49-54; cell 23 infer.py:206-211, 298-308; also cell 16 native_q8.py:135-148 and cell 25:131-133",
+   "evidence": "OBSERVED: the log shows '1 worker(s)' for every 14B pass: q14v5 611+5x609+431 s, n14b_clean 615+614 s, q25_14 609 s, about 5,925 s in all. Our own T4 benchmark (reports/lora_t4_speed_bench.json, 14B, 24 layers) measured 0.1444 to 0.0892 s per passage per adapter with two-GPU pipelining: 1.62x, with maximum absolute difference 0.0 on both adapters checked. Native Q8 (about 3,743 s of scoring, batch 4, cut at layer 16) and r27 (3,032 s) are also split with no pipelining. SECONDS PER MEMBER from the log, with weights: setup 282; TF-IDF and Qwen groups 520; prefit SVMs about 24 (12.35); q14v5 4,237 (3.0 + twin 1.05 + gauss 0.7); q8v5 1,266 (2.0+0.7+0.44); ll8v5 1,232 (1.0+0.35); n14b_clean 1,332 (2.5+0.875); q25_14 688 (1.0+0.35); r27 3,785 (2.2); DeBERTa 137 (1.0); native Q8 3,982 (share 0.40). Repeated loads (Qwen3-14B twice, Qwen3-Embedding-8B twice) cost only a few minutes.",
+   "hidden_run": "Every hidden rerun.",
+   "effect": "At the benchmarked 1.62x, the 14B stages would save about 2,260 s (38 min). The same factor on native Q8 and r27 would save a further 43 min or so, but that is an extrapolation and needs new worker code. No score change is expected from the change itself; it buys margin for r27 and the late stages.",
+   "fix": "Set NTL_PIPE_WORKERS=2. pipe.py checks two concurrent batches against sequential results and falls back to one worker if they disagree. Then add the same two-batch pipelining to native_q8.py.",
+   "how_to_validate": "Needs GPU: one q14v5 adapter on a few hundred passages with 1 and 2 workers, comparing time, peak memory and logits. The source notebooks also set 1 and I found no stated reason, so check memory at 27 layers first.",
+   "confidence": "high"
+  },
+  {
+   "id": "base-code-4",
+   "title": "The base ensemble has no overall deadline: a slow machine costs the late stages first, and the submission only at about 2x practice time.",
+   "category": "timeout-risk",
+   "severity": "medium",
+   "location": "cell 26:121-133; cell 24; cell 05 (deadline used only by late stages)",
+   "evidence": "COMPUTED from the ledger, assuming a uniform slowdown f, r27 stopping at its cap, and practice-size queues: base ends at f*(17505-3767)+min(4140, 3767f). f=1.10: base 5.35 h, everything finishes by about 8.2 h. f=1.25: base 5.92 h, GLM ends about 7.64 h, Kimi is killed at 8.5 h, and the class-tagged GPT and ATLAS stages never start. f=1.40: base 6.49 h, GLM ends about 8.42 h, Kimi starts with about 5 min left and is killed, and the later stages are lost. Slightly above 1.40x GLM itself is killed. The base alone passes 9 h only near f=2.0.",
+   "hidden_run": "Conditional on hidden speed, which is unknown. V27 needed more than 9 h for work that took 7.48 h in practice, so the hidden run took at least about 1.2x as long overall, from slower hardware, larger queues or both.",
+   "effect": "No-score risk from the base alone is low. The likely loss is Kimi plus the class-tagged GPT and ATLAS stages. BA effect not measured: those stages have no whole-stack OOF.",
+   "fix": "Pass NTL_STAGE_END into infer.py. Before each member, project the finish time and shorten optional work (fold adapters first) when the GLM stage would no longer fit. Reserve time for the two short last stages.",
+   "how_to_validate": "No GPU: replay the ledger with scaled stage times through the scheduling logic.",
+   "confidence": "medium"
+  },
+  {
+   "id": "base-code-5",
+   "title": "If the native Q8 stage fails after the base blend is already written, the code deletes the valid submission and stops the notebook.",
+   "category": "bug",
+   "severity": "medium",
+   "location": "cell 23 infer.py:598-599, 699-702, 712-726; cell 26:121-124",
+   "evidence": "OBSERVED: write(P,'base blend') saves a valid submission.parquet (3.76 h in practice). If native_stage raises (no output file, an ID or shape assertion, non-finite values, or any fold agreeing with the blend on under 35% of rows), lines 724-726 remove the file and re-raise. Cell 26 then raises RuntimeError, so nothing remains to be scored. The author's comment says this is deliberate. By contrast, a failed L24, r27 or DeBERTa member is only logged and the run continues (lines 532-541).",
+   "hidden_run": "Possible but not expected: the stage completed in practice, with fold agreement 0.83-0.846, and V27b was scored. Triggers would be a CUDA out-of-memory or load error in the worker before its first fold is saved. A crash after a saved fold is tolerated, using the folds already done.",
+   "effect": "The whole score is lost instead of one member at share 0.40. Probability not measured.",
+   "fix": "In the except branch, keep the base-blend file and its FINAL_LOGITS (both already written and consistent) and return normally. Optionally retry the worker once.",
+   "how_to_validate": "No GPU: call the tail of infer.py with a stub native worker that exits 1 and check that the submission survives and cell 26's assertions pass.",
+   "confidence": "high"
+  },
+  {
+   "id": "base-code-6",
+   "title": "The three L24 readers spend about 80 minutes on five fold-adapter passes each, which a weight-averaged adapter could largely replace.",
+   "category": "bottleneck",
+   "severity": "medium",
+   "location": "cell 12:37-39; cell 23 infer.py:328-387; cell 26:4-43",
+   "evidence": "OBSERVED: each reader runs 5 fold adapters plus 1 full adapter, averaged with equal weight. From the log, the fold passes take about 3,050 s (q14v5), 875 s (q8v5) and 940 s (ll8v5), about 4,860 s together. On our own Qwen3-14B 6-adapter reader (reports/lora_t4_speed_bench.json, 288 passages), one averaged adapter matched the 6-adapter ensemble's top class on 98.3% of passages (KL 0.0009) at 6.1x the speed, while the full adapter alone matched on 90.6%.",
+   "hidden_run": "Every hidden rerun.",
+   "effect": "Up to about 80 min saved without pipelining; the savings overlap with the pipelining finding and do not add. BA effect on these readers not measured: the 98.3% figure comes from a different set of adapters, and the per-adapter heads must be averaged too.",
+   "fix": "Average the six LoRA deltas, norms and heads per reader and run one pass, or keep two or three passes for q14v5 only. Spend the time on r27 coverage and the late stages.",
+   "how_to_validate": "Needs GPU (short): averaged adapter against the 6-adapter output on about 300 passages for each reader. Train passages can only test agreement, not accuracy, because the adapters were trained on them.",
+   "confidence": "medium"
+  },
+  {
+   "id": "base-code-7",
+   "title": "The Gaussian prompt heads and twin heads gain far less when prompt groups are small or mix prompts, and their fixed weights do not adapt to that.",
+   "category": "predictive-weakness",
+   "severity": "medium",
+   "location": "cell 23 infer.py:435-458; cell 08 gauss.py group_logpost; cell 26 (twin 0.35, gauss 0.70/0.44)",
+   "evidence": "COMPUTED with V27b's own gauss.py on honest OOF q14v5/q8v5 log-probabilities, inside a proxy blend (work/base/gexp2.py). Full train groups of 18: blend BA 0.6891 to 0.7187 (+0.030), and the q14 head alone scores 0.771 against 0.635 for the plain reader. Test-like draws (12% of passages kept, two prompts merged per group, the structure that best matched our past board deltas): +0.0032 (SE 0.0016 over 25 draws), and the head alone falls below the plain reader (0.620 against 0.640). Twin proxy using CHEN Han's centred head at relative weight 0.35 (work/base/twin.py): +0.023 at 18 from one prompt, +0.007 at 2 from one prompt, -0.001 (SE 0.003) at 2 from different prompts. The Gaussian posterior assumes every member of a group has a different author, which is false in mixed groups.",
+   "hidden_run": "The code always applies these heads to groups of 2-18. How often hidden groups mix prompts is not known; the evidence is indirect, from past board deltas. Public and private rows sit in one test.csv and are grouped together, so the code treats them alike.",
+   "effect": "In the proxy the heads remain slightly positive on test-like groups, so this is a missed gain and an over-optimistic train estimate, not a measured loss. The proxy uses 18-dimensional log-probabilities, not the real hidden-state features.",
+   "fix": "Make the twin and Gaussian weights depend on group size and on a group-purity signal such as mean within-group cosine, tuned on testlike structures rather than on full train groups.",
+   "how_to_validate": "No GPU: extend work/base/gexp2.py with size- and purity-dependent weights and compare on the testlike structures using paired draws.",
+   "confidence": "medium"
+  },
+  {
+   "id": "late-code-1",
+   "title": "If V27b's hidden rerun ran at the speed at which V27 timed out, Kimi was killed near the end and the class-tagged GPT and ATLAS stages never started, so the 0.749 probably contains none of the three.",
+   "category": "timeout-risk",
+   "severity": "high",
+   "location": "cell 06 (NTL_STAGE_END = 8.5 h); cells 47:104, 51:113, 57:106; data/interim/v27b_practice_out/stage_times.json",
+   "evidence": "Observed: practice stage ends are base 17505, glm 22466, sibling 22470, kimi 26404, clm 26854, atlas 26921 s, and V27 (same scoring code, no deadline) exceeded 9 h. Computed in scratchpad work/late/budget.py: a uniform slowdown over 1.159x pushes the end of Kimi past 30600 s, over 1.139x the GPT reader, over 1.137x ATLAS, over 1.362x GLM. V27 reaching 32400 s needs at least 1.204x, which puts the Kimi end at about 31780 s. If all the extra time fell in the base stages, the Kimi end is about 31880 s. Inferred: Kimi is lost for any delay that falls before the GPT reader, as long as V27's notebook clock reached about 31100 s, meaning Kaggle start-up overhead was under about 21 min. GLM survives in both of these cases (27050 to 27950 s).",
+   "hidden_run": "Likely but unproven. It fails if V27 hung in the GPT or ATLAS stage, or if V27b's node was faster than V27's. No hidden log exists.",
+   "effect": "In the practice run these three stages changed 26, 32 and 20 answers (snapshot counts). Their balanced-accuracy value is not measured: the practice labels are contaminated and the stack has no out-of-fold predictions. Up to 66 min of GPU time gave no output.",
+   "fix": "Treat 0.749 as possibly base + GLM + sibling rules only. In the next version guarantee the 9-minute GPT + ATLAS pair by refusing Kimi when too little time is left (next finding).",
+   "how_to_validate": "There is no offline check, because the rerun keeps no log. The practical test is one submission that cannot be cut (Kimi off, GPT and ATLAS kept), but a single score (SE about 0.013) cannot resolve a small difference. Needs a GPU rerun.",
+   "confidence": "medium"
+  },
+  {
+   "id": "late-code-2",
+   "title": "Our deadline code starts any late stage with 60 s left and has no time estimate, so the all-or-nothing 66-minute Kimi pass can use up the time the 8.6 minutes of GPT + ATLAS need.",
+   "category": "timeout-risk",
+   "severity": "high",
+   "location": "cell 05 ntl_deadline.popen/run (minimum_s=60); callers at cells 40:60, 47:104, 51:113, 57:106; cell 28 V1_COST; cell 37 --fixed-s-*/--row-s-*",
+   "evidence": "Observed: no caller passes minimum_s. V1_COST is passed to v1_stage.py and parsed there, but no line in cells 32 to 37 reads the values; paired_reader sizes the queue only by TOKEN_LIMIT=184000. The numbers would also be wrong as an admission rule: for the practice rows the model gives 2999 s for Flash (actual 3142 s) and 5251 s for GLM-5.3 (actual INT4 1763 s), because its constants describe the older IQ3 reader. kimi_worker writes its npz only after the last layer, so a kill at 95% returns nothing. Latest base end for each stage to finish, with later stages at practice speed: GLM 7.12 h, Kimi 6.03 h, GPT 5.90 h, ATLAS 5.88 h. The practice base ended at 4.86 h.",
+   "hidden_run": "Yes, whenever the run is about 14% or more slower than practice. V27's timeout implies about 20%.",
+   "effect": "About 9 min of useful stages lost to protect a Kimi pass that is then discarded. Balanced-accuracy effect not measured (no honest labels for these stages).",
+   "fix": "Pass minimum_s per stage: GLM about 5500 s; Kimi its expected time plus 700 s for GPT and ATLAS; GPT 300 s; ATLAS 120 s. When Kimi is refused, keep_kimi becomes False and ATLAS already handles Kimi pairs. Remove V1_COST or replace it with INT4 about 1760 s and Flash 638 + 0.0117 s a row, each with a margin.",
+   "how_to_validate": "CPU only: run the driver cells with stub workers and NTL_STAGE_END set to 1, 10, 60 and 100 min ahead, and check which stages start. No GPU needed.",
+   "confidence": "high"
+  },
+  {
+   "id": "late-code-3",
+   "title": "The practice run understates Kimi's time, because over-confident predictions left it 27,440 token positions while an honest posterior fills its 104,000 cap.",
+   "category": "validation-gap",
+   "severity": "medium",
+   "location": "cell 35 kimi_plan.candidates / KIMI_POSITIONS; cell 46 prepare_pass; practice_log.txt, line 'Kimi probe and contrast, 252 rows, 27440 positions'",
+   "evidence": "Observed: practice read 252 rows and 27,440 positions, with base entropy 0.412. Computed in scratchpad work/late/proxy.py: running the notebook's own cell-43 and kimi_plan code on our V24 out-of-fold blend (entropy 0.80 to 0.82) gives a queue of 817 to 845 rows and 105,600 to 108,300 positions per 4,000 passages, which reaches the cap. ATLAS grows from 354 rows to about 775 to 805. The log shows 445 s of Kimi time that is neither dequantising nor waiting on disk; scaled linearly with positions this adds about 1240 s. The linear scaling is an assumption, and GPU work may be hidden inside the dequantising timer.",
+   "hidden_run": "Yes, on every hidden rerun, unless V27b's posterior is as sharp on unseen text as on its training passages.",
+   "effect": "Estimated +20 min for Kimi (about 86 min instead of 66), so a full run is about 7.8 h at practice speed, and the slowdown that loses Kimi drops from 1.16x to about 1.11x. The time was not measured; the row counts come from a weaker stand-in stack.",
+   "fix": "Plan with about 86 min for Kimi. In the practice kernel, flatten the base logits (temperature to entropy about 0.8) before the late stages so the queues have a realistic size.",
+   "how_to_validate": "One Kimi-only timing run at 104,000 positions on 2xT4 (GPU, about 1.5 h). The queue size itself can be rechecked on CPU with proxy.py.",
+   "confidence": "medium"
+  },
+  {
+   "id": "late-code-4",
+   "title": "Kimi spends 78% of its layer time unpacking weights because its compiled unpacker fails at once, and its last 23 layers serve only the likelihood contrast on 59 rows.",
+   "category": "bottleneck",
+   "severity": "medium",
+   "location": "cell 46 kimi_worker exact_dequantizer (42-73), read_shards layers=None if final (101), compute full = compare.sum() >= 24 (173); practice_log.txt 6.25 to 7.34 h",
+   "evidence": "Observed: the log prints 'Kimi uses plain PyTorch unpacking AssertionError' in the first layers. By layer 90, 2974 s of 3818 s are in 'deq' (this timer includes the CPU-to-GPU copy) and 399 s in disk wait. Layer 70 is reached at 2873 s and the stage ends at 3934 s. The probe needs only layer 69 (PROBE_LAYER). The later layers feed the contrast, which can only move the Kimi class on paired rows (59 of 252). The stage changed 26 answers, 12 of them involving kimi-k3. For comparison: GPT reader 450 s for 32 changes, ATLAS 66 s for 20.",
+   "hidden_run": "Yes. The stage streams all weights whatever the queue size, so the cost is mostly fixed.",
+   "effect": "Probe-only mode would save about 1000 s (17 min) and give up at most the paired Kimi moves (at most 12 of 26 changes in practice). A working compiled unpacker could save more; the amount is not measured. Balanced-accuracy effect not measured.",
+   "fix": "Use the existing probe-only path (layers=70, final=False) when time is short, or always if the contrast shows no value. Print the full AssertionError and fix or remove the compile attempt.",
+   "how_to_validate": "Probe-only timing and the assertion text need one short GPU run on a few layers. The contrast's value needs honest Kimi likelihoods on train rows, which we do not have.",
+   "confidence": "high"
+  },
+  {
+   "id": "late-code-5",
+   "title": "The GLM stage is all-or-nothing: a cut during the 52-minute Flash pass also discards the finished 29-minute INT4 pass, and nothing else can run afterwards.",
+   "category": "timeout-risk",
+   "severity": "medium",
+   "location": "cell 36 paired_reader.paired_read (TemporaryDirectory, 283-306); cell 40:59-79",
+   "evidence": "Observed: int4.npz sits in a temporary folder and is used only after Flash finishes; the driver then falls back to base predictions. Only kimi_reference.npz survives. Practice times: INT4 1763 s, Flash 3142 s, head fit 51 s. Base must end by 7.12 h for GLM to finish.",
+   "hidden_run": "Unlikely: it needs the whole run to be over 1.36x slower than practice, or base to end 2.3 h later than in practice. V27's timeout implies only about 1.2x.",
+   "effect": "Losing the stage is expensive. On our own stack (reports/v27_ws07_glm_cover_eval.json) removing GLM costs 0.044 balanced accuracy, 95% interval 0.036 to 0.053. With this stage's rules on our V24 out-of-fold blend, the step is 0.6831 to 0.7313 (LightGBM replaced by a sklearn booster, IQ3 features).",
+   "fix": "Start GLM only with about 5500 s left. With less time, shorten the Flash queue (Flash is about 638 s fixed plus 0.0117 s a row) or use an INT4-only head fitted on the stored INT4 train features.",
+   "how_to_validate": "The accuracy of an INT4-only head and of a shorter queue can be measured offline on the pb115 train features. CPU only.",
+   "confidence": "high"
+  },
+  {
+   "id": "late-code-6",
+   "title": "After the deadline has passed, the GPT-reader cell still reads 8 GB of model files from disk before our deadline check refuses to start it.",
+   "category": "bug",
+   "severity": "low",
+   "location": "cell 51 _clm_member: _clm_warm at line 102 runs before ntl_deadline.popen at line 113",
+   "evidence": "Observed: practice clm/report.json gives warm_s = 202 s for 8.04 GB (about 40 MB/s). The refusal happens only in popen, 11 lines later. The other two stages do only small checks before their refusal.",
+   "hidden_run": "Yes, whenever the deadline falls in or before Kimi, which the first finding argues is likely.",
+   "effect": "About 3.4 min of the 30 min reserve at practice disk speed, more on a slow disk. It would need a disk about 8 times slower to use the whole reserve. No rows affected.",
+   "fix": "Return early when ntl_deadline.left() is below the stage's minimum, before _clm_warm.",
+   "how_to_validate": "Read the code path, or run the cell with NTL_STAGE_END in the past and a stub base folder. CPU only.",
+   "confidence": "high"
+  },
+  {
+   "id": "late-code-7",
+   "title": "The path where a real stage is cut has never been run: the deadline test killed only shell sleep processes, and the practice run finished 3.5 h before its own limit.",
+   "category": "validation-gap",
+   "severity": "low",
+   "location": "data/interim/kaggle_push_v27b_deadline_test/deadline_test.py; cell 06 RUN_BUDGET_H = 11.5 in practice",
+   "evidence": "Observed: the test covers a worker with a child process, refusal under minimum_s and a pair of workers, all with bash/sleep; it passed with no survivors. It does not run cells 40, 47, 51 or 57 with a cut, and does not check that submission.parquet is still valid afterwards. Reading the code, each stage catches the TimeoutError and leaves the last checked file in place.",
+   "hidden_run": "The scored V27b run finished, so if a cut happened there it was handled. A later change to these cells would again be untested.",
+   "effect": "Not measured. This is a risk of no score on the next version, not a known loss.",
+   "fix": "Add a CPU test that runs the four stage cells with stub workers that sleep, for deadlines in each stage, and checks the ids, labels and row count of submission.parquet.",
+   "how_to_validate": "The same CPU test. No GPU.",
+   "confidence": "high"
+  },
+  {
+   "id": "weakness-1",
+   "title": "In the proxy, Gemini within-family (mostly 3.7 vs 3.8 Flash) is the largest remaining error cluster, and about a third of it is outside every late stage.",
+   "category": "predictive-weakness",
+   "severity": "high",
+   "location": "cell 23 infer.py blend (member set); cell 56/57 duel_apply.py gates; script C:/Users/Work/AppData/Local/Temp/claude/s/185582162573/scratchpad/work/predictive/run2.py, run3.py, run5.py",
+   "evidence": "Proxy C after the GLM, sibling and typography stages: 171 of 742 errors are Gemini within-family (V25: 163 of 695). 86 of these are 3.7<->3.8 swaps on 300 rows (54 one way, 32 the other). gemini-3.7-flash recall 0.43 (V25 0.54), 3.8-flash 0.69 (V25 0.63). On the 3.7/3.8 rows, restricted to those two classes, every member scores 0.54-0.63. The GLM stage nets 0 fixed-minus-broken on Gemini rows. 59 of the 147 errors that no stage reaches are Gemini pairs. Same weakness as the V25 map.",
+   "hidden_run": "Yes, on every run, to the extent the test holds these classes. V27b's r27, n14b_clean and q25_14 are not in the proxy and could shrink it; not measurable.",
+   "effect": "Cluster is about 0.063 BA of ceiling on the proxy (171 errors x 1/2700). Achievable gain not measured.",
+   "fix": "Needs new signal for this pair (a pairwise 3.7/3.8 reader or features validated out of fold). Reweighting the existing members is unlikely to help.",
+   "how_to_validate": "First score r27 on the 3.7/3.8 rows of an honest fold (needs GPU, and e162's training rows are unknown). Any pairwise reader needs prompt-grouped OOF with a paired bootstrap (GPU).",
+   "confidence": "medium"
+  },
+  {
+   "id": "weakness-2",
+   "title": "More than half of the proxy's final errors cannot be fixed by any post-GLM stage, and about 20% are also outside the GLM queue.",
+   "category": "predictive-weakness",
+   "severity": "medium",
+   "location": "cells 36/37 (GLM queue), 35 kimi_plan.py candidates, 53 atlas_rules.py request, 50 CLM routing; work/predictive/run3.py",
+   "evidence": "Reachability was computed from the gate rules alone (the Kimi, ATLAS and CLM votes were not simulated). Proxy C has 742 final errors. GLM queue (33.4% of rows): error rate 0.48 inside vs 0.24 outside, holds 50% of base errors and 99% of errors on true-GLM rows. Kimi (170 rows): precision 0.55, recall 0.125, 56 errors fixable vs 77 correct rows exposed. ATLAS: 497 rows, precision 0.445, recall 0.30, 152 fixable. CLM: 584 rows, precision 0.32, recall 0.25, 139 fixable. Fixable by any late stage: 330 (44.5%). Not reached by GLM queue or late stages: 147 (19.8%), mainly Gemini 59, Remainder 35, GPT<->Kimi 24, GPT 21. 22% of errors have a top-2 gap >= 1.75. When the gap is < 1.75 the truth is the runner-up in only 54% of error rows. Variants A and B give 20-21% unreachable.",
+   "hidden_run": "Yes. The gate sizes depend on blend temperature: scaling the proxy by 0.8 or 1.25 moves the share of rows with gap < 1.75 from 0.45 to 0.58 or 0.50.",
+   "effect": "Upper limit on what the late stages can recover: 330 of 742 proxy errors. Actual recovery not measured (no ATLAS, Kimi or CLM OOF).",
+   "fix": "Expect little from widening late-stage gates. Gains have to come from base members, most of all on Gemini and GPT<->Kimi.",
+   "how_to_validate": "Recompute these counts on the real V27b logits for any labelled held-out run (needs GPU). CPU only for the gate arithmetic.",
+   "confidence": "medium"
+  },
+  {
+   "id": "weakness-3",
+   "title": "GLM recall depends heavily on the GLM stage in the proxy, so a skipped or aborted stage could cost a lot; V27b's real base blend probably depends on it much less.",
+   "category": "timeout-risk",
+   "severity": "medium",
+   "location": "cells 37/39/40 V1 stage (--max-changed, deadline); work/predictive/run2.py, run3.py",
+   "evidence": "Proxy base to post-GLM BA: A 0.6628 to 0.7068, B 0.6739 to 0.7191, C 0.6794 to 0.7250, i.e. +0.046 [0.037, 0.054] for C. glm-5.3 recall before the stage is about 0.32 and after about 0.81. C: 162 fixed, 39 broken, GLM rows net +131, Claude rows net -11. The proxy stage changes 284/2699 (10.5%) of rows; the V27b practice run changed 3.5% (practice log, report 'changed': 0.03525), and r27 and svc4 are missing from the proxy. The proxy head is logistic regression on 160-token PB-115 features only (solo BA 0.22), not V27b's INT4 512-token LR+LightGBM head.",
+   "hidden_run": "Only if the stage is skipped (deadline, mount error or the change guard). Whether it applied in the hidden rerun is unknown: there are no logs.",
+   "effect": "Up to about 0.045 BA if the stage is lost. Treat as an upper bound, because the real base blend is far closer to the post-stage result than the proxy base.",
+   "fix": "Keep the GLM stage ahead of every other late stage in the time budget, and cut elsewhere first.",
+   "how_to_validate": "Compare snap/base against snap/glm change counts (CPU). A real accuracy effect needs a labelled held-out run (GPU).",
+   "confidence": "medium"
+  },
+  {
+   "id": "weakness-4",
+   "title": "The L24 readers are largely redundant in the proxy: dropping any one of them makes no measurable difference, yet q8v5 and ll8v5 each cost about 0.35 h.",
+   "category": "bottleneck",
+   "severity": "medium",
+   "location": "cell 26 MODELS (q14v5, q8v5, ll8v5, six adapters each); work/predictive/run4.py; practice_log.txt",
+   "evidence": "Error correlation among q14v5, q8v5 and ll8v5 is 0.58-0.61; when one is wrong another is wrong 70-78% of the time. Leave-one-out on proxy C after all stages (without minus with): q14v5 -0.0022 [-0.011, 0.006], q8v5 +0.0026 [-0.003, 0.008], ll8v5 +0.0022 [-0.002, 0.007]. With the three readers alone, q14v5 by itself vs all three: +0.0007 [-0.008, 0.010]. Practice timing: q14v5 about 1.17 h, q8v5 4754 to 6021 s (0.35 h), ll8v5 6021 to 7286 s (0.35 h). Native Q8, by contrast, is worth 0.017 [0.009, 0.026]. The centred twin and Gaussian heads of these readers are not in the proxy, so their value is untested.",
+   "hidden_run": "The time cost recurs in every run.",
+   "effect": "About 0.35-0.70 h saved if ll8v5 and/or q8v5 are dropped. BA change within about +/-0.008 on the proxy without group heads; public effect not measured.",
+   "fix": "If time headroom is needed, drop ll8v5 first. Do not drop it on proxy evidence alone without accepting that the grouped heads are unverified.",
+   "how_to_validate": "Dump each reader's pooled features or centred and Gaussian outputs out of fold and repeat the leave-one-out with groups (GPU).",
+   "confidence": "medium"
+  },
+  {
+   "id": "weakness-5",
+   "title": "Claude Fable 5, short passages, kimi-k3 and gpt-5.6-sol remain as weak as in V25, and the GLM stage does not help the Claude side.",
+   "category": "predictive-weakness",
+   "severity": "medium",
+   "location": "base blend, cells 23/26; work/predictive/run2.py, run5.py",
+   "evidence": "Proxy C final recall (V25): claude-fable-5 0.44 (0.47), kimi-k3 0.58 (0.61), gpt-5.6-sol 0.60 (0.63). Error rate by words <60/60-100/100-150/150+: 0.44/0.32/0.23/0.15 (V25 0.41/0.28/0.22/0.15); about 66% of errors are under 100 words. Fable to GLM-5.3 or Flash: 45 final errors. Fable recall stays 0.42-0.46 for every GLM marginal share from 0 to 0.8. 595 of 742 proxy errors are also V25 errors. No clearly new weakness appears once the GLM stage is applied.",
+   "hidden_run": "Yes, assuming similar lengths and classes. The proxy lacks r27 and the other 14B readers, so levels are pessimistic.",
+   "effect": "Not separately measured for V27b; on the proxy each 27 errors is about 0.01 BA.",
+   "fix": "Short-passage signal for Fable vs GLM and other Claudes. No tuning-only fix was found.",
+   "how_to_validate": "Per-length, per-class recall of any new short-text reader on prompt-grouped OOF (GPU to produce, CPU to score).",
+   "confidence": "medium"
+  },
+  {
+   "id": "weakness-6",
+   "title": "Much of V27b cannot be validated out of fold, and its last gains rest on knobs chosen on the public board.",
+   "category": "validation-gap",
+   "severity": "medium",
+   "location": "cells 04 and 26 (GLM_ALPHA, CLM_W, MIX_FROM, r27 w 2.2); references/2026-12-19-v27-ws13-public-pipeline.md, -ws02-lb-transfer.md",
+   "evidence": "No OOF for r27 (2.2), n14b_clean (2.5), q25_14 (1.0), the real deb and svc4 (12.0), the twin and Gaussian heads, or the Kimi, CLM and ATLAS votes. Exact honest coverage is q14v5, q8v5, ll8v5 and native Q8: 8.1 of 17.17 effective reader weight (47%), plus stand-ins for n14b_clean and deb (73%) and an external-only SVC for svc4. ws13: every change after 0.737 was picked on the public board in steps under 1 SE (r27 2.0/2.2/3.0 scored 0.752/0.754/0.752; ATLAS 0.30/0.40/0.44). The proxy reaches 0.725-0.734 against a ws02-implied OOF near 0.796 for 0.754, so about 0.06-0.07 BA of V27b's strength is outside anything checked here.",
+   "hidden_run": "Affects the private score on every run.",
+   "effect": "Expected public-to-private fade of the last 0.002-0.01 is the ws13 inference, not measured here.",
+   "fix": "Do not choose further weights or rules from single public scores. Gate any change on a paired OOF interval where an OOF exists.",
+   "how_to_validate": "Score train.csv with r27 to detect training on train (GPU, about 1 h per ws13). Build OOF for n14b_clean-like readers (GPU).",
+   "confidence": "high"
+  }
+ ],
+ "coverage": [
+  {
+   "dim": "base-code",
+   "checked_ok": [
+    "Row order: the r27 and native outputs are checked against test ids before use (cell 23:522, 671). Cell 26:125-131 checks that FINAL_LOGITS and submission.parquet agree on ids, shape, finiteness and argmax.",
+    "Label order: r27, native, DeBERTa and L24 adapters that have a meta.json are permuted by name to infer.py LABELS; the prefit SVMs assert the canonical order. Caveat: r27 checks its adapter's labels only if the adapter config lists them, and L24 adapters without meta.json are assumed to be in LABELS order.",
+    "Truncation: all 2,699 train passages fit (Qwen3 max 381 tokens, Llama 3.2 tokenizer max 382), so the 384-token L24 limit and 512-token r27 limit cut nothing on train-like text. Native Q8 used 4,000 windows for 4,000 rows.",
+    "GSQ (cells 17-22) does not run: --gsq_share is 0.0 and cell 23:602 requires a share above 0. Its asset folder is still needed, for the r27 wheels and for cell 12's file checks.",
+    "Blend divisor: it is one global count of active terms, so a member that fails completely changes the temperature for all rows equally. The effect is confined to the relative strength of native Q8, Sinkhorn and the later gap thresholds.",
+    "Gaussian head fitted on in-sample train features (the last, full adapter): I suspected this hurt. In the log-probability proxy at T=3, the in-sample fit was no worse than an honest fit in blend BA (+0.0032 against +0.0024 test-like; +0.0296 against +0.0215 on full groups). Not confirmed as a defect; not tested on the real hidden-state features.",
+    "Native Q8 centring weights (0.35-0.5) were selected on contexts that include singletons and sparse groups, unlike the fixed L24 twin weight.",
+    "Practice mechanics: no member failed, no bf16 redo batches, no r27 rows unscored, no non-finite native rows, no out-of-memory retries in the grouping stage.",
+    "Practice group sizes stayed within the cap of 18, and singleton rows get zero twin and Gaussian terms as intended."
+   ],
+   "not_covered": [
+    "Whether r27 hit its cap, a member failed or a late stage was cut in the hidden rerun: no logs exist.",
+    "The BA contribution of r27, n14b_clean, q25_14, DeBERTa and the prefit SVMs: none has an out-of-fold file here.",
+    "The training data behind the r27 e162 adapter and the prefit SVM pool, and any overlap with train.csv.",
+    "The cause of the roughly 540 s stall in the r27 load, and whether it recurs.",
+    "GPU memory headroom for two concurrent 14B batches at 27 layers; needs a GPU.",
+    "The test-like structure with unequal per-model rates (sigma 1.2) did not finish within its time limit, so the Gaussian-head result covers equal rates only.",
+    "Internals of the GSQ modules, and of the GLM, Kimi, class-tagged GPT and ATLAS stages beyond their timing and queue limits.",
+    "An empty or one-token passage would give a NaN L24 feature (cell 23:266-273). I did not test it; the shortest train passage has 44 tokens, so it is unlikely."
+   ]
+  },
+  {
+   "dim": "late-code",
+   "checked_ok": [
+    "Builder diff: compared with the source notebook, V27b adds only the credits, the deadline module, the clock cell, the ledger cells and the listed edits in cells 40, 47, 51 and 57. No scoring constant changed (work/late/diffnb.py).",
+    "Deadline clock: NTL_STAGE_END is measured from the first code cell with the right sign, and all stages read the same value through the environment.",
+    "Process kills: v1_stage, stream_author, run_pipeline and ntl-segrun use plain subprocess calls, so they stay in the killed process group. After a deadline kill every later popen is refused, so leftover GPU memory cannot hurt a later stage.",
+    "Exceptions: Kimi, GPT and ATLAS catch their own errors and replace submission.parquet by one rename after re-reading it. Cell 43 (sibling and typography) and the asserts in cell 39 have no guard, but I found no hidden-run input that would trigger them.",
+    "GLM alignment: token ids, offsets and row ids are checked between INT4 and Flash. The live head is PB-115, refitted in the notebook with columns selected by name on both sides. ll_model.json supplies only W, entropy_ref, the class set and a length check, so its feature order does not matter.",
+    "GLM practice numbers: 1335 rows (33.4%), 182,502 text tokens including 161 Kimi reference rows; 141 answers changed (3.5% of all) against the 25% abort limit. With at most about a third of rows read, the abort is out of reach.",
+    "Other abort margins in practice: Kimi 26 of 252 read (10.3%, limit 25%); GPT reader 32 of 883 (3.6%, limit 25%); ATLAS 21 of 354 (5.9%, limit 25%); final sibling review 1 row (limit 40). With four stand-in GPT readers on our out-of-fold blend the GPT change share was 1.4% to 9.4%, still below 25%.",
+    "Stale posteriors: Kimi and ATLAS use the GLM posterior plus the sibling residual and odds. The GPT reader uses the raw GLM posterior and ignores the residual, but this undid 0 sibling changes in practice and at most 5 of 2,699 rows on the stand-in blend. No later stage altered a Kimi change in practice.",
+    "Cell 43 discards GLM-stage changes between two non-GLM classes (16 of 26 in practice went back to the base label). On the stand-in blend this is neutral: keeping them changes balanced accuracy by -0.0022 [-0.0052, 0.0007] (plain) and +0.0011 [-0.0022, 0.0045] (grouped).",
+    "Typography rules on train.csv: 1 contradiction with the true label in 2,699 passages (a gemini-3.7-flash text with an em-dash); 0 for the spaced-dash and curly-quote rules. The rules may have been chosen on train.csv, and 0 of 150 per class still allows about 2% in a class. On the stand-in blend they fire once in 2,699 and are wrong that once; in practice they changed 2 rows. In a second corpus from another collection (mb2k) 14.8% of gemini-3.7-flash texts have an em-dash, so the Gemini rule would be unsafe if the test source differed."
+   ],
+   "not_covered": [
+    "Whether any stage was cut in the hidden rerun: no log exists, so the first finding is an inference from timings.",
+    "The accuracy value of Kimi, the GPT reader and ATLAS: no honest out-of-fold predictions for these stages are on disk.",
+    "The stand-in measurements use our V24 blend, IQ3 GLM features and a sklearn booster instead of LightGBM, not the V27b stack itself.",
+    "The numerical correctness of the GLM and Kimi layer code (cells 33 and 45) beyond reading the run loops, and the Flash runner beyond its process handling.",
+    "Whether SIGKILL can stall on a worker blocked in a disk read: _kill waits without a timeout, and I could not test this on Windows.",
+    "Kaggle's start-up overhead before the first cell, which decides how much of the 30 min reserve is really free.",
+    "The cause of the Kimi compile AssertionError: the log prints only the exception type."
+   ]
+  },
+  {
+   "dim": "weakness",
+   "checked_ok": [
+    "Sinkhorn 0.30 with 0.35 train prior: on balanced OOF every alternative mix or prior is within about +/-0.003 of it. Under unequal class draws, full Sinkhorn (1.0) loses 0.012-0.026 and a train-prior-only target (rho 1) loses 0.005-0.012, so the chosen setting is safe. Checked on proxy C, pre-GLM.",
+    "Group structure, native Q8 only: centring in TF-IDF or true-prompt groups adds 0.008-0.017 on full OOF (CI above 0). Under 100 test-like draws it adds about 0.002-0.005 (merge2 structures), so no sign of harm. The L24 twin and Gaussian group heads could not be tested.",
+    "Calibration: proxy ECE 0.044-0.056 before GLM and 0.054-0.065 after (mean confidence 0.78 vs accuracy 0.72), mild overconfidence. It depends on the unknown blend temperature (ECE 0.019 to 0.075 at x0.8 to x1.25). Confidence above 0.99 is about 0.99 accurate.",
+    "Gates send the late stages to error-rich rows: GLM queue error rate is about twice the rate outside it, and Kimi rows have 0.55-0.60 precision against a base error rate near 0.27-0.33.",
+    "GLM queue ordered by GLM mass: a same-size smallest-margin queue holds more errors (0.60 vs 0.50 recall) but scores 0.011-0.017 lower (CI below 0) with the proxy head. This was one exploratory comparison and does not transfer automatically to the INT4 512-token head.",
+    "GLM_ALPHA 0.55: on the proxy it beats 0.2 by 0.004 [0.001, 0.008] and 0.0 by 0.007 [0.002, 0.013].",
+    "The sibling cell reverts most non-GLM to non-GLM changes made by the GLM stage (about 20 of about 28), but the reverted rows were right no more often after the stage than before (6-10 vs 10-13 rows). Its net BA effect is between -0.000 and +0.004.",
+    "Typography hard rules touch 1 train row in the proxy.",
+    "Native Q8 at share 0.40 is the most valuable single proxy member (removing it costs 0.017 [0.009, 0.026]).",
+    "Honest L24 OOF folds were recovered per prompt and reproduce the solo scores 0.635/0.615/0.597 in reports/honest_readers_v18.json. The tier2 SVC and DeBERTa files are external-only predictions (solo 0.495/0.494), so train rows were not fitted on; external prompt overlap is not ruled out."
+   ],
+   "not_covered": [
+    "r27, n14b_clean, q25_14, the real DeBERTa-v3-large and the prefit svc4/tfidf/distort cores: no OOF held locally. Proxy levels (0.663-0.679 base, 0.707-0.734 after GLM) are not estimates of V27b's score.",
+    "Prompt-group twin heads and the Gaussian prompt-DP heads: the OOF dumps hold plain-head log-probabilities only. The Gaussian head is fitted at run time on train features from the last (full) adapter, which may be in-sample; not measured.",
+    "Kimi probe, class-tagged GPT LM and ATLAS votes: reach was computed, effects were not.",
+    "Qwen3-Embedding test groups: TF-IDF and true-prompt groups were used instead.",
+    "The V27b GLM head itself (INT4 512-token features, LightGBM part); LightGBM is not installed locally.",
+    "Proxy vs V25 totals: proxy C trails V25 by 0.017 [0.005, 0.030] plain and 0.023 [0.012, 0.035] TF-IDF after stages. This reflects missing members, not evidence that V27b is worse than V25 (public 0.749 vs 0.712).",
+    "Proxy scripts: C:/Users/Work/AppData/Local/Temp/claude/s/185582162573/scratchpad/work/predictive/ (proxy.py, stage.py, run1.py to run5.py)."
+   ]
+  }
+ ],
+ "missing": [],
+ "verification": {
+  "verdicts": [
+   {
+    "id": "base-code-1",
+    "verdict": "partly",
+    "how_checked": "Rebuilt the practice set with the cell 06 code: 146.80 tokens a row for train.csv against 137.66 for practice, ratio 1.066. Practice log: 252 Kimi rows, 27,440 positions, against KIMI_POSITIONS=104,000 (cell 35). I ran kimi_plan.candidates() on proxy blend C with real Qwen3 token lengths and got 105,924 positions per 4,000 rows at entropy 0.717. With the blend sharpened 1.25x, 1.6x and 2.2x it is still 92,828, 77,919 and 62,625. Replaying the ledger, Kimi is lost at a uniform slowdown of 1.169x with the practice queue, or 1.108x with +1,240 s of Kimi time. The +1,240 s is a linear extrapolation of the 445 s that is neither dequantising nor waiting. Dequantising (2,974 s) does not grow with the queue, but GPU work may hide in that timer. No 104,000-position timing exists.",
+    "corrected_claim": "Practice understates hidden time in two measured ways: its passages are 6.6% shorter in tokens (about 5% more r27 scoring time), and its Kimi queue is 27,440 positions where honest posteriors give about 93,000 to 108,000. At practice speed a full run would then take about 7.8 h instead of 7.48 h (extrapolated, not timed). Kimi reaches the deadline at a slowdown of about 1.11x instead of 1.17x. V27's timeout does not identify the cause. The risk is losing late stages, not losing the score.",
+    "severity": "medium"
+   },
+   {
+    "id": "base-code-2",
+    "verdict": "partly",
+    "how_checked": "Read cell 25: T0 (line 184) is reset by the execve; lines 218-225 sort longest first and break at the cap; line 249 sets zero logits. Cell 23:528 turns those into a constant. Log: ready 06:26:18, end 07:16:50, elapsed 3,767 s of 4,140 s, first tensor 542 s. Rerunning r27sim2.py gave the same fit (12 s maximum error), 3,191 s for train-like lengths, a margin of 214 s (5.5%), and 332 / 688 / 1,240 / 1,812 uniform rows at 1.10 / 1.15 / 1.25 / 1.40x. I counted 17 active terms. Rerunning drop.py: with stand-in readers at weight 2.2, leaving out the shortest 31% changed balanced accuracy by 0.0000 [-0.0041, 0.0041] and -0.0011 [-0.0048, 0.0030].",
+    "corrected_claim": "The r27 cap has a 9% margin at practice lengths and about 5.5% at train-like lengths. Past it, the shortest rows get a constant instead of a vote, with only a log line. An 11% speed difference between two practice runs has been seen, so this can happen. The accuracy cost is not measured for r27. In the stand-in test it is indistinguishable from zero, but neither stand-in improved that blend, so the test says little about r27. The 0.001-0.0025 estimate is a guess, not a measurement. Whether it happened in the hidden rerun is unknown.",
+    "severity": "medium"
+   },
+   {
+    "id": "base-code-3",
+    "verdict": "confirmed",
+    "how_checked": "Cell 26:121 sets NTL_PIPE_WORKERS=\"1\" and pipe.py:52 takes the minimum. The log shows '1 worker(s)' on every 14B pass. Pass times: 611+5x609+431+615+614+609 = 5,925 s. Benchmark JSON: 0.1444 against 0.0892 s per passage, speedup 1.618, max_abs_diff 0.0 on 2 adapters. 5,925 x (1-1/1.618) = 2,263 s. Native Q8 folds sum to 3,743 s. All four public source notebooks also set 1.",
+    "corrected_claim": "The split 14B readers run one batch at a time over two GPUs. The two-worker path already exists, checks itself and falls back to one worker. At our benchmark's 1.62x it would save about 38 min. The benchmark used 24 layers and batch 16; V27b uses 27 layers and batch 8, so speed and memory still need a short GPU check. The further 43 min for native Q8 and r27 is extrapolated and needs new code. This buys time, not accuracy.",
+    "severity": "medium"
+   },
+   {
+    "id": "base-code-4",
+    "verdict": "confirmed",
+    "how_checked": "Wrote my own replay (work/verify/t.py). At 1.10x the base ends at 5.35 h and everything ends at 8.22 h. At 1.25x: base 5.92 h, GLM 7.64 h, Kimi would end at 9.01 h and is killed. At 1.40x: base 6.49 h, GLM 8.42 h. The base alone passes 9 h at 2.06x. No code in cells 23, 24 or 26 reads NTL_STAGE_END, and the r27, native and grouping subprocess.run calls have no timeout.",
+    "corrected_claim": "The base ensemble has no link to the global clock. A uniform slowdown costs the late stages first, and the base alone threatens the score only near 2x practice time. A hung base worker would also run to the 9 h limit, because its subprocess calls have no timeout; no hang has been observed. The figures assume a uniform slowdown and practice-size queues.",
+    "severity": "medium"
+   },
+   {
+    "id": "base-code-5",
+    "verdict": "confirmed",
+    "how_checked": "Read cell 23: line 599 writes the base blend and its logits; lines 722-726 remove a.out and re-raise. Cell 26:122-123 then raises RuntimeError. By contrast, lines 532-541 only log a failed reader. native_q8.py saves after each fold (327), and 667 accepts a partial file. I did not run a stub.",
+    "corrected_claim": "If the native Q8 worker fails before saving its first fold, the code deletes a valid submission and stops the notebook, so there is no score. V27b was scored on the same test rows, so data-dependent triggers (IDs, shapes, non-finite values, low agreement) are effectively excluded for unchanged code. The remaining triggers are machine faults such as out-of-memory or a failed read, or a later code change. Probability not measured. The fix must also stop the re-raise, not just keep the file.",
+    "severity": "medium"
+   },
+   {
+    "id": "base-code-6",
+    "verdict": "partly",
+    "how_checked": "Log: fold passes take 611+4x609 = 3,047 s (q14v5), about 875 s (q8v5) and about 940 s (ll8v5), 4,860 s in all. Benchmark JSON, naive_soup_6adapters against ens6: same_top 0.9826, KL 0.00088, speedup 6.1. Full adapter alone: 0.9062. Only 288 passages of our own 14B were tested.",
+    "corrected_claim": "The five fold passes of the three L24 readers cost about 81 min. On our own 14B, one averaged adapter kept 98.3% of the ensemble's top answers. Whether that holds for these three readers, whose adapters, 27-layer q14v5 and centred and Gaussian heads differ, is untested, so this is a promising speed-up to check, not a proven one. It overlaps with the pipelining saving.",
+    "severity": "medium"
+   },
+   {
+    "id": "base-code-7",
+    "verdict": "partly",
+    "how_checked": "Reran gexp2.py on the test-like structure with 12 draws: the V27b setting (T=3, in-sample fit) gave +0.0000 (SE 0.0017), and the q14 head alone 0.625 against 0.636 for the plain reader. The finder's 25 draws gave +0.0032 (SE 0.0016); his full-group output is +0.0296. Reran twin.py: +0.0230 at 18 from one prompt, +0.0068 (SE 0.0020) at 2 from one prompt, -0.0013 (SE 0.0032) at 2 from two prompts, +0.0113 at 18 from two prompts.",
+    "corrected_claim": "In a proxy built on log-probabilities, the Gaussian heads add about 0.03 on full train groups and between 0 and 0.003 on test-like draws, which is not clearly above zero. The twin gain shrinks from +0.023 to about zero as groups get small and mixed. No loss was found. The real hidden-state heads were not tested, and nobody has shown that size-dependent weights would gain anything.",
+    "severity": "low"
+   },
+   {
+    "id": "late-code-1",
+    "verdict": "partly",
+    "how_checked": "Recomputed from stage_times.json: GPT + ATLAS take 517 s, so Kimi is cut whenever the uncut run would need more than about 31,117 s (8.64 h) from the first cell. Snapshot changes confirmed: 26, 32 and 20. Evidence against 'probably': reference ws13 lists the same scoring code without an overall deadline (kozykappa, ozertuu) as scored at 0.754, so it has finished inside 9 h. aikhmelnytskyy's practice run was 11% faster than ours at every stage boundary, so machine speed varies between runs.",
+    "corrected_claim": "If V27b's hidden run was as slow as V27's, Kimi was cut at 8.5 h and the GPT and ATLAS stages never started, while GLM still finished. That is plausible but not shown to be probable: V27 and V27b were separate runs, and machine speed varies. Treat it as unknown whether 0.749 includes these three stages.",
+    "severity": "medium"
+   },
+   {
+    "id": "late-code-2",
+    "verdict": "confirmed",
+    "how_checked": "Cell 05:29 and 52 default to minimum_s=60, and a grep shows no caller passing it. V1_COST is only forwarded (cell 40:57-58) and parsed (cell 37:208-211); nothing reads the values. kimi_worker.py:227 saves only after compute() returns. Recomputed the cost model: Flash 2,999 s against 3,142 s actual, GLM-5.3 5,251 s against 1,763 s actual. The latest base ends of 7.12, 6.03, 5.90 and 5.88 h reproduce.",
+    "corrected_claim": "Any late stage starts with as little as 60 s left. The all-or-nothing Kimi pass (66 min, probably longer with a real queue) can therefore use up the 8.6 min that the GPT and ATLAS stages need, and then return nothing. This happens at a slowdown of about 1.11x to 1.17x. In practice the three stages changed 78 answers in total (2% of rows), so the net effect on balanced accuracy is probably well under 0.01, and it is not measured.",
+    "severity": "medium"
+   },
+   {
+    "id": "late-code-3",
+    "verdict": "confirmed",
+    "how_checked": "Reran proxy.py in a copy: 845 and 817 rows, 108,292 and 105,598 positions; ATLAS 805 and 775 rows. That script estimates tokens from characters, so I repeated the count on a different proxy blend with real Qwen3 token lengths: 815 rows and 105,924 positions, and still 92,828 when the blend is sharpened 1.25x. 445 s x (104,000/27,440 - 1) = 1,242 s.",
+    "corrected_claim": "The practice queue for Kimi (252 rows, 27,440 positions) is about a quarter of what honest posteriors produce, which is at or near the 104,000 cap. The extra time of about 20 min is a linear extrapolation, not a timing. This is the main part of base-code-1.",
+    "severity": "medium"
+   },
+   {
+    "id": "late-code-4",
+    "verdict": "confirmed",
+    "how_checked": "Log: 'Kimi uses plain PyTorch unpacking AssertionError' at 6.255 h; layer 90 shows deq 2,974 s of 3,818 s (78%) and wait 399 s; layer 70 is reached at 2,873 s and the stage takes 3,934 s. Cell 45 times 'deq' around mk(), which includes the CPU-to-GPU copy. PROBE_LAYER=69 and layers=None if final are in cells 35 and 46. My snapshot count: 26 changes, 12 involving kimi-k3.",
+    "corrected_claim": "The compiled unpacker fails on first use, so 78% of layer time goes to unpacking (the timer also covers the copy and may absorb queued GPU work). Layers 70-92 serve only the likelihood contrast, so probe-only mode would save about 1,000 s and affect at most the 12 of 26 changes that involve kimi-k3. How much a working compiled unpacker would save is not measured.",
+    "severity": "medium"
+   },
+   {
+    "id": "late-code-5",
+    "verdict": "confirmed",
+    "how_checked": "Cell 36:283-306 keeps int4.npz in a TemporaryDirectory and uses it only after Flash passes; cell 40:77-79 falls back to the base predictions. Log: int4 1,763 s, flash 3,143 s, fit 51 s. Report: 0% cover -0.0441 [-0.0526, -0.0355]. Rerun stand-in: 0.6831 to 0.7313. The GLM stage reaches the deadline at a slowdown of 1.36x.",
+    "corrected_claim": "A cut during the Flash pass throws away the finished INT4 pass. It needs a slowdown of about 1.36x or a base that ends after 7.12 h, so it is unlikely. On our own stack, losing GLM costs about 0.044 balanced accuracy; the cost for V27b itself is not measured.",
+    "severity": "medium"
+   },
+   {
+    "id": "late-code-6",
+    "verdict": "confirmed",
+    "how_checked": "Cell 51: _clm_warm at line 102 comes before ntl_deadline.popen at line 113. clm/report.json gives warm_bytes 8,044,982,000 and warm_s 202.0. Nothing earlier in _clm_member checks the time left.",
+    "corrected_claim": "After the deadline, the GPT-reader cell still reads 8 GB (202 s in practice) before it is refused. That uses about 3.4 of the 30 reserve minutes and affects no rows.",
+    "severity": "low"
+   },
+   {
+    "id": "late-code-7",
+    "verdict": "confirmed",
+    "how_checked": "Read deadline_test.py: it runs only true, false and bash/sleep workers and never touches cells 40, 47, 51 or 57 or submission.parquet. The practice log says 'late stages must end 11.00 h from now' and the run ended at 7.48 h, 3.5 h early. By reading, each stage catches TimeoutError and replaces the file only by a rename after checks.",
+    "corrected_claim": "No test or logged run has exercised a real stage being cut and then checked the submission file. The code reads as safe, so this is a gap in testing for the next version, not a known fault.",
+    "severity": "low"
+   },
+   {
+    "id": "weakness-1",
+    "verdict": "confirmed",
+    "how_checked": "Reran run2, run3 and run5 in a copy: 171 of 742 final errors are within Gemini (V25: 163); 54 + 32 = 86 are 3.7/3.8 Flash swaps on 300 rows; recall 0.433 and 0.693; two-class accuracy 0.54 to 0.633 for the 7 members; GLM stage net 0 on Gemini rows; 59 of the 147 unreachable errors are Gemini.",
+    "corrected_claim": "In a proxy that lacks r27, n14b_clean and q25_14, within-Gemini errors are the largest cluster (23% of errors), half of them 3.7/3.8 Flash swaps that no available member separates well. This is the same weakness as in V25. Whether r27 already reduces it in V27b is unknown, so score r27 on this pair before building anything. The 0.063 figure is the ceiling for removing every such error, not an achievable gain.",
+    "severity": "medium"
+   },
+   {
+    "id": "weakness-2",
+    "verdict": "confirmed",
+    "how_checked": "Reran run3.py: 330 of 742 errors fixable by a late stage, 147 (19.8%) also outside the GLM queue. The finder limited Kimi to 170 rows, the practice size, although the real limit is token positions. With the 104,000-position cap (540 rows here) I get 344 fixable (46.4%) and 136 unreachable (18.3%), still led by Gemini with 59.",
+    "corrected_claim": "In the proxy, about 54-56% of final errors cannot be fixed by any stage after GLM, and 18-20% are also outside the GLM queue. These are gate limits, not measured recoveries, and they come from a proxy blend, not from V27b's logits.",
+    "severity": "medium"
+   },
+   {
+    "id": "weakness-3",
+    "verdict": "partly",
+    "how_checked": "Reran run2 and run3: +0.0441, +0.0452 and +0.0456 [0.0370, 0.0537]; 162 fixed, 39 broken; GLM rows +131, Claude -11. Practice report 'changed' is 0.03525 against 10.5% in the proxy. That practice share comes from readers trained on the same rows, so it does not show that V27b's base depends less on GLM on unseen text.",
+    "corrected_claim": "The GLM stage is worth about 0.045 balanced accuracy in the proxy and 0.044 on our V25 stack, so it should be protected first. How much V27b's own base depends on it is unknown: the lower practice change rate reflects memorised rows and is not evidence of a smaller effect. Losing the stage needs a slowdown of about 1.36x.",
+    "severity": "medium"
+   },
+   {
+    "id": "weakness-4",
+    "verdict": "partly",
+    "how_checked": "Reran run4.py: leave-one-out after all stages gives q14v5 -0.0022 [-0.0107, 0.0063], q8v5 +0.0026 [-0.0026, 0.0078], ll8v5 +0.0022 [-0.0019, 0.0067], native Q8 -0.0170 [-0.0256, -0.0093]. Error correlations are 0.58-0.61. I added the joint drop of q8v5 and ll8v5: +0.0026 [-0.0041, 0.0093]. Times are 1,266 s and 1,232 s. The twin heads of both and the q8v5 Gaussian head are not in the proxy.",
+    "corrected_claim": "For plain heads only, dropping q8v5, ll8v5 or both makes no measurable difference in the proxy, and together they cost about 0.7 h. Their twin and Gaussian heads are untested, so redundancy is shown for the plain part only. Faster inference (base-code-3 and base-code-6) is a safer way to get the time than removing them.",
+    "severity": "medium"
+   },
+   {
+    "id": "weakness-5",
+    "verdict": "confirmed",
+    "how_checked": "Reran run2.py and run5.py: Fable recall 0.443 (V25 0.47), kimi-k3 0.58 (0.613), gpt-5.6-sol 0.60 (0.627). Error by length 0.440 / 0.316 / 0.225 / 0.154. 45 Fable answers end as GLM; 595 errors are shared with V25. After the GLM stage the proxy predicts 363 GLM rows for 300 true ones and Fable falls from 148 to 113 predictions. Correcting that does not help: a cross-validated GLM bias gives -0.0026 [-0.0056, 0.0004] and re-running Sinkhorn gives -0.0007 [-0.0026, 0.0011].",
+    "corrected_claim": "In the proxy, Claude Fable 5, kimi-k3, gpt-5.6-sol and passages under 100 words are about as weak as in V25, and the GLM stage pulls some Fable rows to GLM. Rebalancing the GLM share does not recover balanced accuracy. V27b's own levels are not measured.",
+    "severity": "medium"
+   },
+   {
+    "id": "weakness-6",
+    "verdict": "partly",
+    "how_checked": "Recomputed weights: 8.1 of 17.165 = 47% counts plain plus twin weight, but the out-of-fold dumps hold plain heads only. Honest plain coverage is 6.0 of 17.165 = 35%, before counting svc4 at weight 12.0, which has none (cell 13 core_votes). Reference ws13 confirms the public-board steps and that r27 at 2.0 / 2.2 / 3.0 scored 0.752 / 0.754 / 0.752.",
+    "corrected_claim": "Honest out-of-fold predictions cover about 35% of the reader weight (plain q14v5, q8v5 and ll8v5) plus native Q8. r27, n14b_clean, q25_14, svc4, the twin and Gaussian heads, and the Kimi, GPT and ATLAS votes cannot be validated here. The last public steps (0.752 to 0.754) are far below one standard error. The 0.06-0.07 'outside the proxy' figure rests on a rough public-to-OOF fit and is only indicative.",
+    "severity": "medium"
+   }
+  ],
+  "missed": [
+   "Fixed training features are recomputed in every run (cell 23 infer.py:366-367, called with train_texts at 413-415). The Gaussian heads need train.csv features from the last q14v5 and q8v5 adapters, which never change. Log: q14v5 '338 batches ... 431s'. The last q8v5 adapter takes 297 s against 171-180 s for the others, so about 120 s extra. Together that is about 550 s (9 min), slightly more than the GPT and ATLAS stages need (517 s). Fix: compute the features or the fitted head parameters once offline and attach them as a dataset. No accuracy change is expected; compare head outputs on a few hundred rows, since the features must match the notebook's fp16 numerics. Occurs in every hidden rerun.",
+   "The GLM queue is longer than its measured value supports (cell 36 TOKEN_LIMIT=184,000; cell 40 --max-cover 0.40; 33.4% of rows in practice). Our V25 sweep (reports/v27_ws07_glm_cover_eval.json) gives 25% against 30% cover: -0.0011 [-0.0033, 0.0004] grouped and -0.0007 [-0.0022, 0.0007] plain. In the V27b proxy I get 25% against 33.4%: +0.0004 [-0.0015, 0.0022], and 20%: -0.0015 [-0.0048, 0.0019]. At the Flash rate of 0.0117 s per token row, going from 1,335 to 1,000 texts saves roughly 590 s, plus some INT4 time (estimate, not timed). Caveat: both tests use 160-token IQ3 features, not V27b's INT4 512-token head. Coverage should be cut only if the time is needed.",
+   "The late stages run in a poor order for a run that may be cut. The class-tagged GPT reader does not need Kimi: cell 51 reads only submission.parquet, the post-GLM logits and its own model, and in practice 0 of its 32 changes involved kimi-k3. It takes 450 s and changed 32 answers; Kimi takes 3,934 s and changed 26. Running the GPT reader before Kimi would protect it at no extra time and without any admission rule. ATLAS does use Kimi's result (PAIR_HINT and keep_kimi, cell 57:128-141), so it still needs reserved time after Kimi or a Kimi-free path. Rows that the GPT reader changes would leave Kimi's queue, because kimi_plan.candidates requires current == top class. The accuracy effect is not measured.",
+   "Two practice runs of essentially the same pipeline already differ by about 11%. aikhmelnytskyy's stage ends quoted in reference ws13 (4.39, 5.61, 6.65, 6.72, 6.74 h) against ours (4.86, 6.24, 7.33, 7.46, 7.48 h) give ratios of 1.108, 1.112, 1.103, 1.110 and 1.109. That spread is about the size of the slowdown that loses Kimi with a full queue (about 1.11x) and larger than r27's 5.5% margin at train-like lengths. So the timing risks can come from ordinary machine variation, without an unusually slow node."
+  ],
+  "ranking": [
+   "late-code-2",
+   "base-code-3",
+   "base-code-1 = late-code-3",
+   "base-code-2",
+   "base-code-5",
+   "base-code-4 = late-code-1",
+   "weakness-1",
+   "late-code-4",
+   "base-code-6",
+   "weakness-3 = late-code-5",
+   "weakness-6",
+   "weakness-4",
+   "weakness-2",
+   "weakness-5",
+   "late-code-7",
+   "late-code-6",
+   "base-code-7"
+  ]
+ }
+}

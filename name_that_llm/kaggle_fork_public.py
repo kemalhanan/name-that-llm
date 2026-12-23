@@ -1,4 +1,4 @@
-"""Build V27 and V27b: the public 0.754 Name That LLM pipeline, forked as a private kernel.
+"""Build V27, V27b and V27c: the public 0.754 Name That LLM pipeline, forked as a private kernel.
 
 The four public notebooks that claim 0.752-0.754 run one shared pipeline: lightningv08's V65 base
 (Apache-2.0) plus paysis's public Qwen3.8-27B NF4 reader. kozykappa's version sets the 27B weight to
@@ -25,12 +25,32 @@ test made from train.csv (aikhmelnytskyy's practice builder) with an 11.5 h budg
 runs to the end and its time is recorded. Its predictions come from readers trained on these
 passages, so only its times mean anything. It refuses to run as a competition rerun.
 
+``--variant v27c`` is V27b with four reliability changes from
+references/2026-12-22-v27b-diagnosis.md. The readers, weights and decision rules are the same:
+
+- The class-tagged GPT reader runs before Kimi. It needs about 7.5 min and Kimi over an hour, so in
+  V27b a slow run spent the GPT reader's time on a Kimi pass that was then thrown away. This order
+  can change a few answers, because each of the two stages picks its passages from the current ones.
+- Each stage has a real minimum time, and Kimi must stop 7 min early to leave ATLAS its time. ATLAS
+  uses the GPT reader's 8 GB base model, which Kimi's reads can push out of the page cache, so the
+  7 min cover reading it again (202 s in practice) plus ATLAS itself (66 s).
+- The GPT reader checks the clock before and while it reads those 8 GB.
+- If CHEN Han's native Q8 worker fails, the notebook keeps the base blend it has already written.
+  V27b deleted that file and stopped, which would have meant no score.
+
+``fork_stage_test.py`` runs V27c's late-stage cells on the CPU with stub workers and cuts each stage.
+
 The source notebook's sha256 is checked so that a changed upstream copy is not pushed by mistake.
 
     uv run python -m name_that_llm.kaggle_fork_public --variant v27b
     uv run python -m name_that_llm.kaggle_fork_public --variant v27b --practice
+    uv run python -m name_that_llm.kaggle_fork_public --variant v27c
+    uv run python -m name_that_llm.kaggle_fork_public --variant v27c --practice
+    uv run python -m name_that_llm.fork_stage_test
     uvx --with six kaggle kernels push -p data/interim/kaggle_push_v27b_fork_lv65_q27b22_deadline
     uvx --with six kaggle kernels push -p data/interim/kaggle_push_v27b_practice_timing
+    uvx --with six kaggle kernels push -p data/interim/kaggle_push_v27c_fork_lv65_q27b22_stagebudget
+    uvx --with six kaggle kernels push -p data/interim/kaggle_push_v27c_practice_timing
 """
 
 import hashlib
@@ -72,6 +92,18 @@ TARGETS = {
         "ntl-v27b-practice-timing",
         "ntl v27b practice timing",
     ),
+    "v27c": (
+        "kaggle_submission_v27c_fork_lv65_q27b22_stagebudget.ipynb",
+        "kaggle_push_v27c_fork_lv65_q27b22_stagebudget",
+        "ntl-v27c-fork-lv65-q27b22-stagebudget",
+        "ntl v27c fork lv65 q27b22 stagebudget",
+    ),
+    "v27c_practice": (
+        "kaggle_practice_v27c_timing.ipynb",
+        "kaggle_push_v27c_practice_timing",
+        "ntl-v27c-practice-timing",
+        "ntl v27c practice timing",
+    ),
 }
 
 CREDITS = """# V27 B0: fork of the public 0.754 pipeline (unchanged code)
@@ -105,6 +137,17 @@ limit in its hidden rerun. V27b adds:
   builder follow aikhmelnytskyy's
   [0.754 beauty r27w22 tiebreak](https://www.kaggle.com/code/aikhmelnytskyy/0-754-beauty-r27w22-tiebreak-lora24-cl5-nohouse).
 - A stage ledger that writes `stage_times.json`.
+"""
+
+V27C_CREDITS = """
+## V27c changes (ours)
+
+V27c is V27b with the same readers, weights and decision rules, and these reliability changes:
+
+- The class-tagged GPT reader runs before Kimi, so a cut Kimi pass no longer costs it its time.
+- `ntl_deadline.py` holds a minimum time for each stage, and Kimi leaves 7 minutes for ATLAS.
+- The GPT reader checks the clock before and while it reads its 8 GB base model.
+- If the native Q8 worker fails, the base blend already on disk is kept instead of deleted.
 """
 
 DEADLINE_MODULE = r'''%%writefile ntl_deadline.py
@@ -329,6 +372,118 @@ V27B_EDITS = [
     ),
 ]
 
+# V27c, applied after V27B_EDITS and the inserted cells; same (anchor, old, new) form
+V27C_EDITS = [
+    (
+        "%%writefile ntl_deadline.py",
+        '''def left():
+    """Seconds before the stage deadline."""
+    return float(os.environ["NTL_STAGE_END"]) - time.time()
+''',
+        '''# V27c: seconds a stage must have before it starts, and seconds it must leave for the stages after
+# it. From two practice runs on 4,000 passages: GLM 4,392 and 4,961 s, GPT reader 450 s (202 s of it
+# reading its base model), Kimi 3,744 and 3,934 s with a short queue, ATLAS 66 s with that model still
+# in the page cache. GLM reserves nothing: it is worth far more than the stages after it.
+MINIMUM_S = {"glm": 4400, "clm": 400, "clm_workers": 200, "kimi": 3500}
+RESERVE_S = {"clm": 120, "clm_workers": 120, "kimi": 420}
+
+
+def left(stage=None):
+    """Seconds before the deadline, less what this stage must leave for later ones."""
+    return float(os.environ["NTL_STAGE_END"]) - time.time() - RESERVE_S.get(stage, 0)
+
+
+def check(stage, minimum_s=60):
+    """Refuse a stage that has less than its minimum time."""
+    need, have = MINIMUM_S.get(stage, minimum_s), left(stage)
+    if have < need:
+        raise TimeoutError(f"{stage or 'stage'} needs {need} s before the deadline, has {have:.0f}")
+''',
+    ),
+    (
+        "%%writefile ntl_deadline.py",
+        '''    proc.wait()
+
+
+def popen(cmd, minimum_s=60, **kw):
+    """Start a worker in its own process group, or refuse when the deadline is too close."""
+    if left() < minimum_s:
+        raise TimeoutError("not enough time left before the stage deadline")
+''',
+        '''    proc.wait()
+
+
+def popen(cmd, minimum_s=60, stage=None, **kw):
+    """Start a worker in its own process group, or refuse when the deadline is too close."""
+    check(stage, minimum_s)
+''',
+    ),
+    ("%%writefile ntl_deadline.py", "def wait(proc):\n", "def wait(proc, stage=None):\n"),
+    ("%%writefile ntl_deadline.py", "max(1.0, left())", "max(1.0, left(stage))"),
+    (
+        "%%writefile ntl_deadline.py",
+        "def run(cmd, check=True, minimum_s=60, **kw):\n",
+        "def run(cmd, check=True, minimum_s=60, stage=None, **kw):\n",
+    ),
+    (
+        "%%writefile ntl_deadline.py",
+        "wait(popen(cmd, minimum_s, **kw))",
+        "wait(popen(cmd, minimum_s, stage, **kw), stage)",
+    ),
+    (
+        "ntl_deadline.run(_cmd, env=V1_ENV, check=True)",
+        "ntl_deadline.run(_cmd, env=V1_ENV, check=True)  # V27b: stage deadline",
+        'ntl_deadline.run(_cmd, env=V1_ENV, check=True, stage="glm")  # V27b, V27c',
+    ),
+    (
+        "%%writefile kimi_apply.py",
+        "                check=True,\n",
+        '                check=True,\n                stage="kimi",  # V27c: leave ATLAS its time\n',
+    ),
+    (
+        "def _clm_member(",
+        '            _clm_rep["warm_bytes"]',
+        (
+            '            ntl_deadline.check("clm")  # V27c: before reading 8 GB\n'
+            '            _clm_rep["warm_bytes"]'
+        ),
+    ),
+    (
+        "def _clm_member(",
+        "                    n += len(b)\n",
+        (
+            "                    n += len(b)\n"
+            '                    ntl_deadline.check("clm_workers")  # V27c: slow disk\n'
+        ),
+    ),
+    (
+        "def _clm_member(",
+        "                            env=_clm_env(_k),\n",
+        (
+            "                            env=_clm_env(_k),\n"
+            '                            stage="clm_workers",  # V27c\n'
+        ),
+    ),
+    (
+        "def _clm_member(",
+        "ntl_deadline.wait(_p)  # V27b",
+        'ntl_deadline.wait(_p, "clm_workers")  # V27b, V27c',
+    ),
+    (
+        "%%writefile infer.py",
+        """        log("NATIVE SKIPPED:", repr(_e))  # no silent blend-only fallback: remove the submission
+        if os.path.exists(a.out):
+            os.remove(a.out)  # so the notebook's submission check fails visibly
+        raise
+""",
+        """        # V27c: a score without this member beats no score. Write the base blend and its logits
+        # again, so the two files agree wherever the native stage stopped.
+        log("NATIVE SKIPPED, KEEPING THE BASE BLEND:", repr(_e))
+        write(P, "base blend without native q8")
+""",
+    ),
+]
+
 # a ledger mark goes after the cell whose source contains the anchor
 LEDGER_MARKS = [
     ('print("Base assignments checked"', "base"),
@@ -351,15 +506,19 @@ def find_cell(cells, anchor: str) -> int:
     return hits[0]
 
 
-def add_deadline(nb, practice: bool) -> None:
-    """V27b: move the late stages onto ntl_deadline and insert the clock and ledger cells."""
-    cells = nb.cells
-    marks = [(find_cell(cells, anchor), name) for anchor, name in LEDGER_MARKS]
-    for anchor, old, new in V27B_EDITS:
+def apply_edits(cells, edits) -> None:
+    for anchor, old, new in edits:
         cell = cells[find_cell(cells, anchor)]
         if cell.source.count(old) != 1:
             raise ValueError(f"edit {old!r} occurs {cell.source.count(old)} times")
         cell.source = cell.source.replace(old, new)
+
+
+def add_deadline(nb, practice: bool) -> None:
+    """V27b: move the late stages onto ntl_deadline and insert the clock and ledger cells."""
+    cells = nb.cells
+    marks = [(find_cell(cells, anchor), name) for anchor, name in LEDGER_MARKS]
+    apply_edits(cells, V27B_EDITS)
     for idx, name in sorted(marks, reverse=True):
         cells.insert(idx + 1, nbf.v4.new_code_cell(f'LEDGER.mark("{name}")'))
     cells.insert(find_cell(cells, "variant-proof.json") + 1, nbf.v4.new_code_cell(LEDGER_REPORT))
@@ -369,15 +528,33 @@ def add_deadline(nb, practice: bool) -> None:
     cells.insert(setup + 1, nbf.v4.new_code_cell(DEADLINE_MODULE))
 
 
+def add_stage_budget(nb) -> None:
+    """V27c: per-stage times, the native Q8 fallback, and the GPT reader's cells before Kimi's."""
+    cells = nb.cells
+    apply_edits(cells, V27C_EDITS)
+    first = find_cell(cells, "%%writefile clm_member.py")
+    last = find_cell(cells, 'LEDGER.mark("clm")')
+    if last - first != 2:
+        raise ValueError("the GPT reader's module, driver and ledger mark are not adjacent")
+    block = cells[first : last + 1]
+    del cells[first : last + 1]
+    kimi = find_cell(cells, "%%writefile kimi_reader.py")
+    if kimi > first:
+        raise ValueError("the GPT reader already runs before Kimi")
+    cells[kimi:kimi] = block
+
+
 @app.command()
 def main(
-    variant: str = typer.Option("v27", help="v27 (unchanged fork) or v27b (stage deadline)."),
-    practice: bool = typer.Option(False, help="v27b only: the timing kernel on train passages."),
+    variant: str = typer.Option(
+        "v27", help="v27 (unchanged fork), v27b (stage deadline) or v27c (stage budget)."
+    ),
+    practice: bool = typer.Option(False, help="v27b, v27c: the timing kernel on train passages."),
     expect_sha: str = typer.Option(SOURCE_SHA, help="Fail unless the source has this sha256."),
 ) -> None:
-    if variant not in ("v27", "v27b") or (practice and variant != "v27b"):
-        raise typer.BadParameter("use --variant v27, --variant v27b or --variant v27b --practice")
-    name, push, slug, title = TARGETS["v27b_practice" if practice else variant]
+    if variant not in ("v27", "v27b", "v27c") or (practice and variant == "v27"):
+        raise typer.BadParameter("use --variant v27, v27b or v27c; --practice needs v27b or v27c")
+    name, push, slug, title = TARGETS[f"{variant}_practice" if practice else variant]
     path, push_dir = PROJ_ROOT / "notebooks" / name, INTERIM_DATA_DIR / push
     digest = sha256(SOURCE_NB)
     if expect_sha and digest != expect_sha:
@@ -388,14 +565,18 @@ def main(
             cell.outputs = []
             cell.execution_count = None
     credits = CREDITS
-    if variant == "v27b":
+    if variant != "v27":
         add_deadline(nb, practice)
-        credits = credits.replace("(unchanged code)", "plus a stage deadline (V27b)")
+        label = "a stage deadline (V27b)" if variant == "v27b" else "stage budgets (V27c)"
+        credits = credits.replace("(unchanged code)", f"plus {label}")
         credits = credits.replace(
             "Only the cell outputs were removed and this cell was added.",
-            "The cell outputs were removed; the V27b changes are listed below.",
+            f"The cell outputs were removed; the {variant.replace('v', 'V')} changes are listed below.",
         )
         credits += V27B_CREDITS
+        if variant == "v27c":
+            add_stage_budget(nb)
+            credits += V27C_CREDITS
         if practice:
             credits = "**PRACTICE TIMING RUN: never submit this notebook.**\n\n" + credits
     nb.cells.insert(0, nbf.v4.new_markdown_cell(credits))
